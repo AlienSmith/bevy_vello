@@ -162,6 +162,7 @@ pub use vello_physics::ConnectionConstraintInitConfig;
 use vello_physics::{
     utility::BalancedCoreFrame, AngularConstraintConfig, ConnectionConstraint, ConstraintWorld,
     DistanceConstraintConfig, ExternalPositionConstraintConfig, FrameInitConfig,
+    UprightConstraintConfig,
     FRAME_PARTICLES_COUNT, SPINE_FRAME_PARTICLES_COUNT,
 };
 
@@ -250,6 +251,9 @@ impl VelloJoint {
             ConnectionConstraintInitConfig::Distance(_, _, _) => ConnectionConstraint::Distance,
             ConnectionConstraintInitConfig::Angular(_, _, _, _, _) => {
                 ConnectionConstraint::Angular(AngularConstraintConfig::default())
+            }
+            ConnectionConstraintInitConfig::Upright(_, _, c) => {
+                ConnectionConstraint::Upright(UprightConstraintConfig { compliance: c })
             }
         };
         Self {

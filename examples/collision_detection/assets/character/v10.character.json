@@ -131,8 +131,8 @@
         "velocity_against_nromal_damping_threhold": 5.0,
         "total_inv_mass": 1.0,
         "inner_constraints_scaler": 60.0,
-        "bilinear_constraints_scaler": 1e-1,
-        "frame_constraints_scaler": 1e-1,
+        "bilinear_constraints_scaler": 0.1,
+        "frame_constraints_scaler": 0.1,
         "substeps": 4,
         "self_collision_complaince": 0.5,
         "self_collision_distance_threhold": 5.0,
@@ -175,8 +175,8 @@
         "velocity_against_nromal_damping_threhold": 5.0,
         "total_inv_mass": 1.0,
         "inner_constraints_scaler": 60.0,
-        "bilinear_constraints_scaler": 1e-1,
-        "frame_constraints_scaler": 1e-1,
+        "bilinear_constraints_scaler": 0.1,
+        "frame_constraints_scaler": 0.1,
         "substeps": 4,
         "self_collision_complaince": 0.5,
         "self_collision_distance_threhold": 5.0,
@@ -308,7 +308,7 @@
           347.05768,
           275.74997
         ],
-        "inv_mass": 0.2
+        "inv_mass": 0.05
       }
     },
     {
@@ -564,7 +564,7 @@
         "Distance": [
           "P3",
           "PRLL",
-          1e-6
+          1e-06
         ]
       }
     },
@@ -575,7 +575,7 @@
         "Distance": [
           "P3",
           "PLLL",
-          1e-6
+          1e-06
         ]
       }
     },
@@ -1007,6 +1007,17 @@
           "LUL",
           0.0001,
           null
+        ]
+      }
+    },
+    {
+      "svg_id": "Upright/P3_P2",
+      "path_id": "P3_P2",
+      "config": {
+        "Upright": [
+          "P3",
+          "P2",
+          1e-05
         ]
       }
     }

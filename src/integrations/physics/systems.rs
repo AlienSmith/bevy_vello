@@ -582,6 +582,15 @@ pub fn update_connection_particles(
                         }
                     }
                 }
+                vello_physics::ConnectionConstraint::Upright(upright_constraint_config) => {
+                    if let Some(item) = group.get_connect_upright_config(&e) {
+                        *upright_constraint_config = item;
+                        if joint.init_constrats.is_none() {
+                            joint.init_constrats =
+                                Some(vello_physics::ConnectionConstraint::Upright(item));
+                        }
+                    }
+                }
             }
         }
     }

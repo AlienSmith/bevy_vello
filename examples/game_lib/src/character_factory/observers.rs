@@ -372,6 +372,17 @@ pub fn spawn_character_parts(
                 };
                 ConnectionConstraintInitConfig::Angular(pa, pb, pc, *d, *max_angle)
             }
+            ConnectionConstraintInitConfig::Upright(a, b, c) => {
+                let Some(pa) = resolve(a) else {
+                    warn!("[spawn] AddJoint: character missing part '{a}' for joint '{path_id}'");
+                    continue;
+                };
+                let Some(pb) = resolve(b) else {
+                    warn!("[spawn] AddJoint: character missing part '{b}' for joint '{path_id}'");
+                    continue;
+                };
+                ConnectionConstraintInitConfig::Upright(pa, pb, *c)
+            }
         };
         let joint_entity = commands
             .spawn(VelloJoint::new(resolved_config, *character))
@@ -439,6 +450,7 @@ fn connected_entities_from_config(config: &ConnectionConstraintInitConfig<Entity
         ConnectionConstraintInitConfig::Bilinear(a, b, _, _) => vec![*a, *b],
         ConnectionConstraintInitConfig::Distance(a, b, _) => vec![*a, *b],
         ConnectionConstraintInitConfig::Angular(a, b, c, _, _) => vec![*a, *b, *c],
+        ConnectionConstraintInitConfig::Upright(a, b, _) => vec![*a, *b],
     }
 }
 
@@ -756,6 +768,11 @@ pub fn assemble_character(
                     *compliance,
                     *max_angle,
                 )
+            }
+            ConnectionInitConfig::Upright(s0, s1, compliance) => {
+                let e0 = process_name(&colliders_particle_entity, &mut sibling, s0, &item.path_id);
+                let e1 = process_name(&colliders_particle_entity, &mut sibling, s1, &item.path_id);
+                ConnectionConstraintInitConfig::<Entity>::Upright(e0, e1, *compliance)
             }
         };
         let joint_name = string_pool.pool.intern(&item.path_id);
