@@ -193,6 +193,7 @@ pub fn update_pistol_aim(
                 origin,
                 direction,
                 max_distance: 1000.0,
+                ignore_collision_group: None,
             });
         }
     }

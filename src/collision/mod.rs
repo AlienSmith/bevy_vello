@@ -15,6 +15,7 @@ use vello::{
 
 mod broad_phase;
 mod extract;
+pub mod joint_guard;
 mod plugin;
 pub mod raytrace;
 pub mod systems;
@@ -403,6 +404,13 @@ pub struct VelloRayTraceCommand {
     pub direction: Vec2,
     /// Maximum ray length; intersections beyond this are culled at broad phase.
     pub max_distance: f32,
+    /// Skip candidate colliders whose non-zero `collision_group` equals this —
+    /// the collider-vs-collider rule (same non-zero group never interacts,
+    /// group 0 is a wildcard) applied to rays. The joint-particle guards set
+    /// this to their character's group: guard-ray particles sit INSIDE their
+    /// own boot/leg colliders, so a nearest-hit-per-ray result would otherwise
+    /// always be self-geometry. `None` tests every candidate.
+    pub ignore_collision_group: Option<u32>,
 }
 
 /// Triggered on the source entity after GPU raytrace completes.

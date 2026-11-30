@@ -7,6 +7,7 @@ use bevy::{
 
 use crate::{
     collision::{
+        joint_guard::{arm_particle_guards, emit_particle_guard_rays, JointGuardLatches},
         raytrace::{collect_raytrace_commands, run_gpu_raytrace, RayTraceCommandQueue},
         systems::redistribute_raytrace_results,
         CollisionEventBatch, CollisionSystems, RayTraceBatch, VelloRayTraceCommand,
@@ -34,6 +35,7 @@ impl Plugin for VelloCollisionResponsePlugin {
             .insert_resource(CollisionEventBatch::default())
             .insert_resource(RayTraceBatch::default())
             .insert_resource(RayTraceCommandQueue::default())
+            .insert_resource(JointGuardLatches::default())
             .add_event::<ColliderExternalImpulseEvent>()
             .add_event::<CharacterPivotForceEvent>()
             .add_event::<CharacterPivotVelocityEvent>()
@@ -58,6 +60,12 @@ impl Plugin for VelloCollisionResponsePlugin {
                     // 1. Create collision constraints from PREVIOUS frame's batch.
                     //    Reads per-pair overrides written by PostUpdate observers.
                     make_collision_constraints,
+                    // 1b. Arm joint-particle guards from the previous frame's
+                    //     raytrace batch (JOINT_GUARD=1; no-op otherwise). Same
+                    //     detect-at-N / respond-at-N+1 timing as collider
+                    //     collisions; the guard supersedes the contact-driven
+                    //     foot halfspace for guarded joints.
+                    arm_particle_guards,
                     // 2. Step the physics simulation (XPBD solver) with constraints.
                     update_constraint_world,
                     // 3. Sync physics state back to connection particles.
@@ -77,7 +85,10 @@ impl Plugin for VelloCollisionResponsePlugin {
                     // 9. GPU narrow-phase collision detection; populates
                     //    CollisionEventBatch with physics snapshots.
                     run_gpu_collision,
-                    // 10. Collect ray trace commands emitted this frame.
+                    // 10. Emit predictive rays for flagged joint particles
+                    //     (before collection, so this tick's commands run), then
+                    //     collect and execute all ray trace commands.
+                    emit_particle_guard_rays,
                     collect_raytrace_commands,
                     // 11. Run GPU ray trace (broad phase scan + GPU).
                     run_gpu_raytrace,

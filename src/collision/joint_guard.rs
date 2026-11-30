@@ -1,0 +1,499 @@
+//! Joint-particle collision guards: raycast-predicted contact planes armed as
+//! engine-side halfspace guards on flagged skeleton particles.
+//!
+//! Two systems, mirroring the collider-against-collider flow exactly
+//! (detect late in tick N, respond early in tick N+1):
+//!
+//! - [`emit_particle_guard_rays`] (FixedUpdate, before `collect_raytrace_commands`):
+//!   for every skeleton particle flagged `contact_mass_max > 1.0`, cast a ray along
+//!   the particle's implied motion through the existing GPU raytrace pipeline. The
+//!   particle's own entity is the command's `source_entity`, so results attribute
+//!   back per particle with no extra tagging.
+//! - [`arm_particle_guards`] (FixedUpdate, before `update_constraint_world`): read
+//!   the raytrace batch, resolve the hit plane (point + outward normal — CPU-side
+//!   cubic projection, since the GPU result carries no normal), and arm the engine
+//!   `add_joint_particle_collision_constraint` guard for that frame.
+//!
+//! The guard supersedes the contact-report-driven foot halfspace for a guarded
+//! joint (engine-side skip), and a ray miss leaves no guard armed, so the old
+//! contact-driven path stands in as fallback. Everything is gated behind
+//! `JOINT_GUARD=1` — default off, existing behavior bit-identical.
+
+use bevy::prelude::*;
+use vello::kurbo::{
+    Affine, BezPath, CubicBez, ParamCurve, ParamCurveDeriv, ParamCurveNearest, PathEl, Point,
+    QuadBez,
+};
+
+use crate::collision::{RayTraceBatch, VelloRayTraceCommand, VELLO_COLLISION_WORLD_RATIO};
+use crate::integrations::physics::{
+    VelloCharacterPhysicsRoot, VelloConstraintWorld, VelloParticle,
+};
+use crate::VelloCollider;
+
+/// Back-off along the ray before starting the cast, so a particle resting ON a
+/// surface does not begin the ray degenerate-on-the-curve (epsilon hits at t=0).
+const ORIGIN_BACKOFF: f32 = 0.5;
+/// Extra lookahead beyond one tick of implied motion, px. Covers sub-stepping
+/// overshoot and the resting-ray floor (`direction = down` when motion ~ 0).
+const RAY_EXTRA: f32 = 2.0;
+/// A crossing this shallow (|dot(normal, motion)| / |motion|) is a graze, not a
+/// stance candidate: the side choice would be noise and feet must not latch to
+/// surface lips they merely brush. Reject and let the contact fallback serve.
+const GRAZE_MIN_COS: f32 = 0.2;
+/// Engine-space projection accuracy for `CubicBez::nearest`, px.
+const NEAREST_ACCURACY: f64 = 1e-4;
+/// The armed wall sits this many px ABOVE the traced surface (`GUARD_STANDOFF`).
+/// Keeps the halfspace out of the raytrace's own tie zone: a particle resting at
+/// the wall is never exactly on the curve, so hit/miss and the t≈0 boundary stay
+/// unambiguous. The rig hides the float; the contact fallback absorbs real press.
+const DEFAULT_STANDOFF: f32 = 0.5;
+/// A stance plane must face up at least this much (`normal.y >=` this, bevy
+/// space): ~0.5 ≈ 60° max slope. Rejects ceilings, walls, and underside hits —
+/// including a foot ray escaping upward through its own leg geometry.
+const MIN_UP_FACING: f32 = 0.5;
+
+fn env_f32(key: &str, default: f32) -> f32 {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .unwrap_or(default)
+}
+
+/// `JOINT_GUARD=1` arms the whole feature (read once, like the engine's
+/// `FOOT_HALFSPACE_*` knobs). Default off: no rays, no arming, no behavior change.
+pub fn joint_guard_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("JOINT_GUARD")
+            .map(|v| v.trim() == "1")
+            .unwrap_or(false)
+    })
+}
+
+/// Friction pin coefficient for armed guards. High by default: the guard exists
+/// precisely to make stance contact immovable (sliding is the enemy); tune down
+/// with `GUARD_MU` for skid feel.
+fn guard_mu() -> f32 {
+    use std::sync::OnceLock;
+    static MU: OnceLock<f32> = OnceLock::new();
+    *MU.get_or_init(|| env_f32("GUARD_MU", 4.0))
+}
+
+/// Fiction stance load in px-equivalent push-out: keeps the friction budget
+/// alive while the particle rests exactly on the plane. `GUARD_PRESSURE`.
+fn guard_pressure() -> f32 {
+    use std::sync::OnceLock;
+    static P: OnceLock<f32> = OnceLock::new();
+    *P.get_or_init(|| env_f32("GUARD_PRESSURE", 3.0))
+}
+
+/// Guard halfspace margin, px (`GUARD_MARGIN`).
+fn guard_margin() -> f32 {
+    use std::sync::OnceLock;
+    static M: OnceLock<f32> = OnceLock::new();
+    *M.get_or_init(|| env_f32("GUARD_MARGIN", 0.0))
+}
+
+/// Wall standoff above the traced surface, px (`GUARD_STANDOFF`).
+fn guard_standoff() -> f32 {
+    use std::sync::OnceLock;
+    static S: OnceLock<f32> = OnceLock::new();
+    *S.get_or_init(|| env_f32("GUARD_STANDOFF", DEFAULT_STANDOFF))
+}
+
+/// engine physics space (y-down) <-> bevy world space (y-up): flip y. Both sides
+/// use the same `glam::Vec2` (the engine and bevy agree on the type — game code
+/// already passes Vec2 across this boundary for gravity and impulses).
+#[inline]
+fn flip(v: Vec2) -> Vec2 {
+    Vec2::new(v.x, -v.y)
+}
+
+/// Emit one predictive ray per flagged joint particle, along the particle's
+/// implied motion (engine px/tick). Resting particles (motion ~ 0) cast straight
+/// down so an in-contact foot keeps its guard armed.
+pub fn emit_particle_guard_rays(
+    particles: Query<(Entity, &VelloParticle)>,
+    roots: Query<&VelloCharacterPhysicsRoot>,
+    mut commands: EventWriter<VelloRayTraceCommand>,
+) {
+    if !joint_guard_enabled() {
+        return;
+    }
+    for (entity, vp) in particles.iter() {
+        if vp.particle.contact_mass_max <= 1.0 {
+            continue;
+        }
+        // Skip the character's own colliders on the ray (same-group rule):
+        // guard particles live INSIDE their boot/leg colliders.
+        let ignore_group = roots
+            .get(vp.root_entity)
+            .map(|r| (r.collision_group != 0).then_some(r.collision_group))
+            .unwrap_or(None);
+        let p = &vp.particle;
+        let motion = flip(p.pos - p.previous_pos); // bevy px/tick
+        let origin = flip(p.pos);
+        let dir = if motion.length_squared() > 1e-6 {
+            motion.normalize()
+        } else {
+            Vec2::NEG_Y
+        };
+        commands.write(VelloRayTraceCommand {
+            source_entity: entity,
+            origin: origin - dir * ORIGIN_BACKOFF,
+            direction: dir,
+            max_distance: motion.length() * 2.0 + RAY_EXTRA,
+            ignore_collision_group: ignore_group,
+        });
+    }
+}
+
+/// A latched stance plane: captured from a predictive ray at touchdown, then
+/// re-armed every frame until the guarded particle lifts clear of it. Fresh
+/// rays are NOT consulted while a latch is live — a penetrating foot's ray
+/// origin sits inside the floor slab and would resolve to the slab's underside
+/// (or miss), which is exactly when the guard must not be re-derived.
+#[derive(Clone, Copy, Debug)]
+struct LatchedPlane {
+    point: Vec2, // bevy space, standoff already applied
+    normal: Vec2, // bevy space, outward (up-facing)
+}
+
+/// How far above its latched plane (px, along the normal) a particle must rise
+/// before the stance latch releases — beyond any stance bob, below a swing
+/// apex. Release hands the particle back to fresh rays + the contact path.
+const RELEASE_ABOVE: f32 = 15.0;
+
+/// Latches keyed by the guarded particle entity, persisting across frames.
+#[derive(Resource, Default)]
+pub struct JointGuardLatches {
+    pub latches: std::collections::HashMap<Entity, LatchedPlane>,
+}
+
+/// Arm the engine guards: one entry per tracked flagged particle, sourced from
+/// its live latch (re-armed every frame, the engine drops it at frame end) or
+/// newly captured from the previous tick's raytrace batch at touchdown.
+pub fn arm_particle_guards(
+    batch: Res<RayTraceBatch>,
+    mut latches: ResMut<JointGuardLatches>,
+    particles: Query<&VelloParticle>,
+    colliders: Query<&VelloCollider>,
+    mut constraint_world: ResMut<VelloConstraintWorld>,
+) {
+    if !joint_guard_enabled() {
+        return;
+    }
+
+    // --- release pass: any latch whose particle has lifted clear is dropped ---
+    let mut released: Vec<Entity> = Vec::new();
+    for (&particle_entity, latch) in latches.latches.iter() {
+        let Ok(vp) = particles.get(particle_entity) else {
+            released.push(particle_entity);
+            continue;
+        };
+        let pos_bevy = flip(vp.particle.pos);
+        let height = (pos_bevy - latch.point).dot(latch.normal);
+        if height > RELEASE_ABOVE {
+            released.push(particle_entity);
+        }
+    }
+    for e in released {
+        latches.latches.remove(&e);
+    }
+
+    // --- touchdown pass: fresh rays arm latches for unguarded particles ------
+    // Self-geometry never reaches here: guard rays carry the character's
+    // `ignore_collision_group`, so a surviving hit is floor or static prop.
+    for entry in &batch.entries {
+        let src = entry.command.source_entity;
+        if latches.latches.contains_key(&src) {
+            continue; // latched stance: the plane is owned by the latch, not the ray
+        }
+        let Some(hit_entity) = entry.hit_entity else {
+            continue; // miss: no latch; contact fallback stands in
+        };
+        // The pipeline culls candidates by max_distance but NOT the GPU hit, so
+        // an inside-the-slab ray can report its far side. Anything past the
+        // commanded length is not a predictive crossing.
+        let hit_len = entry.result.t as f32 / VELLO_COLLISION_WORLD_RATIO;
+        if hit_len > entry.command.max_distance {
+            continue;
+        }
+        let Ok(vp) = particles.get(src) else {
+            continue;
+        };
+        if vp.particle.contact_mass_max <= 1.0 {
+            continue;
+        }
+        let Ok(collider) = colliders.get(hit_entity) else {
+            continue;
+        };
+        // The ray's approach direction resolves which side of the hit is outside:
+        // the guard must keep the particle against the side it came from.
+        let motion = flip(vp.particle.pos - vp.particle.previous_pos);
+        let approach = if motion.length_squared() > 1e-6 {
+            motion.normalize()
+        } else {
+            Vec2::NEG_Y
+        };
+        let Some((point_bevy, normal_bevy)) =
+            resolve_hit_plane(collider, &entry.result, approach)
+        else {
+            continue; // grazes, down-facing, and unmappable hits stand down
+        };
+        // Latch the wall `standoff` px above the traced surface (the halfspace
+        // must not coincide with the curve the raytrace resolves against).
+        latches.latches.insert(
+            src,
+            LatchedPlane {
+                point: point_bevy + normal_bevy * guard_standoff(),
+                normal: normal_bevy,
+            },
+        );
+    }
+
+    // --- arm pass: every live latch re-arms its engine guard for this frame ---
+    for (&particle_entity, latch) in latches.latches.iter() {
+        let Ok(vp) = particles.get(particle_entity) else {
+            continue;
+        };
+        // Engine space = bevy y-flipped, ratio 1 (generate_soft_body_for_collider
+        // transforms with mat4_to_affine only — no scaling on the body transform).
+        let point_engine = flip(latch.point);
+        let normal_engine = flip(latch.normal);
+        let _ = constraint_world.add_joint_particle_collision_constraint(
+            vp.root_entity,
+            particle_entity,
+            point_engine,
+            normal_engine,
+            guard_mu(),
+            guard_pressure(),
+            guard_margin(),
+        );
+    }
+}
+
+/// Resolve (hit point, outward normal) in bevy world space from a GPU raytrace
+/// result. The GPU reports `(cubic_index, t, point)` with no normal, and no side
+/// information for that either — the caller supplies the approach direction and
+/// we flip the curve normal against it (keep-the-particle-out semantics).
+///
+/// `cubic_index` counts encoded cubics: every `LineTo`/`QuadTo`/`CurveTo` path
+/// element becomes one cubic in path order (`QuadBez::raise_to_cubic` mirrors
+/// `kurbo`'s de Casteljau for quads; straight cubics mirror lines).
+fn resolve_hit_plane(
+    collider: &VelloCollider,
+    result: &vello::RayTraceResult,
+    approach: Vec2,
+) -> Option<(Vec2, Vec2)> {
+    // vello collision space -> bevy space: /RATIO, y-flip (inverse of the
+    // encode in raytrace.rs).
+    let scaling = 1.0 / VELLO_COLLISION_WORLD_RATIO;
+    let hit = Vec2::new(result.point_x * scaling, -result.point_y * scaling);
+
+    // Shape-local -> bevy world WITHOUT the y-flip (mat4_to_affine flips; we
+    // want the same cubic in bevy space so the perpendicular is meaningful there).
+    let m = collider
+        .soft_body_global_transform
+        .compute_matrix()
+        .to_cols_array();
+    let bevy_affine = Affine::new([
+        m[0] as f64,
+        m[1] as f64,
+        m[4] as f64,
+        m[5] as f64,
+        m[12] as f64,
+        m[13] as f64,
+    ]);
+    let cubic = cubic_at(&collider.shape, result.cubic_index)?;
+    let cubic = transform_cubic(cubic, bevy_affine);
+
+    let nearest = cubic.nearest(Point::new(hit.x as f64, hit.y as f64), NEAREST_ACCURACY);
+    let tangent = cubic.deriv().eval(nearest.t);
+    let len = (tangent.x * tangent.x + tangent.y * tangent.y).sqrt();
+    if len <= 1e-9 {
+        return None; // degenerate cusp: no meaningful tangent this tick
+    }
+    let mut normal = Vec2::new(-(tangent.y / len) as f32, (tangent.x / len) as f32);
+    if normal.dot(approach) > 0.0 {
+        normal = -normal; // outward = opposite the approach (keep the particle out)
+    }
+    if normal.dot(approach).abs() < GRAZE_MIN_COS {
+        return None; // grazing crossing: side choice is noise, don't latch
+    }
+    if normal.y < MIN_UP_FACING {
+        return None; // ceiling/wall/underside crossing: not a stance candidate
+    }
+    Some((hit, normal))
+}
+
+/// The `idx`-th cubic of the path, counting every Line/Quad/Curve element in
+/// order (MoveTo anchors, ClosePath ends the contour without a segment).
+fn cubic_at(path: &BezPath, idx: u32) -> Option<CubicBez> {
+    let mut current = Point::ORIGIN;
+    let mut start = Point::ORIGIN;
+    let mut count = 0u32;
+    for el in path.elements() {
+        let cubic = match el {
+            PathEl::MoveTo(p) => {
+                current = *p;
+                start = *p;
+                continue;
+            }
+            PathEl::LineTo(p) => CubicBez::new(
+                current,
+                current.lerp(*p, 1.0 / 3.0),
+                current.lerp(*p, 2.0 / 3.0),
+                *p,
+            ),
+            PathEl::QuadTo(c, p) => QuadBez::new(current, *c, *p).raise(),
+            PathEl::CurveTo(c1, c2, p) => CubicBez::new(current, *c1, *c2, *p),
+            PathEl::ClosePath => {
+                current = start;
+                continue;
+            }
+        };
+        if count == idx {
+            return Some(cubic);
+        }
+        count += 1;
+        match el {
+            PathEl::LineTo(p) | PathEl::QuadTo(_, p) | PathEl::CurveTo(_, _, p) => current = *p,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn transform_cubic(c: CubicBez, a: Affine) -> CubicBez {
+    CubicBez::new(a * c.p0, a * c.p1, a * c.p2, a * c.p3)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A ground slab in shape-local (bevy-local) space, built like the QA floor:
+    /// a closed quad of straight cubics. Edge order: top (-50,0)->(50,0),
+    /// right, bottom, left — cubic 0 is the top edge.
+    fn flat_ground_path() -> BezPath {
+        let mut p = BezPath::new();
+        let corners = [
+            Point::new(-50.0, 0.0),
+            Point::new(50.0, 0.0),
+            Point::new(50.0, 40.0),
+            Point::new(-50.0, 40.0),
+        ];
+        p.move_to(corners[0]);
+        for i in 0..4 {
+            let a = corners[i];
+            let b = corners[(i + 1) % 4];
+            p.curve_to(
+                a.lerp(b, 1.0 / 3.0),
+                a.lerp(b, 2.0 / 3.0),
+                b,
+            );
+        }
+        p.close_path();
+        p
+    }
+
+    fn test_collider() -> VelloCollider {
+        VelloCollider::new(
+            &flat_ground_path(),
+            None,
+            &vello::kurbo::Rect::new(-50.0, 0.0, 50.0, 40.0),
+            Vec2::ZERO,
+            vello::peniko::Color::WHITE.into(),
+            0.0,
+            false,
+            None,
+            None,
+            None,
+            0,
+            Transform::IDENTITY,
+            0.0,
+        )
+    }
+
+    fn result_at_bevy(hit_bevy: Vec2, cubic: u32) -> vello::RayTraceResult {
+        // bevy -> vello collision space: *RATIO, y-flip (the raytrace.rs encode).
+        vello::RayTraceResult {
+            cubic_index: cubic,
+            t: 1.0,
+            point_x: hit_bevy.x * VELLO_COLLISION_WORLD_RATIO,
+            point_y: -(hit_bevy.y * VELLO_COLLISION_WORLD_RATIO),
+        }
+    }
+
+    #[test]
+    fn resolve_hit_plane_normal_points_against_descent_on_flat_ground() {
+        let collider = test_collider();
+        let hit_bevy = Vec2::new(10.0, 0.0); // on the top edge (cubic 0)
+        let result = result_at_bevy(hit_bevy, 0);
+        let (point, normal) =
+            resolve_hit_plane(&collider, &result, Vec2::NEG_Y).expect("non-grazing hit");
+        assert!(
+            (point - hit_bevy).length() < 1e-3,
+            "hit point decoded back to bevy space: {point}"
+        );
+        assert!(
+            normal.dot(Vec2::Y) > 0.99,
+            "normal points up, against the descent: {normal}"
+        );
+    }
+
+    #[test]
+    fn resolve_hit_plane_stands_down_on_ascending_crossings() {
+        // Same flat hit, approached from below (a foot kicking up through the
+        // slab, or a ray escaping upward through its own leg geometry): the
+        // flipped normal would point down — not a stance plane, must reject.
+        let collider = test_collider();
+        let hit_bevy = Vec2::new(10.0, 0.0);
+        let result = result_at_bevy(hit_bevy, 0);
+        assert!(
+            resolve_hit_plane(&collider, &result, Vec2::Y).is_none(),
+            "ascending crossing is a ceiling-type hit, not a stance"
+        );
+    }
+
+    #[test]
+    fn resolve_hit_plane_rejects_grazing() {
+        let collider = test_collider();
+        let result = result_at_bevy(Vec2::new(10.0, 0.0), 0);
+        // Motion almost horizontal over the top edge: |dot(normal, approach)| ~ 0.1.
+        let approach = Vec2::new(1.0, -0.1).normalize();
+        assert!(
+            resolve_hit_plane(&collider, &result, approach).is_none(),
+            "grazing crossing must not latch a plane"
+        );
+    }
+
+    #[test]
+    fn cubic_at_counts_quads_and_lines_as_cubics_in_path_order() {
+        let mut p = BezPath::new();
+        p.move_to(Point::new(0.0, 0.0));
+        p.line_to(Point::new(10.0, 0.0)); // idx 0
+        p.quad_to(Point::new(15.0, 5.0), Point::new(10.0, 10.0)); // idx 1
+        p.curve_to(
+            Point::new(5.0, 12.0),
+            Point::new(-5.0, 12.0),
+            Point::new(0.0, 20.0),
+        ); // idx 2
+        let l = cubic_at(&p, 0).unwrap();
+        assert!(
+            (l.p3.x - 10.0).abs() < 1e-9 && l.p3.y.abs() < 1e-9,
+            "line -> straight cubic"
+        );
+        let q = cubic_at(&p, 1).unwrap();
+        assert!(
+            (q.p3.x - 10.0).abs() < 1e-9 && (q.p3.y - 10.0).abs() < 1e-9,
+            "quad raised to cubic"
+        );
+        let c = cubic_at(&p, 2).unwrap();
+        assert!((c.p3.y - 20.0).abs() < 1e-9, "curve passthrough");
+        assert!(cubic_at(&p, 3).is_none(), "out of range -> None, no panic");
+    }
+}

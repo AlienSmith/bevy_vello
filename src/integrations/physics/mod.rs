@@ -105,6 +105,28 @@ impl VelloConstraintWorld {
         }
     }
 
+    /// Arm a raytrace-resolved joint-particle collision guard on one skeleton
+    /// joint particle for a single frame — the joint-particle analogue of the
+    /// per-frame collider-against-collider constraints (`make_collision_constraints`).
+    /// Must be re-armed every frame while wanted; the engine drops it at frame end.
+    /// An armed guard supersedes the contact-report-driven foot halfspace for that
+    /// joint. `point`/`normal` are in engine physics space (x right, y down); the
+    /// normal points to the side the particle must stay on.
+    pub fn add_joint_particle_collision_constraint(
+        &mut self,
+        character: Entity,
+        joint: Entity,
+        point: Vec2,
+        normal: Vec2,
+        mu: f32,
+        pressure: f32,
+        margin: f32,
+    ) {
+        if let Ok(group) = self.data.get_group_mut(character) {
+            group.add_connect_joint_particle_collision(&joint, point, normal, mu, pressure, margin);
+        }
+    }
+
     /// Queue an idempotent velocity overwrite on one connection particle of
     /// a character group. Applied at the start of the next physics step;
     /// last write wins (HashMap insert), so a duplicated or lost application
@@ -315,18 +337,25 @@ pub struct VelloCharacterPhysicsRoot {
     pub frame_entities: [Entity; SPINE_FRAME_PARTICLES_COUNT],
     pub frame_coordinates: BalancedCoreFrame,
     pub initial_frame_coordinates: Option<BalancedCoreFrame>, //this is used to indicate that the physics world is in sync with game world.
+    /// The character's collision group, mirroring `CharacterRoot.collision_group`
+    /// and every `VelloCollider.collision_group` on the character's parts. Used
+    /// by the joint-particle guard rays to skip the character's own colliders
+    /// (same non-zero group never interacts — the collider-vs-collider rule).
+    pub collision_group: u32,
 }
 
 impl VelloCharacterPhysicsRoot {
     pub fn new(
         config: FrameInitConfig,
         frame_entities: [Entity; SPINE_FRAME_PARTICLES_COUNT],
+        collision_group: u32,
     ) -> Self {
         Self {
             shape_matching_frame_config: config,
             frame_entities,
             initial_frame_coordinates: None,
             frame_coordinates: Default::default(),
+            collision_group,
         }
     }
 }

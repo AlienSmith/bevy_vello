@@ -970,7 +970,7 @@ pub fn assemble_character(
     let frame_entities: [Entity; SPINE_FRAME_PARTICLES_COUNT] = [spine_start, spine_mid, spine_end];
 
     commands.entity(root_entity).insert((
-        VelloCharacterPhysicsRoot::new(frame_config, frame_entities),
+        VelloCharacterPhysicsRoot::new(frame_config, frame_entities, config.collision_group),
         spine,
         right_arm,
         left_arm,

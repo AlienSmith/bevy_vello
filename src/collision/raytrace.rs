@@ -80,6 +80,14 @@ pub fn run_gpu_raytrace(
 
         for &(entity, _t) in &rc.candidates {
             if let Ok((_, collider)) = collider_query.get(entity) {
+                if let Some(g) = rc.cmd.ignore_collision_group {
+                    if g != 0 && collider.collision_group == g {
+                        // Same non-zero group never interacts — the collider-vs-
+                        // collider rule, applied to ray candidates. Guard rays
+                        // use this to skip the character's own boot/leg colliders.
+                        continue;
+                    }
+                }
                 let affine = mat4_to_affine(collider.soft_body_global_transform.compute_matrix())
                     .then_scale(VELLO_COLLISION_WORLD_RATIO as f64);
                 scene.encode_ray_shape(ray_origin_vello, ray_dir_vello, &collider.shape, affine);
