@@ -103,6 +103,18 @@ fn guard_standoff() -> f32 {
     *S.get_or_init(|| env_f32("GUARD_STANDOFF", DEFAULT_STANDOFF))
 }
 
+/// How far above the plane the tangential weld still bites, px (`GUARD_PIN_BAND`).
+/// The stance foot particle floats ~5 px above the surface (its plant target,
+/// with STANCE_DEPTH=0; the boot's softbody contact bears the body), so a 1 px
+/// band would leave it adrift for the whole stance — the QA traces showed the
+/// residual drift happening exactly there. 8.0 welds the floating foot while
+/// staying under the release threshold.
+fn guard_pin_band() -> f32 {
+    use std::sync::OnceLock;
+    static B: OnceLock<f32> = OnceLock::new();
+    *B.get_or_init(|| env_f32("GUARD_PIN_BAND", 8.0))
+}
+
 /// engine physics space (y-down) <-> bevy world space (y-up): flip y. Both sides
 /// use the same `glam::Vec2` (the engine and bevy agree on the type — game code
 /// already passes Vec2 across this boundary for gravity and impulses).
@@ -271,6 +283,7 @@ pub fn arm_particle_guards(
             guard_mu(),
             guard_pressure(),
             guard_margin(),
+            guard_pin_band(),
         );
     }
 }

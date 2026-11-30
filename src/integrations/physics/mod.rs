@@ -121,9 +121,12 @@ impl VelloConstraintWorld {
         mu: f32,
         pressure: f32,
         margin: f32,
+        pin_band: f32,
     ) {
         if let Ok(group) = self.data.get_group_mut(character) {
-            group.add_connect_joint_particle_collision(&joint, point, normal, mu, pressure, margin);
+            group.add_connect_joint_particle_collision(
+                &joint, point, normal, mu, pressure, margin, pin_band,
+            );
         }
     }
 
