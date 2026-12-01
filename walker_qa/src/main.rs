@@ -273,6 +273,11 @@ fn apply_control_env(cfg: &mut walker_control::control::ControlConfig) {
     if let Some(v) = env_f32("STANCE_PIN") {
         cfg.stance_pin = v != 0.0;
     }
+    // Mirror `LowerBodyConfig::kinematic` (set in apply_lower_env) so the FSM
+    // keeps jump intent inside the kinematic gait.
+    if let Some(v) = env_f32("KINEMATIC") {
+        cfg.kinematic = v != 0.0;
+    }
 }
 
 /// Tune the gait cadence from env so a sweep can test whether a slower-moving

@@ -42,9 +42,35 @@ struct Leg {
     plant: Vec2,
 }
 
+/// Loop-2 hop phases: the hop is a step where BOTH feet go to swing. Crouch
+/// stores the squash energy (depth = apex), Rise extends the legs against the
+/// WELDED feet to launch (no hip impulse), Fly rides the body ballistic with the
+/// legs at the captured pose, and landing hands back to the gait.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Hop {
+    No,
+    Crouch(f32),
+    Rise(f32),
+    Fly(f32),
+}
+
+/// Crouch duration, s (squash phase).
+const CROUCH_S: f32 = 0.22;
+/// Rise duration, s (the actual extension that launches — short = big push,
+/// loop 2's "squash as much as you want to lift").
+const RISE_S: f32 = 0.12;
+/// Hard cap on flight time, s (landing detection ends it earlier).
+const FLY_CAP: f32 = 1.0;
+
 #[derive(Debug, Clone)]
 pub struct KinematicWalkCtrl {
     cfg: LowerBodyConfig,
+    hop: Hop,
+    /// Foot→hip offsets captured at launch, frozen for the flight (stand pose).
+    hop_off: [Vec2; 2],
+    /// Hip y at standing vs full squash, world (y-down).
+    hop_stand_y: f32,
+    hop_crouch_y: f32,
     /// Commanded hip x (world). Leads the measured hip by the velocity integral.
     hip_x_cmd: f32,
     legs: [Leg; 2],
@@ -95,6 +121,10 @@ impl KinematicWalkCtrl {
             v_f: 0.0,
             hip_x_s: 0.0,
             floor_y: 0.0,
+            hop: Hop::No,
+            hop_off: [Vec2::ZERO; 2],
+            hop_stand_y: 0.0,
+            hop_crouch_y: 0.0,
         }
     }
 
@@ -151,71 +181,86 @@ impl Step for KinematicWalkCtrl {
         // Height is commanded, not tracked: the stance strut holds the body up.
         let hip_y_cmd = self.floor_y - self.cfg.hip_height;
 
-        let moving = v_cmd.abs() > 1e-2;
-        let t_stance = swing * self.cfg.kin_stance_ratio;
-        let t_swing = swing;
-
-        // Support guard: a foot may lift only while the OTHER foot is in stance, so the
-// machine never requests a flight phase. (Measured-contact would stall steps —
-// the stance foot legitimately rides up a few px during push-off, and gating on
-// that desyncs the gait. The weld keeps it planted; "flight" here is the metric's
-// 4 px tolerance catching micro-lifts, not real contact loss.)
-        let other_stance = [self.legs[1].stance, self.legs[0].stance];
-        let mut lifted_this_tick = false;
-
-        let mut targets = [Vec2::ZERO; 2];
-        let mut stances = [false; 2];
-        for i in 0..2 {
-            let leg = &mut self.legs[i];
-            leg.t += dt;
-            if leg.stance {
-                targets[i] = leg.plant;
-                stances[i] = true;
-                // Lift only if moving, the stance timer elapsed, the other foot is down to
-                // take the load, and no lift yet this tick.
-                if moving && !lifted_this_tick && leg.t >= t_stance && other_stance[i] {
-                    leg.stance = false;
-                    leg.t = 0.0;
-                    lifted_this_tick = true;
-                    // Lift: the rear anchor is where the foot actually is, not
-                    // where we last commanded it (a lagged plant must not compound).
-                    leg.plant = Vec2::new(fiction.feet[i].pos.x, self.floor_y);
-                }
-            } else {
-                // Swing: rear plant -> front plant (anchored to the commanded hip),
-                // covering 2L of ground with a lift arc. Always completes, even on
-                // stop, so a foot is never frozen mid-air.
-                let p = (leg.t / t_swing).clamp(0.0, 1.0);
-                let s = p * p * (3.0 - 2.0 * p);
-                let rear = leg.plant.x;
-                let front = self.hip_x_cmd + facing * (l * 0.5);
-                let x = rear + (front - rear) * s;
-                let y = self.floor_y - self.cfg.step_height * (std::f32::consts::PI * p).sin();
-                targets[i] = Vec2::new(x, y);
-                stances[i] = false;
-                if leg.t >= t_swing {
-                    leg.stance = true;
-                    leg.t = 0.0;
-                    // Plant: anchor to the actual touchdown x (the guard welded it
-                    // there), so the stance hold matches reality and reach shortfall
-                    // does not accumulate into the next step.
-                    leg.plant = Vec2::new(fiction.feet[i].pos.x, self.floor_y);
+        let (hip_pos, targets, stances, vx_out) = if self.hop != Hop::No || cmd.is_jump() {
+            // The hop: a step where BOTH feet go to swing (loop 2, no hip impulse).
+            if self.hop == Hop::No {
+                self.started = true;
+                self.hop_stand_y = hip_y_cmd;
+                // Squash depth = apex: crouch this far, the rise pushes you that
+                // high (loop 2's "squash as much as you want to lift").
+                self.hop_crouch_y = hip_y_cmd + self.cfg.jump_apex.max(10.0);
+                self.hop = Hop::Crouch(0.0);
+            }
+            self.step_hop(fiction, dt)
+        } else {
+            let moving = v_cmd.abs() > 1e-2;
+            let t_stance = swing * self.cfg.kin_stance_ratio;
+            let t_swing = swing;
+            // Support guard: a foot lifts only while the other is in stance, so the
+            // machine never requests a flight phase during walking. (Measured-contact
+            // would stall steps — the stance foot rides up a few px at push-off.)
+            let other_stance = [self.legs[1].stance, self.legs[0].stance];
+            let mut lifted_this_tick = false;
+            let mut targets = [Vec2::ZERO; 2];
+            let mut stances = [false; 2];
+            for i in 0..2 {
+                let leg = &mut self.legs[i];
+                leg.t += dt;
+                if leg.stance {
+                    targets[i] = leg.plant;
+                    stances[i] = true;
+                    // Lift only if moving, the stance timer elapsed, the other foot is
+                    // down to take the load, and no lift yet this tick.
+                    if moving && !lifted_this_tick && leg.t >= t_stance && other_stance[i] {
+                        leg.stance = false;
+                        leg.t = 0.0;
+                        lifted_this_tick = true;
+                        // Lift: the rear anchor is where the foot actually is, not
+                        // where we last commanded it (a lagged plant must not compound).
+                        leg.plant = Vec2::new(fiction.feet[i].pos.x, self.floor_y);
+                    }
+                } else {
+                    // Swing: rear plant -> front plant (anchored to the commanded hip),
+                    // covering 2L of ground with a lift arc. Always completes, even on
+                    // stop, so a foot is never frozen mid-air.
+                    let p = (leg.t / t_swing).clamp(0.0, 1.0);
+                    let s = p * p * (3.0 - 2.0 * p);
+                    let rear = leg.plant.x;
+                    let front = self.hip_x_cmd + facing * (l * 0.5);
+                    let x = rear + (front - rear) * s;
+                    let y = self.floor_y - self.cfg.step_height * (std::f32::consts::PI * p).sin();
+                    targets[i] = Vec2::new(x, y);
+                    stances[i] = false;
+                    if leg.t >= t_swing {
+                        leg.stance = true;
+                        leg.t = 0.0;
+                        // Plant: anchor to the actual touchdown x (the guard welded it
+                        // there), so the stance hold matches reality and reach shortfall
+                        // does not accumulate into the next step.
+                        leg.plant = Vec2::new(fiction.feet[i].pos.x, self.floor_y);
+                    }
                 }
             }
-        }
+            (
+                Vec2::new(self.hip_x_cmd, hip_y_cmd),
+                targets,
+                stances,
+                v_cmd,
+            )
+        };
 
         ControlOut {
             pose: Pose {
-                hip: Vec2::new(self.hip_x_cmd, hip_y_cmd),
+                hip: hip_pos,
                 left_foot: FootPose { pos: targets[0], stance: stances[0] },
                 right_foot: FootPose { pos: targets[1], stance: stances[1] },
                 facing,
                 upper_angle: 0.0, // the couple owns uprightness; no leg lean
                 stance_split: false,
             },
-            hip_vel: Vec2::new(v_cmd, 0.0),
+            hip_vel: Vec2::new(vx_out, 0.0),
             plan: targets,
-            jump_impulse: 0.0,
+            jump_impulse: 0.0, // loop 2 lifts via the legs against the weld, never a hip impulse
             mode: LocoMode::Walking,
             debug: None,
         }
@@ -223,5 +268,80 @@ impl Step for KinematicWalkCtrl {
 
     fn mode(&self) -> LocoMode {
         LocoMode::Walking
+    }
+}
+
+impl KinematicWalkCtrl {
+    /// Loop-2 hop sub-machine: crouch (squash) → rise (launch through the welded
+    /// feet, no hip impulse) → ballistic flight with the legs at the captured
+    /// pose → land and hand back to the gait. Returns (hip, foot targets, stance
+    /// flags, exported vx).
+    fn step_hop(&mut self, fiction: &Fiction, dt: f32) -> (Vec2, [Vec2; 2], [bool; 2], f32) {
+        match self.hop {
+            Hop::Crouch(t) => {
+                let p = (t / CROUCH_S).min(1.0);
+                let e = p * p * (3.0 - 2.0 * p);
+                let y = self.hop_stand_y + (self.hop_crouch_y - self.hop_stand_y) * e;
+                self.hop = Hop::Crouch(t + dt);
+                if t + dt >= CROUCH_S {
+                    self.hop = Hop::Rise(0.0);
+                }
+                // Crouch with both feet held planted (welded); the hip target
+                // descending is what loads the legs.
+                (
+                    Vec2::new(fiction.hip.x, y),
+                    [fiction.feet[0].pos, fiction.feet[1].pos],
+                    [true, true],
+                    0.0,
+                )
+            }
+            Hop::Rise(t) => {
+                let p = (t / RISE_S).min(1.0);
+                let e = p * p * (3.0 - 2.0 * p);
+                let y = self.hop_crouch_y + (self.hop_stand_y - self.hop_crouch_y) * e;
+                self.hop = Hop::Rise(t + dt);
+                if t + dt >= RISE_S {
+                    // Release: freeze the leg pose for the flight.
+                    self.hop_off = [
+                        fiction.feet[0].pos - fiction.hip,
+                        fiction.feet[1].pos - fiction.hip,
+                    ];
+                    self.hop = Hop::Fly(0.0);
+                }
+                (
+                    Vec2::new(fiction.hip.x, y),
+                    [fiction.feet[0].pos, fiction.feet[1].pos],
+                    [true, true],
+                    0.0,
+                )
+            }
+            Hop::Fly(t) => {
+                let t2 = t + dt;
+                let landing = fiction.feet[0].pos.y >= self.floor_y - 6.0
+                    && fiction.feet[1].pos.y >= self.floor_y - 6.0;
+                if (landing && t > 0.10) || t2 >= FLY_CAP {
+                    // Land: re-seed the gait from the actual world.
+                    self.hop = Hop::No;
+                    self.legs[0].stance = true;
+                    self.legs[1].stance = true;
+                    self.legs[0].t = 0.0;
+                    self.legs[1].t = 0.0;
+                    self.legs[0].plant = fiction.feet[0].pos;
+                    self.legs[1].plant = fiction.feet[1].pos;
+                    self.hip_x_s = fiction.hip.x;
+                } else {
+                    self.hop = Hop::Fly(t2);
+                }
+                // Flight: ride the measured hip; feet at the frozen pose.
+                let hip = fiction.hip;
+                (
+                    hip,
+                    [hip + self.hop_off[0], hip + self.hop_off[1]],
+                    [false, false],
+                    0.0,
+                )
+            }
+            Hop::No => (Vec2::ZERO, [Vec2::ZERO; 2], [false, false], 0.0),
+        }
     }
 }

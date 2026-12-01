@@ -426,6 +426,10 @@ pub struct ControlConfig {
     /// lives on `WalkerConfig` (this struct is `Copy`); see
     /// [`crate::walker::WalkerConfig::learned`].
     pub use_learned: bool,
+    /// The gait is the standalone kinematic walker (`LowerBodyConfig::kinematic`).
+    /// Mirrored here so the FSM can keep jump intent INSIDE the gait (a hop is a
+    /// step where both feet swing) instead of routing it to the jump stroke.
+    pub kinematic: bool,
 }
 
 impl Default for ControlConfig {
@@ -485,6 +489,7 @@ impl Default for ControlConfig {
             // The authored gait is the default; the learned path is opted into
             // by the training app / `POLICY=` deploy.
             use_learned: false,
+            kinematic: false,
         }
     }
 }
@@ -1909,10 +1914,16 @@ impl LocoState {
             // Launch: a boosted move kicks the gait through BoostStart.
             (LocoMode::Standing, Some(c)) if c.boost => LocoMode::BoostStart,
             // A plain move enters the gait directly (already up to speed).
-            (LocoMode::Standing, Some(c)) if c.jump => LocoMode::Jump,
+            // With the kinematic gait, a jump is PART of the walk (both feet go
+            // to swing), so jump intent stays in the gait instead of the stroke.
+            (LocoMode::Standing, Some(c)) if c.jump && !cfg.kinematic => LocoMode::Jump,
             // A PPO vertical jump intent (`dir.y < −0.5`) selects the hand-rolled
             // expert stroke directly from standing.
-            (LocoMode::Standing, Some(c)) if !cfg.use_learned && c.is_jump() => LocoMode::Jumping,
+            (LocoMode::Standing, Some(c))
+                if !cfg.use_learned && c.is_jump() && !cfg.kinematic =>
+            {
+                LocoMode::Jumping
+            }
             (LocoMode::Standing, Some(_)) => move_mode,
             // The impulse hop owns the body until its command is released;
             // landing is inside the stroke, never a hand-back to Standing.
@@ -1928,7 +1939,9 @@ impl LocoState {
                     move_mode
                 }
             }
-            (LocoMode::Walking, Some(c)) if !cfg.use_learned && c.is_jump() => LocoMode::Jumping,
+            (LocoMode::Walking, Some(c)) if !cfg.use_learned && c.is_jump() && !cfg.kinematic => {
+                LocoMode::Jumping
+            }
             (LocoMode::Walking, Some(_)) => LocoMode::Walking,
             (LocoMode::Learned, Some(_)) => LocoMode::Learned,
             // The stroke self-clocks and re-hops while the jump intent is held;

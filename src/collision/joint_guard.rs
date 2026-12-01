@@ -208,8 +208,17 @@ const RELEASE_ABOVE: f32 = 15.0;
 /// latched foot re-traces the surface straight down and it must land within
 /// this band of the latched plane. The nominal hit sits `standoff` (0.5) below
 /// the plane, i.e. dead center of the window — same point, same offset. A floor
-/// that sinks beyond 1 px, or a ray that misses, disarms the guard.
+/// that sinks beyond 1 px, or a ray that misses, does NOT disarm a pressed foot
+/// (see [`PRESS_KEEP_TOL`]): the guard is always active while the foot is at or
+/// below its plane, so the plane solve keeps ejecting it.
 const KEEP_ALIVE_BAND: f32 = 1.0;
+
+/// A latched foot whose signed height relative to its plane is at or below this
+/// (px) counts as PRESSED — in contact, possibly driven into the floor by a
+/// squat/stance — and the keep-alive failure keeps the latch armed instead of
+/// releasing it. Only a foot clearly above this band with a failed ray is truly
+/// airborne (floor gone) and gets released.
+const PRESS_KEEP_TOL: f32 = 3.0;
 
 /// Latches keyed by the guarded particle entity, persisting across frames.
 #[derive(Resource, Default)]
@@ -284,9 +293,24 @@ pub fn arm_particle_guards(
             let hit = Vec2::new(entry.result.point_x * scaling, -entry.result.point_y * scaling);
             reanchored.push((src, hit + latch.normal * guard_standoff()));
         } else {
-            // Disconfirmed. Let the guard go and let the contact-driven path (or the
-            // next acquisition ray) find the world again.
-            latches.latches.remove(&src);
+            // Persistence check failed. This is NOT a reason to disappear: a foot
+            // PRESSED at/below its plane (the squat/stance driving it toward the
+            // floor) cannot see the plane from inside the slab — exactly when the
+            // guard must hold so the solve ejects it back. Only a foot genuinely
+            // ABOVE the plane with the surface gone gets released (the contact
+            // ends; the next motion ray re-acquires). Keeping the guard armed here
+            // is what makes the latch "always active" — no handoff hole.
+            let pressed = particles
+                .get(src)
+                .map(|vp| {
+                    let pos = flip(vp.particle.pos);
+                    (pos - latch.point).dot(latch.normal) <= PRESS_KEEP_TOL
+                })
+                .unwrap_or(false);
+            if !pressed {
+                latches.latches.remove(&src);
+            }
+            // Pressed -> keep as-is (no re-anchor): the plane keeps ejecting.
         }
     }
     for (src, point) in reanchored {
