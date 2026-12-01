@@ -121,6 +121,17 @@ fn guard_pin_band() -> f32 {
     *B.get_or_init(|| env_f32("GUARD_PIN_BAND", 8.0))
 }
 
+/// `GUARD_LOG=1`: periodic latch diagnostics (temporary).
+fn guard_log() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("GUARD_LOG")
+            .map(|v| v.trim() == "1")
+            .unwrap_or(false)
+    })
+}
+
 /// engine physics space (y-down) <-> bevy world space (y-up): flip y. Both sides
 /// use the same `glam::Vec2` (the engine and bevy agree on the type — game code
 /// already passes Vec2 across this boundary for gravity and impulses).
@@ -137,8 +148,10 @@ fn flip(v: Vec2) -> Vec2 {
 ///   foot floats 0.5..8 px above the surface, so the origin has clean air (the
 ///   foot-origin degeneracy that sank pure per-frame tracing was the *resting-on*
 ///   case, which no longer occurs while a latch holds).
-/// - **unlatched** foot: the acquisition ray along its implied motion; resting
-///   particles (motion ~ 0) cast straight down so a foot already in contact arms.
+/// - **unlatched** foot: the acquisition ray, swept from the PREVIOUS position
+///   along the implied motion (proper CCD — the foot may already be inside the
+///   slab this frame, so a current-position ray would miss it). Resting particles
+///   (motion ~ 0) cast straight down so a foot already in contact arms.
 pub fn emit_particle_guard_rays(
     particles: Query<(Entity, &VelloParticle)>,
     roots: Query<&VelloCharacterPhysicsRoot>,
@@ -159,23 +172,28 @@ pub fn emit_particle_guard_rays(
             .map(|r| (r.collision_group != 0).then_some(r.collision_group))
             .unwrap_or(None);
         let p = &vp.particle;
-        let origin = flip(p.pos);
-        let (dir, max_distance) = match latches.latches.get(&entity) {
+        let pos = flip(p.pos);
+        let prev = flip(p.previous_pos);
+        let motion = pos - prev; // bevy px/tick
+        let (origin, dir, max_distance) = match latches.latches.get(&entity) {
             Some(latch) => {
-                // Keep-alive: chase the planted plane along −normal, far enough to
-                // reach it from wherever the foot is now (below the plane included —
-                // the far-face hit still gets rejected by the max-distance filter).
-                let height = (origin - latch.point).dot(latch.normal);
-                (-latch.normal, height.abs() + KEEP_ALIVE_BAND + 1.0)
+                // Keep-alive: chase the planted plane along −normal from the
+                // CURRENT position, far enough to reach it from wherever the foot
+                // is now (below the plane included — the far-face hit still gets
+                // rejected by the max-distance filter).
+                let height = (pos - latch.point).dot(latch.normal);
+                (pos, -latch.normal, height.abs() + KEEP_ALIVE_BAND + 1.0)
             }
             None => {
-                let motion = flip(p.pos - p.previous_pos); // bevy px/tick
-                let dir = if motion.length_squared() > 1e-6 {
-                    motion.normalize()
-                } else {
-                    Vec2::NEG_Y
-                };
-                (dir, motion.length() * 2.0 + RAY_EXTRA)
+                // Acquisition: sweep straight DOWN from the PREVIOUS position (CCD).
+                // A motion-direction ray is grazing-rejected for a foot landing with
+                // forward speed, so only one foot ever latched (the diagnostic showed
+                // latches stuck at 1). A down-sweep from prev catches the floor under
+                // the foot regardless of its horizontal motion, and prev — above the
+                // surface — still sees the top face even if the foot overshot into the
+                // slab this frame. Generous range so a descending foot arms before it
+                // reaches the floor; a high swing foot (above the range) stays unarmed.
+                (prev, Vec2::NEG_Y, ACQUIRE_RANGE)
             }
         };
         commands.write(VelloRayTraceCommand {
@@ -371,7 +389,9 @@ pub fn arm_particle_guards(
     }
 
     // --- arm pass: every live latch re-arms its engine guard for this frame ---
+    let mut armed = 0usize;
     for (&particle_entity, latch) in latches.latches.iter() {
+        armed += 1;
         let Ok(vp) = particles.get(particle_entity) else {
             continue;
         };
@@ -389,6 +409,35 @@ pub fn arm_particle_guards(
             guard_margin(),
             guard_pin_band(),
         );
+    }
+
+    // GUARD_LOG=1 diagnostic: are latches held through the walk, and armed?
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TICK: AtomicU64 = AtomicU64::new(0);
+        let t = TICK.fetch_add(1, Ordering::Relaxed);
+        if guard_log() && t % 30 == 0 {
+            let mut floor_engine = f32::MIN;
+            for vp in particles.iter().filter(|v| v.particle.contact_mass_max > 1.0) {
+                floor_engine = floor_engine.max(vp.particle.pos.y);
+            }
+            let mut s = String::new();
+            for (&e, l) in latches.latches.iter() {
+                if let Ok(vp) = particles.get(e) {
+                    let above = floor_engine - vp.particle.pos.y; // + above floor
+                    let lat_h = (flip(vp.particle.pos) - l.point).dot(l.normal);
+                    s.push_str(&format!(" [above={above:.1} lat_h={lat_h:.1}]"));
+                }
+            }
+            eprintln!(
+                "[guard t={}] latches={} armed={} batch={}{}",
+                t,
+                latches.latches.len(),
+                armed,
+                batch.entries.len(),
+                s
+            );
+        }
     }
 }
 
