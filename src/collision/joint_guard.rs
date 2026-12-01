@@ -207,36 +207,28 @@ pub fn emit_particle_guard_rays(
 }
 
 /// A latched stance plane: captured from a predictive ray at touchdown, then
-/// re-armed every frame until the guarded particle lifts clear — or until the
-/// keep-alive probe disconfirms the surface (the floor moved / is gone).
+/// re-armed every frame until the keep-alive probe disconfirms the surface (the
+/// floor moved / is gone).
 #[derive(Clone, Copy, Debug)]
 struct LatchedPlane {
     point: Vec2, // bevy space, standoff already applied
     normal: Vec2, // bevy space, outward (up-facing)
+    /// Frame-based suppression: set true the frame a latch is freshly created,
+    /// and the keep-alive ("collider still exists") check is skipped for exactly
+    /// the NEXT frame (N+1) — the solver is resolving that contact now, and a
+    /// ray from the not-yet-ejected foot would hit the slab's underside and
+    /// mis-anchor. Cleared on that skip; the check resumes from N+2.
+    just_latched: bool,
 }
-
-/// How far above its latched plane (px, along the normal) a particle must rise
-/// before the stance latch releases — beyond any stance bob, below a swing
-/// apex. Release hands the particle back to fresh rays + the contact path.
-/// Not on the critical path: the tangential pin self-disengages by height
-/// (`pin_band`), so a live latch through the swing is harmless.
-const RELEASE_ABOVE: f32 = 15.0;
 
 /// Keep-alive acceptance window, px (`0.0..1.0` per design): each frame the
 /// latched foot re-traces the surface straight down and it must land within
 /// this band of the latched plane. The nominal hit sits `standoff` (0.5) below
 /// the plane, i.e. dead center of the window — same point, same offset. A floor
-/// that sinks beyond 1 px, or a ray that misses, does NOT disarm a pressed foot
-/// (see [`PRESS_KEEP_TOL`]): the guard is always active while the foot is at or
-/// below its plane, so the plane solve keeps ejecting it.
+/// that sinks beyond 1 px, or a ray that misses, releases the latch (the next
+/// down-sweep re-acquires) — except the frame right after a fresh latch, which
+/// is suppressed frame-wise (see [`LatchedPlane::just_latched`]).
 const KEEP_ALIVE_BAND: f32 = 1.0;
-
-/// A latched foot whose signed height relative to its plane is at or below this
-/// (px) counts as PRESSED — in contact, possibly driven into the floor by a
-/// squat/stance — and the keep-alive failure keeps the latch armed instead of
-/// releasing it. Only a foot clearly above this band with a failed ray is truly
-/// airborne (floor gone) and gets released.
-const PRESS_KEEP_TOL: f32 = 3.0;
 
 /// Latches keyed by the guarded particle entity, persisting across frames.
 #[derive(Resource, Default)]
@@ -276,17 +268,14 @@ pub fn arm_particle_guards(
         return;
     }
 
-    // --- release pass: dropped if lift-clear, vanished, or disconfirmed --------
+    // --- release pass: drop only latches whose particle vanished. Lift and
+    // floor-loss are handled frame-wise by the keep-alive pass (no height
+    // condition here): a persistent latch through the swing is harmless (the
+    // pin only bites within `pin_band`) and pre-arms the landing. ---
     let mut released: Vec<Entity> = Vec::new();
     let mut reanchored: Vec<(Entity, Vec2)> = Vec::new();
-    for (&particle_entity, latch) in latches.latches.iter() {
-        let Ok(vp) = particles.get(particle_entity) else {
-            released.push(particle_entity);
-            continue;
-        };
-        let pos_bevy = flip(vp.particle.pos);
-        let height = (pos_bevy - latch.point).dot(latch.normal);
-        if height > RELEASE_ABOVE {
+    for (&particle_entity, _latch) in latches.latches.iter() {
+        if particles.get(particle_entity).is_err() {
             released.push(particle_entity);
         }
     }
@@ -297,6 +286,17 @@ pub fn arm_particle_guards(
     // --- keep-alive pass: live latches confirm / disconfirm on this tick's ray -
     for entry in &batch.entries {
         let src = entry.command.source_entity;
+        // Frame-based suppression: the frame right after a fresh latch (N+1),
+        // skip the "collider still exists" check entirely — the solver is
+        // resolving that contact now, and a ray from the not-yet-ejected foot
+        // would hit the slab's underside and mis-anchor. Clear the flag so the
+        // check resumes from N+2. No height/velocity condition — purely frame.
+        if let Some(l) = latches.latches.get_mut(&src) {
+            if l.just_latched {
+                l.just_latched = false;
+                continue;
+            }
+        }
         let Some(latch) = latches.latches.get(&src).copied() else {
             continue; // unlatched: handled by the acquisition pass below
         };
@@ -311,24 +311,10 @@ pub fn arm_particle_guards(
             let hit = Vec2::new(entry.result.point_x * scaling, -entry.result.point_y * scaling);
             reanchored.push((src, hit + latch.normal * guard_standoff()));
         } else {
-            // Persistence check failed. This is NOT a reason to disappear: a foot
-            // PRESSED at/below its plane (the squat/stance driving it toward the
-            // floor) cannot see the plane from inside the slab — exactly when the
-            // guard must hold so the solve ejects it back. Only a foot genuinely
-            // ABOVE the plane with the surface gone gets released (the contact
-            // ends; the next motion ray re-acquires). Keeping the guard armed here
-            // is what makes the latch "always active" — no handoff hole.
-            let pressed = particles
-                .get(src)
-                .map(|vp| {
-                    let pos = flip(vp.particle.pos);
-                    (pos - latch.point).dot(latch.normal) <= PRESS_KEEP_TOL
-                })
-                .unwrap_or(false);
-            if !pressed {
-                latches.latches.remove(&src);
-            }
-            // Pressed -> keep as-is (no re-anchor): the plane keeps ejecting.
+            // Persistence check failed on a steady frame (not the post-latch
+            // suppression frame): the surface is gone/moved — release. The next
+            // down-sweep acquisition re-arms it if the foot is still in contact.
+            latches.latches.remove(&src);
         }
     }
     for (src, point) in reanchored {
@@ -346,8 +332,15 @@ pub fn arm_particle_guards(
         let reject = |reason: &str, len: f32, maxd: f32| {
             if rejects {
                 eprintln!(
-                    "[acq] src={:?} len={:.1}/{:.1} t={:.3} -> {reason}",
-                    src, len, maxd, entry.result.t
+                    "[acq] src={:?} len={:.1}/{:.1} t={:.3} origin=({:.1},{:.1}) dir=({:.2},{:.2}) -> {reason}",
+                    src,
+                    len,
+                    maxd,
+                    entry.result.t,
+                    entry.command.origin.x,
+                    entry.command.origin.y,
+                    entry.command.direction.x,
+                    entry.command.direction.y,
                 );
             }
         };
@@ -411,6 +404,7 @@ pub fn arm_particle_guards(
             LatchedPlane {
                 point: point_bevy + normal_bevy * guard_standoff(),
                 normal: normal_bevy,
+                just_latched: true,
             },
         );
     }
@@ -453,7 +447,10 @@ pub fn arm_particle_guards(
                 if let Ok(vp) = particles.get(e) {
                     let above = floor_engine - vp.particle.pos.y; // + above floor
                     let lat_h = (flip(vp.particle.pos) - l.point).dot(l.normal);
-                    s.push_str(&format!(" [above={above:.1} lat_h={lat_h:.1}]"));
+                    s.push_str(&format!(
+                        " [above={above:.1} lat_h={lat_h:.1} plane_y={:.1} foot_y={:.1}]",
+                        l.point.y, vp.particle.pos.y
+                    ));
                 }
             }
             eprintln!(
@@ -747,6 +744,7 @@ mod tests {
         LatchedPlane {
             point: Vec2::new(10.0, 100.5),
             normal: Vec2::Y,
+            just_latched: false,
         }
     }
 

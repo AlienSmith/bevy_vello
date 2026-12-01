@@ -563,3 +563,24 @@ should pass the path rather than copy assets next to it:
 CHARACTER_JSON=$PWD/examples/collision_detection/assets/character/v10.character.json \
     tools/physics-qa/run_walker_qa.sh
 ```
+
+### Kinematic walker + joint guard
+
+The kinematic gait (`walker_control/src/kinematic.rs`) and the raytrace joint
+guard are both env-gated, so the legacy DCM/PPO path is untouched by default.
+`CAM_FOLLOW=x` is required for the hop script — `xy` (the walking default)
+cancels the vertical motion on screen.
+
+```sh
+# walk: gain (achieved/commanded speed) + penetration
+tools/physics-qa/run_walker_qa.sh kinematic2 JOINT_GUARD=1 KINEMATIC=1 \
+    SCRIPT=plans/walker_v60_120_60.json STANCE_DEPTH=0 WIN_HIDDEN=1 \
+    HIP_HEIGHT=98 BOOST_HIP_ACCEL=6000 STANCE_TS=0.27 SWING_TS=0.27
+
+# stand → hop → stand: penetration and hop height
+tools/physics-qa/run_walker_qa.sh hop JOINT_GUARD=1 KINEMATIC=1 \
+    SCRIPT=plans/walker_jump_hop_script.json CAM_FOLLOW=x
+
+# latch lifecycle (per-30-tick plane/foot state, per-ray acquisition verdicts)
+... GUARD_LOG=1
+```
