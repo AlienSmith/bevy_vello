@@ -27,8 +27,7 @@
 
 use bevy::prelude::*;
 use vello::kurbo::{
-    Affine, BezPath, CubicBez, ParamCurve, ParamCurveDeriv, ParamCurveNearest, PathEl, Point,
-    QuadBez,
+    Affine, BezPath, CubicBez, PathEl, Point, QuadBez,
 };
 
 use crate::collision::{RayTraceBatch, VelloRayTraceCommand, VELLO_COLLISION_WORLD_RATIO};
@@ -43,12 +42,13 @@ const ORIGIN_BACKOFF: f32 = 0.5;
 /// Extra lookahead beyond one tick of implied motion, px. Covers sub-stepping
 /// overshoot and the resting-ray floor (`direction = down` when motion ~ 0).
 const RAY_EXTRA: f32 = 2.0;
+/// Acquisition down-sweep range, px: reach the floor from the previous position
+/// even after a fast descent overshoots into the slab.
+const ACQUIRE_RANGE: f32 = 20.0;
 /// A crossing this shallow (|dot(normal, motion)| / |motion|) is a graze, not a
 /// stance candidate: the side choice would be noise and feet must not latch to
 /// surface lips they merely brush. Reject and let the contact fallback serve.
 const GRAZE_MIN_COS: f32 = 0.2;
-/// Engine-space projection accuracy for `CubicBez::nearest`, px.
-const NEAREST_ACCURACY: f64 = 1e-4;
 /// The armed wall sits this many px ABOVE the traced surface (`GUARD_STANDOFF`).
 /// Keeps the halfspace out of the raytrace's own tie zone: a particle resting at
 /// the wall is never exactly on the curve, so hit/miss and the t≈0 boundary stay
@@ -342,26 +342,40 @@ pub fn arm_particle_guards(
     // `ignore_collision_group`, so a surviving hit is floor or static prop.
     for entry in &batch.entries {
         let src = entry.command.source_entity;
+        let rejects = guard_log(); // capture before closure-free flow
+        let reject = |reason: &str, len: f32, maxd: f32| {
+            if rejects {
+                eprintln!(
+                    "[acq] src={:?} len={:.1}/{:.1} t={:.3} -> {reason}",
+                    src, len, maxd, entry.result.t
+                );
+            }
+        };
         if latches.latches.contains_key(&src) {
             continue; // latched stance: owned by the latch (+ keep-alive), not re-derived
         }
         let Some(hit_entity) = entry.hit_entity else {
-            continue; // miss: no latch; contact fallback stands in
+            reject("miss", 0.0, entry.command.max_distance);
+            continue; // miss: no latch
         };
         // The pipeline culls candidates by max_distance but NOT the GPU hit, so
         // an inside-the-slab ray can report its far side. Anything past the
         // commanded length is not a predictive crossing.
         let hit_len = entry.result.t as f32 / VELLO_COLLISION_WORLD_RATIO;
         if hit_len > entry.command.max_distance {
+            reject("len", hit_len, entry.command.max_distance);
             continue;
         }
         let Ok(vp) = particles.get(src) else {
+            reject("no-particle", hit_len, entry.command.max_distance);
             continue;
         };
         if vp.particle.contact_mass_max <= 1.0 {
+            reject("unmarked", hit_len, entry.command.max_distance);
             continue;
         }
         let Ok(collider) = colliders.get(hit_entity) else {
+            reject("no-collider", hit_len, entry.command.max_distance);
             continue;
         };
         // The ray's approach direction resolves which side of the hit is outside:
@@ -375,8 +389,21 @@ pub fn arm_particle_guards(
         let Some((point_bevy, normal_bevy)) =
             resolve_hit_plane(collider, &entry.result, approach)
         else {
+            reject("plane-reject", hit_len, entry.command.max_distance);
             continue; // grazes, down-facing, and unmappable hits stand down
         };
+        if rejects {
+            eprintln!(
+                "[acq] src={:?} len={:.1}/{:.1} t={:.3} idx={} -> LATCHED norm={:.3},{:.3}",
+                src,
+                hit_len,
+                entry.command.max_distance,
+                entry.result.t,
+                entry.result.cubic_index,
+                normal_bevy.x,
+                normal_bevy.y
+            );
+        }
         // Latch the wall `standoff` px above the traced surface (the halfspace
         // must not coincide with the curve the raytrace resolves against).
         latches.latches.insert(
@@ -454,6 +481,14 @@ fn resolve_hit_plane(
     result: &vello::RayTraceResult,
     approach: Vec2,
 ) -> Option<(Vec2, Vec2)> {
+    let reject = |why: &str| {
+        if guard_log() {
+            eprintln!(
+                "[resolve] cubic={} t={:.3} app=({:.2},{:.2}) -> {why}",
+                result.cubic_index, result.t, approach.x, approach.y
+            );
+        }
+    };
     // vello collision space -> bevy space: /RATIO, y-flip (inverse of the
     // encode in raytrace.rs).
     let scaling = 1.0 / VELLO_COLLISION_WORLD_RATIO;
@@ -473,68 +508,141 @@ fn resolve_hit_plane(
         m[12] as f64,
         m[13] as f64,
     ]);
-    let cubic = cubic_at(&collider.shape, result.cubic_index)?;
-    let cubic = transform_cubic(cubic, bevy_affine);
+    // Colliders are pure QUAD Bézier paths (our convention). The GPU's
+    // `cubic_index` is UNRELIABLE — it has returned an index beyond the shape's
+    // segment count for a hit whose POINT is dead-on the surface (and the same
+    // floor edge reports 0 while walking). So do NOT trust it: locate the
+    // segment nearest to the (correct) hit point and take the normal there.
+    let hp = Point::new(hit.x as f64, hit.y as f64);
+    let mut best: Option<(f64, QuadBez, f64)> = None;
+    for local_q in quads_of(&collider.shape) {
+        let q = QuadBez::new(
+            bevy_affine * local_q.p0,
+            bevy_affine * local_q.p1,
+            bevy_affine * local_q.p2,
+        );
+        let t = quad_nearest_t(q, hp);
+        let bx = q.p0.x + (2.0 * (q.p1.x - q.p0.x) + (q.p0.x - 2.0 * q.p1.x + q.p2.x) * t) * t;
+        let by = q.p0.y + (2.0 * (q.p1.y - q.p0.y) + (q.p0.y - 2.0 * q.p1.y + q.p2.y) * t) * t;
+        let d = (bx - hp.x).hypot(by - hp.y);
+        if best.as_ref().is_none_or(|(bd, _, _)| d < *bd) {
+            best = Some((d, q, t));
+        }
+    }
+    let Some((_d, q, t)) = best else {
+        reject("no-segment");
+        return None;
+    };
 
-    let nearest = cubic.nearest(Point::new(hit.x as f64, hit.y as f64), NEAREST_ACCURACY);
-    let tangent = cubic.deriv().eval(nearest.t);
-    let len = (tangent.x * tangent.x + tangent.y * tangent.y).sqrt();
-    if len <= 1e-9 {
+    // Tangent at the nearest parameter.
+    let u = q.p1 - q.p0;
+    let w = q.p2 - q.p1;
+    let tx = 2.0 * (1.0 - t) * u.x + 2.0 * t * w.x;
+    let ty = 2.0 * (1.0 - t) * u.y + 2.0 * t * w.y;
+    let len = (tx * tx + ty * ty).sqrt();
+    if len <= 1e-12 {
+        reject("degenerate");
         return None; // degenerate cusp: no meaningful tangent this tick
     }
-    let mut normal = Vec2::new(-(tangent.y / len) as f32, (tangent.x / len) as f32);
+    let mut normal = Vec2::new(-(ty / len) as f32, (tx / len) as f32);
     if normal.dot(approach) > 0.0 {
         normal = -normal; // outward = opposite the approach (keep the particle out)
     }
     if normal.dot(approach).abs() < GRAZE_MIN_COS {
+        reject("grazing");
         return None; // grazing crossing: side choice is noise, don't latch
     }
     if normal.y < MIN_UP_FACING {
+        reject("not-up");
         return None; // ceiling/wall/underside crossing: not a stance candidate
     }
     Some((hit, normal))
 }
 
-/// The `idx`-th cubic of the path, counting every Line/Quad/Curve element in
-/// order (MoveTo anchors, ClosePath ends the contour without a segment).
-fn cubic_at(path: &BezPath, idx: u32) -> Option<CubicBez> {
+/// Every segment of the collider path as a quad Bézier (collider convention:
+/// quads; `LineTo` → degenerate quad, `CurveTo` → subdivided quads). Used to
+/// locate the hit surface by nearest-distance rather than the unreliable GPU
+/// `cubic_index`.
+fn quads_of(path: &BezPath) -> Vec<QuadBez> {
+    let mut out = Vec::new();
     let mut current = Point::ORIGIN;
     let mut start = Point::ORIGIN;
-    let mut count = 0u32;
     for el in path.elements() {
-        let cubic = match el {
+        match *el {
             PathEl::MoveTo(p) => {
-                current = *p;
-                start = *p;
-                continue;
+                current = p;
+                start = p;
             }
-            PathEl::LineTo(p) => CubicBez::new(
-                current,
-                current.lerp(*p, 1.0 / 3.0),
-                current.lerp(*p, 2.0 / 3.0),
-                *p,
-            ),
-            PathEl::QuadTo(c, p) => QuadBez::new(current, *c, *p).raise(),
-            PathEl::CurveTo(c1, c2, p) => CubicBez::new(current, *c1, *c2, *p),
-            PathEl::ClosePath => {
-                current = start;
-                continue;
+            PathEl::LineTo(p) => {
+                out.push(QuadBez::new(current, current.lerp(p, 0.5), p));
+                current = p;
             }
-        };
-        if count == idx {
-            return Some(cubic);
-        }
-        count += 1;
-        match el {
-            PathEl::LineTo(p) | PathEl::QuadTo(_, p) | PathEl::CurveTo(_, _, p) => current = *p,
-            _ => {}
+            PathEl::QuadTo(c, p) => {
+                out.push(QuadBez::new(current, c, p));
+                current = p;
+            }
+            PathEl::CurveTo(c1, c2, p) => {
+                for (_, _, quad) in CubicBez::new(current, c1, c2, p).to_quads(0.1) {
+                    out.push(quad);
+                }
+                current = p;
+            }
+            PathEl::ClosePath => current = start,
         }
     }
-    None
+    out
 }
 
-fn transform_cubic(c: CubicBez, a: Affine) -> CubicBez {
-    CubicBez::new(a * c.p0, a * c.p1, a * c.p2, a * c.p3)
+/// Nearest parameter `t ∈ [0,1]` of `p` on quad `q`: solve D'(t) = 0, the
+/// cubic in `t` from |B(t) − p|², by refining a uniform seed grid with Newton.
+/// Direct (no curve-crate nearest-point solver); exact for the on-curve hits
+/// the raytrace returns.
+fn quad_nearest_t(q: QuadBez, p: Point) -> f64 {
+    // B(t) = P0 + 2u t + v t², u = P1−P0, v = P0 − 2P1 + P2
+    let a = q.p0 - p;
+    let u = q.p1 - q.p0;
+    let v = q.p0.to_vec2() - q.p1.to_vec2() * 2.0 + q.p2.to_vec2();
+    // D'(t)/2 = a·u + (a·v + 2u·u)t + 3(u·v)t² + (v·v)t³
+    let c0 = a.x * u.x + a.y * u.y;
+    let c1 = a.x * v.x + a.y * v.y + 2.0 * (u.x * u.x + u.y * u.y);
+    let c2 = 3.0 * (u.x * v.x + u.y * v.y);
+    let c3 = v.x * v.x + v.y * v.y;
+    let f = |t: f64| ((c3 * t + c2) * t + c1) * t + c0;
+    let fp = |t: f64| (3.0 * c3 * t + 2.0 * c2) * t + c1;
+    let eval = |t: f64| {
+        let bx = q.p0.x + (2.0 * u.x + v.x * t) * t;
+        let by = q.p0.y + (2.0 * u.y + v.y * t) * t;
+        let dx = bx - p.x;
+        let dy = by - p.y;
+        dx * dx + dy * dy
+    };
+    let mut best_t = 0.0f64;
+    let mut best_d = f64::MAX;
+    for k in 0..20 {
+        let mut t = k as f64 / 19.0;
+        for _ in 0..8 {
+            let d = fp(t);
+            if d.abs() < 1e-12 {
+                break;
+            }
+            let nt = t - f(t) / d;
+            if !nt.is_finite() {
+                break;
+            }
+            t = nt;
+        }
+        // Endpoints are candidates too (the closest point can sit at a corner).
+        let t = if k == 0 || k == 19 { t.clamp(0.0, 1.0) } else { t };
+        if !(0.0..=1.0).contains(&t) {
+            continue;
+        }
+        let d = eval(t);
+        if d < best_d {
+            best_d = d;
+            best_t = t;
+        }
+    }
+    best_t
 }
 
 #[cfg(test)]
@@ -556,11 +664,8 @@ mod tests {
         for i in 0..4 {
             let a = corners[i];
             let b = corners[(i + 1) % 4];
-            p.curve_to(
-                a.lerp(b, 1.0 / 3.0),
-                a.lerp(b, 2.0 / 3.0),
-                b,
-            );
+            // Collider convention: edges are QUAD Béziers (control = midpoint).
+            p.quad_to(a.lerp(b, 0.5), b);
         }
         p.close_path();
         p
@@ -688,28 +793,29 @@ mod tests {
     }
 
     #[test]
-    fn cubic_at_counts_quads_and_lines_as_cubics_in_path_order() {
+    fn quads_of_enumerates_lines_and_quads_in_path_order() {
         let mut p = BezPath::new();
         p.move_to(Point::new(0.0, 0.0));
-        p.line_to(Point::new(10.0, 0.0)); // idx 0
-        p.quad_to(Point::new(15.0, 5.0), Point::new(10.0, 10.0)); // idx 1
-        p.curve_to(
-            Point::new(5.0, 12.0),
-            Point::new(-5.0, 12.0),
-            Point::new(0.0, 20.0),
-        ); // idx 2
-        let l = cubic_at(&p, 0).unwrap();
+        p.line_to(Point::new(10.0, 0.0)); // segment 0
+        p.quad_to(Point::new(15.0, 5.0), Point::new(10.0, 10.0)); // segment 1
+        let segs = quads_of(&p);
+        assert_eq!(segs.len(), 2, "line + quad = 2 segments");
         assert!(
-            (l.p3.x - 10.0).abs() < 1e-9 && l.p3.y.abs() < 1e-9,
-            "line -> straight cubic"
+            (segs[0].p2.x - 10.0).abs() < 1e-9 && segs[0].p2.y.abs() < 1e-9,
+            "line -> degenerate quad lands on the end"
         );
-        let q = cubic_at(&p, 1).unwrap();
         assert!(
-            (q.p3.x - 10.0).abs() < 1e-9 && (q.p3.y - 10.0).abs() < 1e-9,
-            "quad raised to cubic"
+            (segs[1].p2.x - 10.0).abs() < 1e-9 && (segs[1].p2.y - 10.0).abs() < 1e-9,
+            "quad endpoint matches"
         );
-        let c = cubic_at(&p, 2).unwrap();
-        assert!((c.p3.y - 20.0).abs() < 1e-9, "curve passthrough");
-        assert!(cubic_at(&p, 3).is_none(), "out of range -> None, no panic");
+    }
+
+    #[test]
+    fn quad_nearest_t_is_exact_for_on_curve_point() {
+        // A straight quad along x: the nearest t to a point on the segment
+        // equals the fractional position.
+        let q = QuadBez::new(Point::new(0.0, 0.0), Point::new(5.0, 0.0), Point::new(10.0, 0.0));
+        let t = quad_nearest_t(q, Point::new(7.0, 0.0));
+        assert!((t - 0.7).abs() < 1e-3, "fractional position: {t}");
     }
 }

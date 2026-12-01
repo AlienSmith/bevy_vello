@@ -25,6 +25,24 @@ pub struct RayTraceCommandQueue {
     pub commands: Vec<VelloRayTraceCommand>,
 }
 
+/// Number of cubics a collider shape contributes to the ray scene. The path
+/// encoder emits exactly one cubic per line/quad/curve element (quads are the
+/// collider convention), so this matches the GPU's segment-by-segment count —
+/// used to maintain the global cubic base per encoded (ray, shape) pair.
+fn cubic_count(path: &vello::kurbo::BezPath) -> u32 {
+    path.elements()
+        .iter()
+        .filter(|el| {
+            matches!(
+                el,
+                vello::kurbo::PathEl::LineTo(_)
+                    | vello::kurbo::PathEl::QuadTo(..)
+                    | vello::kurbo::PathEl::CurveTo(..)
+            )
+        })
+        .count() as u32
+}
+
 /// Runs broad phase ray-AABB scan for each queued ray against all colliders,
 /// builds a [`vello::RayTraceScene`], executes GPU ray tracing synchronously,
 /// and populates [`RayTraceBatch`] with the closest hit per ray.
@@ -62,9 +80,21 @@ pub fn run_gpu_raytrace(
 
     // Build the RayTraceScene: encode one (ray, shape) pair per candidate,
     // tracking which ray each pair belongs to for result reconstruction.
+    //
+    // The GPU reports `cubic_index` as a GLOBAL index into the concatenated
+    // cubic buffer across every encoded shape (cubics[global_id.x] in the tile
+    // stage) — NOT an index within the hit shape. So shape #N's results are
+    // offset by the total segments of shapes 0..N-1, which are out of range for
+    // the shape itself. Each path element encodes to exactly one cubic, so we
+    // carry the running per-pair base and LATER subtract it, giving every
+    // consumer a shape-local index. (Repro: `cargo run -p raytrace --bin
+    // cubic_index_repro` — a 4-segment rect hit as the 2nd shape returned
+    // `cubic_index=4` before this normalization.)
     let mut scene = vello::RayTraceScene::new();
     let mut pair_ray_indices: Vec<usize> = Vec::new();
     let mut pair_entities: Vec<Option<Entity>> = Vec::new();
+    let mut pair_base: Vec<u32> = Vec::new();
+    let mut base: u32 = 0;
 
     for (ray_idx, rc) in ray_candidates.iter().enumerate() {
         if rc.candidates.is_empty() {
@@ -93,6 +123,8 @@ pub fn run_gpu_raytrace(
                 scene.encode_ray_shape(ray_origin_vello, ray_dir_vello, &collider.shape, affine);
                 pair_ray_indices.push(ray_idx);
                 pair_entities.push(Some(entity));
+                pair_base.push(base);
+                base += cubic_count(&collider.shape);
             }
         }
     }
@@ -103,7 +135,8 @@ pub fn run_gpu_raytrace(
     // results.len() == number of encoded (ray, shape) pairs.
     // For each ray, pick the closest positive t.
     let num_rays = ray_candidates.len();
-    let mut best_per_ray: Vec<Option<(f32, Entity, vello::RayTraceResult)>> = vec![None; num_rays];
+    let mut best_per_ray: Vec<Option<(f32, Entity, vello::RayTraceResult, u32)>> =
+        vec![None; num_rays];
 
     for (pair_idx, result) in results.iter().enumerate() {
         if pair_idx >= pair_ray_indices.len() {
@@ -117,23 +150,27 @@ pub fn run_gpu_raytrace(
         if result.t >= 0.0 {
             let replace = match &best_per_ray[ray_idx] {
                 None => true,
-                Some((best_t, _, _)) => result.t < *best_t,
+                Some((best_t, _, _, _)) => result.t < *best_t,
             };
             if replace {
-                best_per_ray[ray_idx] = pair_entities[pair_idx].map(|e| (result.t, e, *result));
+                best_per_ray[ray_idx] = pair_entities[pair_idx]
+                    .map(|e| (result.t, e, *result, pair_base[pair_idx]));
             }
         }
     }
 
-    // Populate batch
+    // Populate batch; normalize each reported cubic_index to be SHAPE-LOCAL
+    // (global index minus the shape's base in the scene).
     batch.entries.clear();
     for (ray_idx, rc) in ray_candidates.iter().enumerate() {
         let cmd = rc.cmd.clone();
         match &best_per_ray[ray_idx] {
-            Some((_t, entity, result)) => {
+            Some((_t, entity, result, base)) => {
+                let mut local = *result;
+                local.cubic_index = local.cubic_index.saturating_sub(*base);
                 batch.entries.push(RayTraceBatchEntry {
                     command: cmd,
-                    result: *result,
+                    result: local,
                     hit_entity: Some(*entity),
                 });
             }
