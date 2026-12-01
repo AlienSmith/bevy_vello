@@ -1681,6 +1681,9 @@ impl Step for JumpCtrl {
 pub enum Controller {
     Standing(StandingCtrl),
     Walking(WalkingCtrl),
+    /// The standalone kinematic walker (2× foot law). Selected for move commands
+    /// when [`LowerBodyConfig::kinematic`] is on; reports [`LocoMode::Walking`].
+    Kinematic(crate::kinematic::KinematicWalkCtrl),
     BoostStart(BoostStartCtrl),
     Jump(JumpCtrl),
     /// The learned policy behind the same seam (`plans/ppo-learned-walker.md`).
@@ -1706,7 +1709,13 @@ impl Controller {
     ) -> Self {
         match mode {
             LocoMode::Standing => Controller::Standing(StandingCtrl::new(lower)),
-            LocoMode::Walking => Controller::Walking(WalkingCtrl::new(lower)),
+            LocoMode::Walking => {
+                if lower.kinematic {
+                    Controller::Kinematic(crate::kinematic::KinematicWalkCtrl::new(lower))
+                } else {
+                    Controller::Walking(WalkingCtrl::new(lower))
+                }
+            }
             LocoMode::BoostStart => Controller::BoostStart(BoostStartCtrl::new(lower)),
             LocoMode::Jump => Controller::Jump(JumpCtrl::new(lower)),
             LocoMode::Learned => match learned {
@@ -1730,6 +1739,7 @@ impl Controller {
         match self {
             Controller::Standing(c) => c.step(cmd, fiction, cfg, dt, facing),
             Controller::Walking(c) => c.step(cmd, fiction, cfg, dt, facing),
+            Controller::Kinematic(c) => c.step(cmd, fiction, cfg, dt, facing),
             Controller::BoostStart(c) => c.step(cmd, fiction, cfg, dt, facing),
             Controller::Jump(c) => c.step(cmd, fiction, cfg, dt, facing),
             Controller::Learned(c) => c.step(cmd, fiction, cfg, dt, facing),
@@ -1742,6 +1752,7 @@ impl Controller {
         match self {
             Controller::Standing(c) => c.mode(),
             Controller::Walking(c) => c.mode(),
+            Controller::Kinematic(c) => c.mode(),
             Controller::BoostStart(c) => c.mode(),
             Controller::Jump(c) => c.mode(),
             Controller::Learned(c) => c.mode(),

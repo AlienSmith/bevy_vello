@@ -288,6 +288,15 @@ fn apply_lower_env(cfg: &mut walker_math::LowerBodyConfig) {
     if let Some(v) = env_f32("HIP_HEIGHT") {
         cfg.hip_height = v;
     }
+    // `KINEMATIC=1`: swap the deadbeat DCM gait for the standalone kinematic
+    // walker (2x foot law). Needs the upright couple + welded feet to hold.
+    if let Some(v) = env_f32("KINEMATIC") {
+        cfg.kinematic = v != 0.0;
+    }
+    // `KIN_STRIDE=<px>`: same-foot stride for the kinematic walker (default 120).
+    if let Some(v) = env_f32("KIN_STRIDE") {
+        cfg.kin_stride = v;
+    }
     if let Some(v) = env_f32("STANCE_TS") {
         cfg.stance_duration_ts = v;
     }

@@ -11,6 +11,7 @@ pub mod emit;
 pub mod jump;
 pub mod jump_clip;
 pub mod jump_residual;
+pub mod kinematic;
 pub mod learned;
 pub mod observe;
 pub mod plugin;

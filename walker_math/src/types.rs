@@ -113,6 +113,14 @@ pub struct LowerBodyConfig {
     pub step_height: f32,
     /// World y of the flat floor line.
     pub floor_y: f32,
+    /// Use the standalone kinematic walker (2× foot law, stance=swing=stride/2v)
+    /// for move commands instead of the deadbeat DCM gait. Assumes the upright
+    /// couple (vertical spine) + welded stance feet + stiff legs; with those the
+    /// pendulum's unstable mode is gone and locomotion is pure kinematics.
+    pub kinematic: bool,
+    /// Same-foot stride length, px, for the kinematic walker. Body advance per
+    /// step = stride/2; stance and swing each last (stride/2)/speed.
+    pub kin_stride: f32,
     /// Knee bend direction: +1 = knee in front of the hip→foot line, -1 = behind.
     pub bend_sign: f32,
     /// Which way the body faces: +1 = facing +x (right, default), -1 = facing -x.
@@ -355,6 +363,8 @@ impl Default for LowerBodyConfig {
             dcm_tc: 0.0,
             step_height: 28.0,
             floor_y: 0.0,
+            kinematic: false,
+            kin_stride: 120.0,
             bend_sign: 1.0,
             facing: 1.0,
             crouch: false,
