@@ -297,6 +297,14 @@ fn apply_lower_env(cfg: &mut walker_math::LowerBodyConfig) {
     if let Some(v) = env_f32("KIN_STRIDE") {
         cfg.kin_stride = v;
     }
+    // `KIN_SWING=<s>`: swing duration / cadence for the kinematic walker (0.5).
+    if let Some(v) = env_f32("KIN_SWING") {
+        cfg.kin_swing_time = v;
+    }
+    // `KIN_STANCE_RATIO=<f>`: stance/swing time ratio (1.0 = point-to-point).
+    if let Some(v) = env_f32("KIN_STANCE_RATIO") {
+        cfg.kin_stance_ratio = v;
+    }
     if let Some(v) = env_f32("STANCE_TS") {
         cfg.stance_duration_ts = v;
     }

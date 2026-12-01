@@ -118,9 +118,15 @@ pub struct LowerBodyConfig {
     /// couple (vertical spine) + welded stance feet + stiff legs; with those the
     /// pendulum's unstable mode is gone and locomotion is pure kinematics.
     pub kinematic: bool,
-    /// Same-foot stride length, px, for the kinematic walker. Body advance per
-    /// step = stride/2; stance and swing each last (stride/2)/speed.
+    /// Same-foot stride length, px, for the kinematic walker — the CAP on step
+    /// length (leg reach). The actual step length scales with speed below it.
     pub kin_stride: f32,
+    /// Swing duration, s (cadence), for the kinematic walker. Step length =
+    /// speed * this; a slower cadence gives the legs time to deliver each step.
+    pub kin_swing_time: f32,
+    /// Stance/swing time ratio for the kinematic walker. 1.0 = point-to-point;
+    /// >1.0 = double support. The support guard forbids flight regardless.
+    pub kin_stance_ratio: f32,
     /// Knee bend direction: +1 = knee in front of the hip→foot line, -1 = behind.
     pub bend_sign: f32,
     /// Which way the body faces: +1 = facing +x (right, default), -1 = facing -x.
@@ -365,6 +371,8 @@ impl Default for LowerBodyConfig {
             floor_y: 0.0,
             kinematic: false,
             kin_stride: 120.0,
+            kin_swing_time: 0.5,
+            kin_stance_ratio: 1.0,
             bend_sign: 1.0,
             facing: 1.0,
             crouch: false,
