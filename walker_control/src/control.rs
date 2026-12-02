@@ -446,6 +446,14 @@ pub struct ControlConfig {
     /// Double-support dwell, seconds, between one foot's touchdown and the
     /// other's lift-off. Also sets the stance estimate used for the swing lead
     /// (`T_stance ≈ swing_ts + 2·double_ts`).
+    ///
+    /// Default **0**: the swings run back-to-back (one foot is always the
+    /// support) instead of pausing with both planted. A 0.10 s dwell was
+    /// measured as 13 frames of double support between every swing; removing
+    /// it raised the walking speed 18.7 → 22.8 px/s with the same hip height
+    /// and regular plant spacing. The FSM still needs the touchdown tick to
+    /// register the new stance pin, so ~1-2 ticks of overlap remain — that is
+    /// the discrete handoff, not a dwell.
     pub walk_double_ts: f32,
     /// Torso velocity servo gain, 1/s: `α = kp·(v_ref − v_hip.x)`. The drive
     /// is applied to `P2`+`P3` as a per-tick impulse (see
@@ -533,7 +541,10 @@ impl Default for ControlConfig {
             // extension. Sweepable with WALK_HIP_HEIGHT.
             walk_hip_height: 92.0,
             walk_crouch_ts: 0.25,
-            walk_double_ts: 0.10,
+            // No double-support dwell: the next swing starts as the previous
+            // foot lands (see the field docs). A 0.10 s dwell was 13 frames of
+            // both-feet-planted between every swing.
+            walk_double_ts: 0.0,
             // 120 px/s of error ⇒ 360 px/s², inside a ~0.35 g foot budget;
             // clamp so a slipped foot is never asked for more than it can hold.
             walk_force_kp: 3.0,
@@ -889,8 +900,14 @@ impl Step for WalkingCtrl {
             WalkPhase::Swing => {
                 self.timer += dt;
                 if self.timer >= self.swing_ts {
-                    // Touchdown: the commanded plant becomes the new pin.
-                    self.pin_x[self.swing_leg] = self.swing_to_x;
+                    // Touchdown: freeze the pin at where the foot ACTUALLY
+                    // landed, not the predicted command. `swing_to_x` is a
+                    // lookahead guess and the foot can plant a few px off it;
+                    // using the command as the pin makes the leg servo drag the
+                    // planted foot toward a point it is not on — a source of
+                    // stance slide. Pinning the measured x gives the servo
+                    // zero horizontal pull once loaded.
+                    self.pin_x[self.swing_leg] = fiction.feet[self.swing_leg].pos.x;
                     self.swing_leg = 1 - self.swing_leg;
                     self.phase = WalkPhase::DoubleSupport;
                     self.timer = 0.0;
@@ -910,9 +927,21 @@ impl Step for WalkingCtrl {
         let mut stance = [true; 2];
         for i in 0..2 {
             if swing && i == self.swing_leg {
-                let e = smoothstep01(u);
+                // Quintic ease for x: zero velocity AND zero acceleration at
+                // both ends, so the foot does not jerk sideways at lift-off or
+                // plant.
+                let e = smootherstep01(u);
                 let x = self.swing_from_x + (self.swing_to_x - self.swing_from_x) * e;
-                let lift = self.step_height * (std::f32::consts::PI * u).sin();
+                // `sin²` bell for the lift: zero slope at u=0 and u=1, unlike
+                // `sin`, which leaves/arrives with `π·step_height` of vertical
+                // speed. Measured with `sin`, the target dropped ~230 px/s into
+                // touchdown, the foot lagged ~12 px above it, then snapped down
+                // one tick later (855 px/s). The bell lets the foot settle.
+                // (A ground-hold variant that flattened the last 20 % was
+                // rejected: commanding the foot to the floor while it is still
+                // flagged swing fights the contact and launched the body.)
+                let s = (std::f32::consts::PI * u).sin();
+                let lift = self.step_height * s * s;
                 feet[i] = Vec2::new(x, fiction.hip.y + depth - lift);
                 stance[i] = false;
             } else {
@@ -2017,6 +2046,14 @@ fn clamp_len(off: Vec2, max: f32) -> Vec2 {
 fn smoothstep01(x: f32) -> f32 {
     let x = x.clamp(0.0, 1.0);
     x * x * (3.0 - 2.0 * x)
+}
+
+/// Quintic ease 0→1 with zero first AND second derivative at both ends. Used
+/// for the swing foot's horizontal travel: `smoothstep01` still steps on the
+/// acceleration at lift-off/plant, which reads as a sideways flick.
+fn smootherstep01(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    x * x * x * (x * (x * 6.0 - 15.0) + 10.0)
 }
 
 /// The boost release event: has the DCM `ξ ≈ com + v_com·boost_lead_tau`
