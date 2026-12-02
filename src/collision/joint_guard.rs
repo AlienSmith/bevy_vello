@@ -5,10 +5,13 @@
 //! (detect late in tick N, respond early in tick N+1):
 //!
 //! - [`emit_particle_guard_rays`] (FixedUpdate, before `collect_raytrace_commands`):
-//!   for every skeleton particle flagged `contact_mass_max > 1.0`, cast a ray along
-//!   the particle's implied motion through the existing GPU raytrace pipeline. The
-//!   particle's own entity is the command's `source_entity`, so results attribute
-//!   back per particle with no extra tagging.
+//!   for every skeleton particle flagged `contact_mass_max > 1.0`, sweep the
+//!   particle's TRUE last-frame→this-frame segment straight down through the
+//!   existing GPU raytrace pipeline — positions tracked by this module, because
+//!   the engine's `previous_pos` is a velocity carrier (substep-reset,
+//!   damping/kinematic-rewritten), not history. The particle's own entity is
+//!   the command's `source_entity`, so results attribute back per particle with
+//!   no extra tagging.
 //! - [`arm_particle_guards`] (FixedUpdate, before `update_constraint_world`): read
 //!   the raytrace batch, resolve the hit plane (point + outward normal — CPU-side
 //!   cubic projection, since the GPU result carries no normal), and arm the engine
@@ -148,9 +151,10 @@ fn flip(v: Vec2) -> Vec2 {
 }
 
 /// Emit one CCD acquisition ray per flagged joint particle: a straight-DOWN
-/// sweep of this tick's motion, from the PREVIOUS position down to the current
-/// height plus [`CCD_MARGIN`] — never past the current position (no predictive
-/// branch; the guard always resolves one frame late, matching the pipeline).
+/// sweep of the tracked previous-frame→this-frame segment, from the recorded
+/// `prev` position down to the current height plus [`CCD_MARGIN`] — never past
+/// the current position (no predictive branch; the guard always resolves one
+/// frame late, matching the pipeline).
 ///
 /// A particle whose hold is still live after this tick's arm pass emits
 /// NOTHING. Because arm runs first in the chain and expires its second frame
@@ -160,7 +164,7 @@ fn flip(v: Vec2) -> Vec2 {
 pub fn emit_particle_guard_rays(
     particles: Query<(Entity, &VelloParticle)>,
     roots: Query<&VelloCharacterPhysicsRoot>,
-    latches: Res<JointGuardLatches>,
+    mut latches: ResMut<JointGuardLatches>,
     mut commands: EventWriter<VelloRayTraceCommand>,
 ) {
     if !joint_guard_enabled() {
@@ -182,16 +186,22 @@ pub fn emit_particle_guard_rays(
             .get(vp.root_entity)
             .map(|r| (r.collision_group != 0).then_some(r.collision_group))
             .unwrap_or(None);
-        let p = &vp.particle;
-        let pos = flip(p.pos);
-        let prev = flip(p.previous_pos);
-        let motion = pos - prev; // bevy px/tick
+        let pos = flip(vp.particle.pos);
+        // TRUE frame history, ours: the position this particle had at the last
+        // emit (previous frame's post-solve state). The engine's `previous_pos`
+        // is a velocity carrier — reset every substep, rewritten by damping and
+        // kinematic kicks — so it cannot bound a CCD sweep. Because a hold
+        // suppresses emission for one frame, this `prev` is two frames old on
+        // the re-probe: the sweep then covers the skipped frame too, so no
+        // crossing can hide in the gap.
+        let prev = latches.history.get(&entity).map_or(pos, |h| h.cur);
+        latches.history.insert(entity, FrameSegment { prev, cur: pos });
         // A motion-direction ray is grazing-rejected for a foot landing with
         // forward speed, so the sweep stays vertical (horizontal motion never
-        // lengthens the floor's crossing distance). A foot above the floor by
-        // more than one tick of fall, and a rising foot, do not arm.
+        // shortens the floor's crossing distance). A foot above the floor by
+        // more than its swept fall, and a rising foot, do not arm.
         let dir = Vec2::NEG_Y;
-        let max_distance = (-motion.y).max(0.0) + CCD_MARGIN; // bevy y-up: descended ⇒ motion.y < 0
+        let max_distance = (prev.y - pos.y).max(0.0) + CCD_MARGIN; // bevy y-up: fell ⇒ prev above pos
         commands.write(VelloRayTraceCommand {
             source_entity: entity,
             origin: prev - dir * ORIGIN_BACKOFF,
@@ -219,10 +229,27 @@ struct LatchedPlane {
 /// re-detects every 2 frames, so arming never gaps between grants.
 const GUARD_FRAMES: u8 = 2;
 
+/// One guarded particle's true per-frame position pair (bevy space), written
+/// by `emit_particle_guard_rays` and consumed by `arm_particle_guards` for the
+/// same ray — the segment the sweep actually covered.
+#[derive(Clone, Copy, Debug)]
+pub struct FrameSegment {
+    pub prev: Vec2,
+    pub cur: Vec2,
+}
+
 /// Held planes keyed by the guarded particle entity, persisting across frames.
 #[derive(Resource, Default)]
 pub struct JointGuardLatches {
     pub latches: std::collections::HashMap<Entity, LatchedPlane>,
+    /// Our OWN true position history, per guarded particle. The engine's
+    /// `previous_pos` is unusable as history: it is reset every SUBSTEP
+    /// (`predict_positions_frame` does `previous_pos = pos`), so it holds the
+    /// start of the last substep — and the solver then rewrites it as a
+    /// velocity carrier (`apply_kinematic_delta`, `damp_particle_velocity`).
+    /// The CCD sweep must cover the whole PREVIOUS-FRAME position → current
+    /// position, so `emit` records each frame's post-solve position itself.
+    pub history: std::collections::HashMap<Entity, FrameSegment>,
 }
 
 /// Arm the engine guards: one entry per tracked flagged particle, sourced from
@@ -238,6 +265,10 @@ pub fn arm_particle_guards(
     if !joint_guard_enabled() {
         return;
     }
+
+    // Guard history only matters while the particle exists (few entities — a
+    // full retain each frame is the cheap correct sweep).
+    latches.history.retain(|e, _| particles.get(*e).is_ok());
 
     // --- refresh pass: every resolved collision (re-)grants its plane --------
     // Only emitted rays appear here, and a ray is only sent on a probing or
@@ -288,8 +319,15 @@ pub fn arm_particle_guards(
             continue;
         };
         // The ray's approach direction resolves which side of the hit is outside:
-        // the guard must keep the particle against the side it came from.
-        let motion = flip(vp.particle.pos - vp.particle.previous_pos);
+        // the guard must keep the particle against the side it came from. Use the
+        // SAME tracked segment the ray swept (engine `previous_pos` lies — it is
+        // a velocity carrier, not history); the ray's own direction is the
+        // straight-down fallback while history is still empty.
+        let motion = latches
+            .history
+            .get(&src)
+            .map(|h| h.cur - h.prev)
+            .unwrap_or(entry.command.direction);
         let approach = if motion.length_squared() > 1e-6 {
             motion.normalize()
         } else {
