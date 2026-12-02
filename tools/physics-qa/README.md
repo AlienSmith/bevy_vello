@@ -584,3 +584,7 @@ tools/physics-qa/run_walker_qa.sh hop JOINT_GUARD=1 KINEMATIC=1 \
 # latch lifecycle (per-30-tick plane/foot state, per-ray acquisition verdicts)
 ... GUARD_LOG=1
 ```
+
+
+zombie@zombie-Z390-UD:~/bender/bevy_vello$ tools/physics-qa/run_walker_qa.sh 2 SCRIPT=plans/walker_v60_120_60.json WIN_HIDDEN=0 JOINT_GUARD=1 WALK_FORCE_KP=200.0 STANCE_TS=0.5 SWING_T
+S=0.5
