@@ -111,21 +111,25 @@ impl VelloConstraintWorld {
     /// Must be re-armed every frame while wanted; the engine drops it at frame end.
     /// An armed guard supersedes the contact-report-driven foot halfspace for that
     /// joint. `point`/`normal` are in engine physics space (x right, y down); the
-    /// normal points to the side the particle must stay on.
+    /// normal points to the side the particle must stay on. Resolution is
+    /// kinematic: project to the plane within the arming frame, rewrite the
+    /// carrier velocity with `friction` (0..=1: 1 = planted, 0 = slide) and
+    /// `restitution` (0..=1: 0 = dead stop, 1 = full rebound).
     pub fn add_joint_particle_collision_constraint(
         &mut self,
         character: Entity,
         joint: Entity,
         point: Vec2,
         normal: Vec2,
-        mu: f32,
+        friction: f32,
+        restitution: f32,
         pressure: f32,
         margin: f32,
         pin_band: f32,
     ) {
         if let Ok(group) = self.data.get_group_mut(character) {
             group.add_connect_joint_particle_collision(
-                &joint, point, normal, mu, pressure, margin, pin_band,
+                &joint, point, normal, friction, restitution, pressure, margin, pin_band,
             );
         }
     }

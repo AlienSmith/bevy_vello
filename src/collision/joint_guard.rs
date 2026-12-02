@@ -88,17 +88,28 @@ pub fn joint_guard_enabled() -> bool {
     })
 }
 
-/// Friction pin coefficient for armed guards. High by default: the guard exists
-/// precisely to make stance contact immovable (sliding is the enemy); tune down
-/// with `GUARD_MU` for skid feel.
-fn guard_mu() -> f32 {
+/// Coulomb friction coefficient for armed guards (unbounded). High by default:
+/// the guard exists precisely to make stance contact immovable (sliding is the
+/// enemy) — it caps tangent erase per substep at `friction · (push + pressure)`
+/// px. The budget is load-bearing: unbounded friction slingshots the boot mesh
+/// into a trampoline. Tune down with `GUARD_FRICTION` for skid feel.
+fn guard_friction() -> f32 {
     use std::sync::OnceLock;
-    static MU: OnceLock<f32> = OnceLock::new();
-    *MU.get_or_init(|| env_f32("GUARD_MU", 4.0))
+    static FR: OnceLock<f32> = OnceLock::new();
+    *FR.get_or_init(|| env_f32("GUARD_FRICTION", 4.0))
 }
 
-/// Fiction stance load in px-equivalent push-out: keeps the friction budget
-/// alive while the particle rests exactly on the plane. `GUARD_PRESSURE`.
+/// Restitution of the inward normal velocity on contact, `0..=1`. 0 by default:
+/// feet are CAUGHT, not bounced — the landing kinetically dies at the plane.
+/// Raise `GUARD_RESTITUTION` for a rubbery hop.
+fn guard_restitution() -> f32 {
+    use std::sync::OnceLock;
+    static RS: OnceLock<f32> = OnceLock::new();
+    *RS.get_or_init(|| env_f32("GUARD_RESTITUTION", 0.0))
+}
+
+/// Fiction stance load: gates the tangential weld while the particle floats
+/// near (but above) the plane, where no projection ever fires. `GUARD_PRESSURE`.
 fn guard_pressure() -> f32 {
     use std::sync::OnceLock;
     static P: OnceLock<f32> = OnceLock::new();
@@ -384,7 +395,8 @@ pub fn arm_particle_guards(
             particle_entity,
             point_engine,
             normal_engine,
-            guard_mu(),
+            guard_friction(),
+            guard_restitution(),
             guard_pressure(),
             guard_margin(),
             guard_pin_band(),
