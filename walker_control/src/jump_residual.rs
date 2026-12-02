@@ -417,6 +417,7 @@ impl Step for JumpResidual {
             // residual path with no hop at all.
             hip_vel: Vec2::ZERO,
             jump_impulse: proposal_out.jump_impulse,
+            torso_accel: Vec2::ZERO,
             plan: [Vec2::new(f32::NAN, f32::NAN); 2],
             mode: LocoMode::Jumping,
             debug: None,

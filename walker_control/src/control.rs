@@ -213,6 +213,17 @@ pub struct ControlOut {
     /// releases; applied by `actuate_stage` as an idempotent velocity write,
     /// exactly like the boost's `boost_hip_accel` on the horizontal axis.
     pub jump_impulse: f32,
+    /// **Torso drive** for this tick, px/s² (Vello world x). Zero outside the
+    /// force-driven [`WalkingCtrl`].
+    ///
+    /// This is the simple gait's only horizontal authority. It is applied by
+    /// `actuate_stage` as a real per-tick XPBD impulse to **both** torso
+    /// particles (`P2` and `P3`) with the *same* `Δv`: `J = Δv / inv_mass`,
+    /// because the solver turns an impulse into `Δpos = J·inv_mass·dt`. The
+    /// pair is driven together, so the `Upright/P3_P2` couple sees no x error
+    /// and does not eat the drive as a lean. Bounded and grounded-gated by the
+    /// controller — ground friction is the only reaction.
+    pub torso_accel: Vec2,
     /// Which controller produced this.
     pub mode: LocoMode,
     /// Walking-internals telemetry; `None` outside the gait controller.
@@ -419,6 +430,37 @@ pub struct ControlConfig {
     /// alone is the version that walks well. Default **true** (`STANCE_PIN=0`
     /// disables it).
     pub stance_pin: bool,
+    /// Simple gait **commanded hip depth**, px below the measured hip to the
+    /// foot target (Vello y-down). Smaller than the rig's standing hip→foot
+    /// distance ⇒ the leg is asked to fold, the planted foot pushes back, and
+    /// the body squats to this depth. The squat is what gives the stance leg
+    /// horizontal reach: at `reach = 110` and depth `92`, the hip can travel
+    /// `sqrt(110² − 92²) ≈ 60 px` over a pinned foot before full extension.
+    /// **Must** stay below `thigh_len + calf_len − margin` or the hip cannot
+    /// translate at all (a fully extended leg is a vertical strut).
+    pub walk_hip_height: f32,
+    /// Squat ramp, seconds. The depth eases from the measured entry depth to
+    /// [`Self::walk_hip_height`] over this window; a step is a chord-velocity
+    /// kick through the struts (see `boost_crouch_ts`).
+    pub walk_crouch_ts: f32,
+    /// Double-support dwell, seconds, between one foot's touchdown and the
+    /// other's lift-off. Also sets the stance estimate used for the swing lead
+    /// (`T_stance ≈ swing_ts + 2·double_ts`).
+    pub walk_double_ts: f32,
+    /// Torso velocity servo gain, 1/s: `α = kp·(v_ref − v_hip.x)`. The drive
+    /// is applied to `P2`+`P3` as a per-tick impulse (see
+    /// [`ControlOut::torso_accel`]). This is **the** walking authority in the
+    /// simple gait — the legs only place feet and hold height.
+    pub walk_force_kp: f32,
+    /// Torso drive saturation, px/s². Ground friction is the only reaction, so
+    /// an unbounded command just slides the stance foot; keep the requested
+    /// acceleration inside what one loaded foot can hold (≈ μ·g).
+    pub walk_force_accel_max: f32,
+    /// Speed below which a finished move command releases the gait back to
+    /// [`LocoMode::Standing`], px/s. Above it the FSM keeps `Walking` alive so
+    /// the torso servo can brake to a stop instead of the pose hold coasting
+    /// into a fall.
+    pub walk_stop_speed: f32,
     /// Route move commands through [`LocoMode::Learned`] instead of the authored
     /// [`Walking`](LocoMode::Walking) gait (`plans/ppo-learned-walker.md`).
     /// Off by default so every existing scene/test keeps the DCM pipeline; the
@@ -486,6 +528,17 @@ impl Default for ControlConfig {
             stance_press_depth: 0.0,
             // On by default: the stance foot holds its world x.
             stance_pin: true,
+            // ~12 px below the QA rig's standing hip→foot depth (~104), so the
+            // stance leg has real horizontal reach instead of standing at full
+            // extension. Sweepable with WALK_HIP_HEIGHT.
+            walk_hip_height: 92.0,
+            walk_crouch_ts: 0.25,
+            walk_double_ts: 0.10,
+            // 120 px/s of error ⇒ 360 px/s², inside a ~0.35 g foot budget;
+            // clamp so a slipped foot is never asked for more than it can hold.
+            walk_force_kp: 3.0,
+            walk_force_accel_max: 450.0,
+            walk_stop_speed: 12.0,
             // The authored gait is the default; the learned path is opted into
             // by the training app / `POLICY=` deploy.
             use_learned: false,
@@ -528,6 +581,7 @@ pub fn hold_pose(
         },
         hip_vel: fiction.v_hip,
         jump_impulse: 0.0,
+        torso_accel: Vec2::ZERO,
         plan: [Vec2::new(f32::NAN, f32::NAN); 2],
         mode,
         debug: None,
@@ -650,6 +704,7 @@ impl Step for StandingCtrl {
             },
             hip_vel: Vec2::ZERO,
             jump_impulse: 0.0,
+            torso_accel: Vec2::ZERO,
             plan: [Vec2::new(f32::NAN, f32::NAN); 2],
             mode: LocoMode::Standing,
             debug: None,
@@ -661,32 +716,249 @@ impl Step for StandingCtrl {
     }
 }
 
-/// The gait controller — **gutted 2026-12-02 for a ground-up rewrite**.
+/// Simple gait phase. Only the feet are scheduled; the body is driven by
+/// [`ControlOut::torso_accel`], and the stance legs hold it up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WalkPhase {
+    /// Both feet pinned to their world x. The next swing starts after
+    /// [`ControlConfig::walk_double_ts`] (plus the squat ramp on the first one).
+    DoubleSupport,
+    /// One foot is in the air, moving to its next plant.
+    Swing,
+}
+
+/// The **simple force-driven walk**.
 ///
-/// The old DCM/`walker_math::step_lower_body` seam is gone (git history has
-/// it: the anchor/seed frame, event-driven `GaitAuthority::Full` gait, stance
-/// pin/press, loop-3 attitude closure). Until the new walk logic lands this
-/// holds the measured rest pose so the `Controller::Walking` slot, the FSM and
-/// telemetry keep working.
+/// The architecture is deliberately split:
+///
+/// - **Torso**: a horizontal velocity servo (`walk_force_kp`) emits
+///   [`ControlOut::torso_accel`], applied by `actuate_stage` as an impulse to
+///   `P2` and `P3` together. The upright couple therefore never sees a spine
+///   error and does not eat the drive as a lean.
+/// - **Legs**: only two jobs — hold the body up (the hip↔foot strut + knee
+///   triangle) and place feet. A stance foot is pinned in **world x**; the
+///   swing foot arcs to a lead computed from the measured speed. There is no
+///   DCM/capture-point law: the torso servo regulates speed, the feet keep the
+///   support under it.
+/// - **Squat**: the commanded depth eases from the entry depth to
+///   [`ControlConfig::walk_hip_height`] so the stance leg has horizontal reach.
+///   At full extension a pinned foot + rigid strut leaves the hip no horizontal
+///   travel at all, so the squat is a precondition, not a style choice.
+///
+/// The controller integrates only schedule state (phase clock, pins, swing
+/// endpoints) and reads the body through [`Fiction`] — Law 2.
 #[derive(Debug, Clone)]
-pub struct WalkingCtrl;
+pub struct WalkingCtrl {
+    /// Swing duration, seconds (from [`LowerBodyConfig::swing_duration_ts`]).
+    swing_ts: f32,
+    /// Swing foot lift, px (from [`LowerBodyConfig::step_height`]).
+    step_height: f32,
+    /// Full leg reach `thigh_len + calf_len`, px.
+    reach: f32,
+
+    seeded: bool,
+    /// Seconds since the gait began (squat + force ramp clock).
+    since: f32,
+    /// Measured hip→foot depth at entry, evaluated into the squat.
+    entry_depth: f32,
+
+    phase: WalkPhase,
+    timer: f32,
+    /// Foot that swings at the next lift-off.
+    swing_leg: usize,
+    /// World x of each stance pin.
+    pin_x: [f32; 2],
+    swing_from_x: f32,
+    swing_to_x: f32,
+    /// Completed swings; the first lift-off also waits out the squat ramp.
+    steps: u32,
+}
 
 impl WalkingCtrl {
-    pub fn new(_cfg: &LowerBodyConfig) -> Self {
-        Self
+    pub fn new(cfg: &LowerBodyConfig) -> Self {
+        Self {
+            swing_ts: cfg.swing_duration_ts.max(0.05),
+            step_height: cfg.step_height.max(0.0),
+            reach: (cfg.thigh_len + cfg.calf_len).max(1.0),
+            seeded: false,
+            since: 0.0,
+            entry_depth: 0.0,
+            phase: WalkPhase::DoubleSupport,
+            timer: 0.0,
+            swing_leg: 0,
+            pin_x: [0.0; 2],
+            swing_from_x: 0.0,
+            swing_to_x: 0.0,
+            steps: 0,
+        }
+    }
+
+    /// Travel sign from the command, falling back to facing.
+    fn travel_sign(cmd: &Command, facing: f32) -> f32 {
+        let vx = cmd.vx();
+        if vx.abs() > 1e-3 {
+            vx.signum()
+        } else if facing < 0.0 {
+            -1.0
+        } else {
+            1.0
+        }
+    }
+
+    /// First tick: latch the measured plants and pick the trailing foot to
+    /// swing first (the front foot supports the first step).
+    fn seed(&mut self, cmd: &Command, fiction: &Fiction, facing: f32) {
+        self.seeded = true;
+        self.since = 0.0;
+        self.phase = WalkPhase::DoubleSupport;
+        self.timer = 0.0;
+        self.steps = 0;
+
+        let mut depth = 0.0;
+        for i in 0..2 {
+            self.pin_x[i] = fiction.feet[i].pos.x;
+            depth += (fiction.feet[i].pos.y - fiction.hip.y) * 0.5;
+        }
+        self.entry_depth = depth.clamp(20.0, self.reach);
+
+        let s = Self::travel_sign(cmd, facing);
+        let behind = |i: usize| (fiction.feet[i].pos.x - fiction.hip.x) * s;
+        self.swing_leg = if behind(0) <= behind(1) { 0 } else { 1 };
+        self.swing_from_x = self.pin_x[self.swing_leg];
+        self.swing_to_x = self.swing_from_x;
     }
 }
 
 impl Step for WalkingCtrl {
     fn step(
         &mut self,
-        _cmd: &Command,
+        cmd: &Command,
         fiction: &Fiction,
         cfg: &ControlConfig,
-        _dt: f32,
+        dt: f32,
         facing: f32,
     ) -> ControlOut {
-        hold_pose(fiction, cfg, LocoMode::Walking, facing)
+        if !self.seeded {
+            self.seed(cmd, fiction, facing);
+        }
+        let dt = dt.max(0.0);
+        self.since += dt;
+        let crouch_t = cfg.walk_crouch_ts.max(1e-3);
+
+        // ---- Squat: ease the commanded hip→foot depth down ----
+        let ramp = smoothstep01(self.since / crouch_t);
+        let depth = (self.entry_depth
+            + (cfg.walk_hip_height - self.entry_depth) * ramp)
+            .clamp(20.0, (self.reach - 4.0).max(20.0));
+        // Horizontal room the stance leg has at this depth (90 % of the
+        // geometric maximum, so the pose never asks for full extension).
+        let max_dx = (self.reach * self.reach - depth * depth)
+            .max(1.0)
+            .sqrt()
+            * 0.9;
+
+        let v_cmd = cmd.vx();
+        let s = Self::travel_sign(cmd, facing);
+
+        // ---- Gait clock: double support → swing → double support ----
+        match self.phase {
+            WalkPhase::DoubleSupport => {
+                self.timer += dt;
+                let wait = if self.steps == 0 {
+                    crouch_t + cfg.walk_double_ts.max(0.0)
+                } else {
+                    cfg.walk_double_ts.max(0.0)
+                };
+                if self.timer >= wait {
+                    // The feet FOLLOW the body: place the plant from the hip's
+                    // REAL horizontal speed, never from the command. The legs
+                    // are decorative horizontally — the torso drive is the only
+                    // thing that moves the hip, so the stride must be sized by
+                    // what the hip is actually doing. Sizing by `v_cmd` (or a
+                    // blend) places each foot for a speed the body has not
+                    // reached, and the plants ratchet ahead of the hip.
+                    let v_along = (fiction.v_hip.x * s).max(0.0);
+                    let stance_est = self.swing_ts + 2.0 * cfg.walk_double_ts.max(0.0);
+                    let lead = v_along * (self.swing_ts + 0.5 * stance_est);
+                    self.swing_from_x = self.pin_x[self.swing_leg];
+                    self.swing_to_x = fiction.hip.x + s * lead.clamp(0.0, max_dx);
+                    self.phase = WalkPhase::Swing;
+                    self.timer = 0.0;
+                }
+            }
+            WalkPhase::Swing => {
+                self.timer += dt;
+                if self.timer >= self.swing_ts {
+                    // Touchdown: the commanded plant becomes the new pin.
+                    self.pin_x[self.swing_leg] = self.swing_to_x;
+                    self.swing_leg = 1 - self.swing_leg;
+                    self.phase = WalkPhase::DoubleSupport;
+                    self.timer = 0.0;
+                    self.steps += 1;
+                }
+            }
+        }
+
+        // ---- Foot targets ----
+        let swing = self.phase == WalkPhase::Swing;
+        let u = if swing {
+            (self.timer / self.swing_ts.max(1e-3)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let mut feet = [Vec2::ZERO; 2];
+        let mut stance = [true; 2];
+        for i in 0..2 {
+            if swing && i == self.swing_leg {
+                let e = smoothstep01(u);
+                let x = self.swing_from_x + (self.swing_to_x - self.swing_from_x) * e;
+                let lift = self.step_height * (std::f32::consts::PI * u).sin();
+                feet[i] = Vec2::new(x, fiction.hip.y + depth - lift);
+                stance[i] = false;
+            } else {
+                feet[i] = Vec2::new(self.pin_x[i], fiction.hip.y + depth);
+            }
+        }
+
+        // ---- Torso drive: the gait's only horizontal authority ----
+        // Ground friction is the reaction, so the drive is grounded-gated and
+        // ramped in with the squat. `v_cmd` is 0 during the FSM's braking hold,
+        // which makes this decelerate the body to a stop.
+        let alpha = if cfg.walk_force_kp != 0.0 && fiction.grounded {
+            let err = v_cmd - fiction.v_hip.x;
+            (cfg.walk_force_kp * err)
+                .clamp(-cfg.walk_force_accel_max, cfg.walk_force_accel_max)
+                * ramp
+        } else {
+            0.0
+        };
+
+        ControlOut {
+            pose: Pose {
+                hip: fiction.hip,
+                left_foot: FootPose {
+                    pos: feet[0],
+                    stance: stance[0],
+                },
+                right_foot: FootPose {
+                    pos: feet[1],
+                    stance: stance[1],
+                },
+                facing,
+                // Reference the hip joints to the MEASURED stick, not to zero:
+                // the `Upright/P3_P2` couple owns torso attitude, and the hip
+                // servos are ~10,000x stiffer — commanding "upright" here turns
+                // them into a competing attitude loop.
+                upper_angle: fiction.lean,
+                stance_split: true,
+            },
+            hip_vel: Vec2::new(v_cmd, 0.0),
+            jump_impulse: 0.0,
+            torso_accel: Vec2::new(alpha, 0.0),
+            plan: [Vec2::new(f32::NAN, f32::NAN); 2],
+            mode: LocoMode::Walking,
+            debug: None,
+        }
     }
 
     fn mode(&self) -> LocoMode {
@@ -915,6 +1187,7 @@ impl Step for BoostStartCtrl {
             // reads the real forward creep only after the walking handover.
             hip_vel: Vec2::ZERO,
             jump_impulse: 0.0,
+            torso_accel: Vec2::ZERO,
             plan: [Vec2::new(f32::NAN, f32::NAN); 2],
             mode: LocoMode::BoostStart,
             debug: None,
@@ -1398,6 +1671,7 @@ impl Step for JumpCtrl {
             // No horizontal intent: an in-place hop.
             hip_vel: Vec2::ZERO,
             jump_impulse,
+            torso_accel: Vec2::ZERO,
             plan: [Vec2::new(f32::NAN, f32::NAN); 2],
             mode: LocoMode::Jump,
             debug: None,
@@ -1637,6 +1911,12 @@ impl LocoState {
             LocoMode::Walking
         };
         let next = match (self.mode, active) {
+            // A finished move while the body is still rolling stays in the
+            // gait so the torso servo can brake it (`v_cmd == 0`). Standing
+            // would hold the measured pose instead, coasting into a fall.
+            (LocoMode::Walking, None) if fiction.v_hip.x.abs() > cfg.walk_stop_speed => {
+                LocoMode::Walking
+            }
             // Command ended (or never started): stand, from any mode.
             (_, None) => LocoMode::Standing,
             // Launch: a boosted move kicks the gait through BoostStart.
@@ -1882,6 +2162,7 @@ mod tests {
             },
             hip_vel: Vec2::new(50.0, 0.0),
             jump_impulse: 0.0,
+            torso_accel: Vec2::ZERO,
             plan: [Vec2::new(f32::NAN, f32::NAN); 2],
             mode: LocoMode::Standing,
             debug: None,

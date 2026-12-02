@@ -357,6 +357,7 @@ impl Step for LearnedCtrl {
             // hip velocity for telemetry (the harness reads real motion).
             hip_vel: fiction.v_hip,
             jump_impulse: 0.0,
+            torso_accel: Vec2::ZERO,
             plan: [Vec2::new(f32::NAN, f32::NAN); 2],
             mode: LocoMode::Learned,
             debug: None,

@@ -290,6 +290,35 @@ pub fn actuate_stage(
         }
     }
 
+    // --- Torso drive: the simple gait's horizontal force on the body ---
+    // `ControlOut::torso_accel` is a target acceleration on the torso pair
+    // (`P2` waist + `P3` hip). Applied as a REAL impulse for this tick, not a
+    // velocity overwrite: target `Δv = α·dt`, and the solver turns an impulse
+    // into `Δpos = J·inv_mass·dt` (so `Δv = J·inv_mass`), hence
+    // `J = α·dt / inv_mass`. Driving both particles with the same `Δv` keeps
+    // the `Upright/P3_P2` couple at zero error (no torque is fed to the spine).
+    // The two leg part-lists SHARE these particles, so iterate only the left
+    // list (its first two parts are the torso) — once each, like the jump.
+    if out.torso_accel.length_squared() > 0.0 {
+        let dt = w.observer.fiction.dt.max(0.0);
+        if dt > 0.0 {
+            for part in [left.parts[0], left.parts[1]] {
+                if let Ok(p) = p_q.get(part) {
+                    let inv_mass = p.particle.inv_mass;
+                    if inv_mass <= 0.0 {
+                        continue;
+                    }
+                    let impulse = out.torso_accel * dt / inv_mass;
+                    world.queue_character_external_force(&CharacterPivotImpulseEvent {
+                        character_entity: character,
+                        joint_entity: part,
+                        impulse,
+                    });
+                }
+            }
+        }
+    }
+
     // --- Jump launch: put the hop on the BODY, once ---
     // `JumpCtrl` asks for this on exactly one tick (`jump_impulse` is a target
     // Δv in px/s). The legs cannot launch the hop themselves (only ~5.5 px of

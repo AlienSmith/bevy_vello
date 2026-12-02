@@ -261,6 +261,7 @@ impl Step for KinematicWalkCtrl {
             hip_vel: Vec2::new(vx_out, 0.0),
             plan: targets,
             jump_impulse: 0.0, // loop 2 lifts via the legs against the weld, never a hip impulse
+            torso_accel: Vec2::ZERO,
             mode: LocoMode::Walking,
             debug: None,
         }

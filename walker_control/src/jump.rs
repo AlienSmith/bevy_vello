@@ -440,6 +440,7 @@ impl Step for JumpCtrl {
             // reads the stroke as in-place.
             hip_vel: Vec2::ZERO,
             jump_impulse,
+            torso_accel: Vec2::ZERO,
             plan: [Vec2::new(f32::NAN, f32::NAN); 2],
             mode: LocoMode::Jumping,
             debug: None,
