@@ -14,11 +14,18 @@
 //!   cubic projection, since the GPU result carries no normal), and arm the engine
 //!   `add_joint_particle_collision_constraint` guard for that frame.
 //!
-//! A latched foot re-traces straight down every frame (`emit_particle_guard_rays`
-//! branches): the hit only has to confirm the surface is still within
-//! [`KEEP_ALIVE_BAND`] of the latch (same point, same standoff) — never re-derives
-//! the plane, which is what degenerates at rest and inside the slab. Miss or
-//! out-of-band disarms the latch for that tick and the contact path re-acquires.
+//! The hold cycle, per foot: frame N sends the ray; if its batch reports a
+//! collision, frame N+1 ARMS the plane and sends NO ray (the contact found by
+//! N is only now being resolved, and re-probing it could anchor on the slab's
+//! underside). Frame N+2 arms the same plane again AND sends the next ray.
+//! A hit from N+2 restarts the cycle (N+3 = "N+1", ray skipped), so sustained
+//! contact never gaps; a miss ends it (the hold has served both its frames),
+//! and free probing resumes every frame. Lift-off releases the guard this way
+//! too: no hit → hold expires in two frames, no further re-arm.
+//!
+//! There is no keep-alive re-confirmation and no latch lifecycle: a fresh
+//! collision simply re-grants [`GUARD_FRAMES`] armed frames, and the engine
+//! drops every armed constraint at the end of its own frame.
 //!
 //! The guard supersedes the contact-report-driven foot halfspace for a guarded
 //! joint (engine-side skip), and a ray miss leaves no guard armed, so the old
@@ -39,12 +46,12 @@ use crate::VelloCollider;
 /// Back-off along the ray before starting the cast, so a particle resting ON a
 /// surface does not begin the ray degenerate-on-the-curve (epsilon hits at t=0).
 const ORIGIN_BACKOFF: f32 = 0.5;
-/// Extra lookahead beyond one tick of implied motion, px. Covers sub-stepping
-/// overshoot and the resting-ray floor (`direction = down` when motion ~ 0).
-const RAY_EXTRA: f32 = 2.0;
-/// Acquisition down-sweep range, px: reach the floor from the previous position
-/// even after a fast descent overshoots into the slab.
-const ACQUIRE_RANGE: f32 = 20.0;
+/// Acquisition sweep margin, px: the down-ray from `previous_pos` reaches
+/// exactly the tick's vertical motion down to the current position, plus this
+/// slack. NO predictive lookahead — a hit is always the prev→current crossing,
+/// so every acquisition resolves with the pipeline's fixed one-frame latency,
+/// the same timing contract as the keep-alive pass.
+const CCD_MARGIN: f32 = 1.0;
 /// A crossing this shallow (|dot(normal, motion)| / |motion|) is a graze, not a
 /// stance candidate: the side choice would be noise and feet must not latch to
 /// surface lips they merely brush. Reject and let the contact fallback serve.
@@ -140,18 +147,16 @@ fn flip(v: Vec2) -> Vec2 {
     Vec2::new(v.x, -v.y)
 }
 
-/// Emit one predictive ray per flagged joint particle:
+/// Emit one CCD acquisition ray per flagged joint particle: a straight-DOWN
+/// sweep of this tick's motion, from the PREVIOUS position down to the current
+/// height plus [`CCD_MARGIN`] — never past the current position (no predictive
+/// branch; the guard always resolves one frame late, matching the pipeline).
 ///
-/// - **latched** foot: a keep-alive probe straight down (−latch normal). It is a
-///   pass/fail check, never a re-derivation — it asks "is the surface still
-///   (0..1) px from where I planted it?", not "where is the surface?". The welded
-///   foot floats 0.5..8 px above the surface, so the origin has clean air (the
-///   foot-origin degeneracy that sank pure per-frame tracing was the *resting-on*
-///   case, which no longer occurs while a latch holds).
-/// - **unlatched** foot: the acquisition ray, swept from the PREVIOUS position
-///   along the implied motion (proper CCD — the foot may already be inside the
-///   slab this frame, so a current-position ray would miss it). Resting particles
-///   (motion ~ 0) cast straight down so a foot already in contact arms.
+/// A particle whose hold is still live after this tick's arm pass emits
+/// NOTHING. Because arm runs first in the chain and expires its second frame
+/// before this system sees it, that single rule produces the whole cycle:
+/// find→arm+skip→arm+emit→find→… — the ray re-enters exactly on the hold's
+/// last armed frame.
 pub fn emit_particle_guard_rays(
     particles: Query<(Entity, &VelloParticle)>,
     roots: Query<&VelloCharacterPhysicsRoot>,
@@ -165,6 +170,12 @@ pub fn emit_particle_guard_rays(
         if vp.particle.contact_mass_max <= 1.0 {
             continue;
         }
+        // Frame 1 of 2 of a hold: the collision it found is being resolved NOW.
+        // (Frame 2 already expired before this system runs, so it falls through
+        // and probes.)
+        if latches.latches.contains_key(&entity) {
+            continue;
+        }
         // Skip the character's own colliders on the ray (same-group rule):
         // guard particles live INSIDE their boot/leg colliders.
         let ignore_group = roots
@@ -175,30 +186,15 @@ pub fn emit_particle_guard_rays(
         let pos = flip(p.pos);
         let prev = flip(p.previous_pos);
         let motion = pos - prev; // bevy px/tick
-        let (origin, dir, max_distance) = match latches.latches.get(&entity) {
-            Some(latch) => {
-                // Keep-alive: chase the planted plane along −normal from the
-                // CURRENT position, far enough to reach it from wherever the foot
-                // is now (below the plane included — the far-face hit still gets
-                // rejected by the max-distance filter).
-                let height = (pos - latch.point).dot(latch.normal);
-                (pos, -latch.normal, height.abs() + KEEP_ALIVE_BAND + 1.0)
-            }
-            None => {
-                // Acquisition: sweep straight DOWN from the PREVIOUS position (CCD).
-                // A motion-direction ray is grazing-rejected for a foot landing with
-                // forward speed, so only one foot ever latched (the diagnostic showed
-                // latches stuck at 1). A down-sweep from prev catches the floor under
-                // the foot regardless of its horizontal motion, and prev — above the
-                // surface — still sees the top face even if the foot overshot into the
-                // slab this frame. Generous range so a descending foot arms before it
-                // reaches the floor; a high swing foot (above the range) stays unarmed.
-                (prev, Vec2::NEG_Y, ACQUIRE_RANGE)
-            }
-        };
+        // A motion-direction ray is grazing-rejected for a foot landing with
+        // forward speed, so the sweep stays vertical (horizontal motion never
+        // lengthens the floor's crossing distance). A foot above the floor by
+        // more than one tick of fall, and a rising foot, do not arm.
+        let dir = Vec2::NEG_Y;
+        let max_distance = (-motion.y).max(0.0) + CCD_MARGIN; // bevy y-up: descended ⇒ motion.y < 0
         commands.write(VelloRayTraceCommand {
             source_entity: entity,
-            origin: origin - dir * ORIGIN_BACKOFF,
+            origin: prev - dir * ORIGIN_BACKOFF,
             direction: dir,
             max_distance,
             ignore_collision_group: ignore_group,
@@ -206,52 +202,27 @@ pub fn emit_particle_guard_rays(
     }
 }
 
-/// A latched stance plane: captured from a predictive ray at touchdown, then
-/// re-armed every frame until the keep-alive probe disconfirms the surface (the
-/// floor moved / is gone).
+/// A held stance plane: a collision the batch reported, armed for a fixed
+/// number of frames with no re-confirmation. A fresh detection overwrites
+/// (full re-grant); when `frames` runs out the hold simply disappears.
 #[derive(Clone, Copy, Debug)]
 struct LatchedPlane {
     point: Vec2, // bevy space, standoff already applied
     normal: Vec2, // bevy space, outward (up-facing)
-    /// Frame-based suppression: set true the frame a latch is freshly created,
-    /// and the keep-alive ("collider still exists") check is skipped for exactly
-    /// the NEXT frame (N+1) — the solver is resolving that contact now, and a
-    /// ray from the not-yet-ejected foot would hit the slab's underside and
-    /// mis-anchor. Cleared on that skip; the check resumes from N+2.
-    just_latched: bool,
+    /// Armed frames left, INCLUDING the one about to arm. Set to
+    /// [`GUARD_FRAMES`] on detection, decremented on every arming tick.
+    frames: u8,
 }
 
-/// Keep-alive acceptance window, px (`0.0..1.0` per design): each frame the
-/// latched foot re-traces the surface straight down and it must land within
-/// this band of the latched plane. The nominal hit sits `standoff` (0.5) below
-/// the plane, i.e. dead center of the window — same point, same offset. A floor
-/// that sinks beyond 1 px, or a ray that misses, releases the latch (the next
-/// down-sweep re-acquires) — except the frame right after a fresh latch, which
-/// is suppressed frame-wise (see [`LatchedPlane::just_latched`]).
-const KEEP_ALIVE_BAND: f32 = 1.0;
+/// Armed frames granted per collision finding: frame 1 = arm, no ray (the
+/// contact is resolving); frame 2 = arm, ray re-enters. Continuous contact
+/// re-detects every 2 frames, so arming never gaps between grants.
+const GUARD_FRAMES: u8 = 2;
 
-/// Latches keyed by the guarded particle entity, persisting across frames.
+/// Held planes keyed by the guarded particle entity, persisting across frames.
 #[derive(Resource, Default)]
 pub struct JointGuardLatches {
     pub latches: std::collections::HashMap<Entity, LatchedPlane>,
-}
-
-/// Keep-alive: is the fresh hit the same surface the latch was bound to?
-/// Compares the surface HEIGHT along the normal only — horizontal travel over
-/// the same flat floor (a latched foot mid-swing) must not look like the floor
-/// moved.
-fn keep_alive_hit(latch: &LatchedPlane, result: &vello::RayTraceResult, max_distance: f32) -> bool {
-    // Same far-face guard as acquisition: an inside-the-slab ray resolving the
-    // slab's underside must not count as confirmation.
-    let hit_len = result.t as f32 / VELLO_COLLISION_WORLD_RATIO;
-    if hit_len > max_distance {
-        return false;
-    }
-    let scaling = 1.0 / VELLO_COLLISION_WORLD_RATIO;
-    let hit = Vec2::new(result.point_x * scaling, -result.point_y * scaling);
-    let replanted = hit + latch.normal * guard_standoff();
-    let along_normal = (replanted - latch.point).dot(latch.normal);
-    along_normal.abs() <= KEEP_ALIVE_BAND
 }
 
 /// Arm the engine guards: one entry per tracked flagged particle, sourced from
@@ -268,62 +239,10 @@ pub fn arm_particle_guards(
         return;
     }
 
-    // --- release pass: drop only latches whose particle vanished. Lift and
-    // floor-loss are handled frame-wise by the keep-alive pass (no height
-    // condition here): a persistent latch through the swing is harmless (the
-    // pin only bites within `pin_band`) and pre-arms the landing. ---
-    let mut released: Vec<Entity> = Vec::new();
-    let mut reanchored: Vec<(Entity, Vec2)> = Vec::new();
-    for (&particle_entity, _latch) in latches.latches.iter() {
-        if particles.get(particle_entity).is_err() {
-            released.push(particle_entity);
-        }
-    }
-    for e in released {
-        latches.latches.remove(&e);
-    }
-
-    // --- keep-alive pass: live latches confirm / disconfirm on this tick's ray -
-    for entry in &batch.entries {
-        let src = entry.command.source_entity;
-        // Frame-based suppression: the frame right after a fresh latch (N+1),
-        // skip the "collider still exists" check entirely — the solver is
-        // resolving that contact now, and a ray from the not-yet-ejected foot
-        // would hit the slab's underside and mis-anchor. Clear the flag so the
-        // check resumes from N+2. No height/velocity condition — purely frame.
-        if let Some(l) = latches.latches.get_mut(&src) {
-            if l.just_latched {
-                l.just_latched = false;
-                continue;
-            }
-        }
-        let Some(latch) = latches.latches.get(&src).copied() else {
-            continue; // unlatched: handled by the acquisition pass below
-        };
-        let keep = match entry.hit_entity {
-            Some(_) => keep_alive_hit(&latch, &entry.result, entry.command.max_distance),
-            None => false, // floor gone: straight down, nothing there
-        };
-        if keep {
-            // Replant on the confirmed hit: a floor that moved within the band is
-            // tracked tick by tick; a static floor replants on the same point.
-            let scaling = 1.0 / VELLO_COLLISION_WORLD_RATIO;
-            let hit = Vec2::new(entry.result.point_x * scaling, -entry.result.point_y * scaling);
-            reanchored.push((src, hit + latch.normal * guard_standoff()));
-        } else {
-            // Persistence check failed on a steady frame (not the post-latch
-            // suppression frame): the surface is gone/moved — release. The next
-            // down-sweep acquisition re-arms it if the foot is still in contact.
-            latches.latches.remove(&src);
-        }
-    }
-    for (src, point) in reanchored {
-        if let Some(l) = latches.latches.get_mut(&src) {
-            l.point = point;
-        }
-    }
-
-    // --- touchdown pass: fresh rays arm latches for unguarded particles ------
+    // --- refresh pass: every resolved collision (re-)grants its plane --------
+    // Only emitted rays appear here, and a ray is only sent on a probing or
+    // last-armed frame — so a hit always means "new contact, re-anchor". A
+    // live hold re-grants to the fresh plane (full [`GUARD_FRAMES`]).
     // Self-geometry never reaches here: guard rays carry the character's
     // `ignore_collision_group`, so a surviving hit is floor or static prop.
     for entry in &batch.entries {
@@ -344,12 +263,9 @@ pub fn arm_particle_guards(
                 );
             }
         };
-        if latches.latches.contains_key(&src) {
-            continue; // latched stance: owned by the latch (+ keep-alive), not re-derived
-        }
         let Some(hit_entity) = entry.hit_entity else {
             reject("miss", 0.0, entry.command.max_distance);
-            continue; // miss: no latch
+            continue; // miss: nothing to grant
         };
         // The pipeline culls candidates by max_distance but NOT the GPU hit, so
         // an inside-the-slab ray can report its far side. Anything past the
@@ -387,35 +303,40 @@ pub fn arm_particle_guards(
         };
         if rejects {
             eprintln!(
-                "[acq] src={:?} len={:.1}/{:.1} t={:.3} idx={} -> LATCHED norm={:.3},{:.3}",
+                "[acq] src={:?} len={:.1}/{:.1} t={:.3} idx={} -> HELD({}) norm={:.3},{:.3}",
                 src,
                 hit_len,
                 entry.command.max_distance,
                 entry.result.t,
                 entry.result.cubic_index,
+                GUARD_FRAMES,
                 normal_bevy.x,
                 normal_bevy.y
             );
         }
-        // Latch the wall `standoff` px above the traced surface (the halfspace
+        // Hold the wall `standoff` px above the traced surface (the halfspace
         // must not coincide with the curve the raytrace resolves against).
         latches.latches.insert(
             src,
             LatchedPlane {
                 point: point_bevy + normal_bevy * guard_standoff(),
                 normal: normal_bevy,
-                just_latched: true,
+                frames: GUARD_FRAMES,
             },
         );
     }
 
-    // --- arm pass: every live latch re-arms its engine guard for this frame ---
+    // --- arm pass: arm every live hold for THIS frame (the engine drops it at
+    // its frame end), then consume one armed frame and expire finished holds.
+    // A vanished particle expires immediately. ---
     let mut armed = 0usize;
-    for (&particle_entity, latch) in latches.latches.iter() {
-        armed += 1;
+    let mut expired: Vec<Entity> = Vec::new();
+    for (&particle_entity, latch) in latches.latches.iter_mut() {
         let Ok(vp) = particles.get(particle_entity) else {
+            expired.push(particle_entity);
             continue;
         };
+        armed += 1;
         // Engine space = bevy y-flipped, ratio 1 (generate_soft_body_for_collider
         // transforms with mat4_to_affine only — no scaling on the body transform).
         let point_engine = flip(latch.point);
@@ -430,26 +351,27 @@ pub fn arm_particle_guards(
             guard_margin(),
             guard_pin_band(),
         );
+        latch.frames = latch.frames.saturating_sub(1);
+        if latch.frames == 0 {
+            expired.push(particle_entity);
+        }
+    }
+    for e in expired {
+        latches.latches.remove(&e);
     }
 
-    // GUARD_LOG=1 diagnostic: are latches held through the walk, and armed?
+    // GUARD_LOG=1 diagnostic: are holds live, and armed?
     {
         use std::sync::atomic::{AtomicU64, Ordering};
         static TICK: AtomicU64 = AtomicU64::new(0);
         let t = TICK.fetch_add(1, Ordering::Relaxed);
         if guard_log() && t % 30 == 0 {
-            let mut floor_engine = f32::MIN;
-            for vp in particles.iter().filter(|v| v.particle.contact_mass_max > 1.0) {
-                floor_engine = floor_engine.max(vp.particle.pos.y);
-            }
             let mut s = String::new();
             for (&e, l) in latches.latches.iter() {
                 if let Ok(vp) = particles.get(e) {
-                    let above = floor_engine - vp.particle.pos.y; // + above floor
-                    let lat_h = (flip(vp.particle.pos) - l.point).dot(l.normal);
                     s.push_str(&format!(
-                        " [above={above:.1} lat_h={lat_h:.1} plane_y={:.1} foot_y={:.1}]",
-                        l.point.y, vp.particle.pos.y
+                        " [frames={} plane_y={:.1} foot_y={:.1}]",
+                        l.frames, l.point.y, vp.particle.pos.y
                     ));
                 }
             }
@@ -736,57 +658,6 @@ mod tests {
         assert!(
             resolve_hit_plane(&collider, &result, approach).is_none(),
             "grazing crossing must not latch a plane"
-        );
-    }
-
-    fn latch() -> LatchedPlane {
-        // Plane at y=100.5, i.e. the surface (standoff 0.5) at y=100, bevy space.
-        LatchedPlane {
-            point: Vec2::new(10.0, 100.5),
-            normal: Vec2::Y,
-            just_latched: false,
-        }
-    }
-
-    fn hit_vello_at(x: f32, y: f32) -> vello::RayTraceResult {
-        result_at_bevy(Vec2::new(x, y), 0)
-    }
-
-    #[test]
-    fn keep_alive_confirms_the_planted_point() {
-        // Same surface point as touchdown: replanted == latch -> within band.
-        let r = hit_vello_at(10.0, 100.0);
-        assert!(keep_alive_hit(&latch(), &r, 10.0), "retrace of the same point confirms");
-    }
-
-    #[test]
-    fn keep_alive_horizontal_travel_over_flat_floor_still_confirms() {
-        // The foot walked forward over the same flat floor: height along the
-        // normal is unchanged, so the latch lives on (mid-swing, low swing).
-        let r = hit_vello_at(40.0, 100.0);
-        assert!(keep_alive_hit(&latch(), &r, 10.0), "flat floor, same height -> confirmed");
-    }
-
-    #[test]
-    fn keep_alive_disconfirms_when_the_floor_moved() {
-        // Floor sank 2 px: replanted __ 2 px below the latch -> out of band,
-        // disarms the guard instead of re-deriving a wrong plane.
-        let r = hit_vello_at(10.0, 98.0);
-        assert!(!keep_alive_hit(&latch(), &r, 10.0), "floor moved -> disconfirmed");
-    }
-
-    #[test]
-    fn keep_alive_rejects_far_face_and_misses() {
-        // Inside-the-slab ray resolving the slab's underside: uncullable t.
-        let far = vello::RayTraceResult {
-            cubic_index: 0,
-            t: 100.0,
-            point_x: 10.0 * VELLO_COLLISION_WORLD_RATIO,
-            point_y: -(100.0 * VELLO_COLLISION_WORLD_RATIO),
-        };
-        assert!(
-            !keep_alive_hit(&latch(), &far, 10.0),
-            "far-face hit must not confirm the latch"
         );
     }
 
