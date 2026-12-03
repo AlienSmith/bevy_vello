@@ -1,0 +1,604 @@
+use walker_math::LowerBodyConfig;
+
+use crate::observe::Fiction;
+
+use super::boost::BoostStartCtrl;
+use super::command::{Command, LocoMode};
+use super::config::ControlConfig;
+use super::hop::HopCtrl;
+use super::output::ControlOut;
+use super::standing::StandingCtrl;
+use super::step::Step;
+use super::walk::WalkingCtrl;
+
+/// The four controllers, one shared slot (the component field is this enum).
+#[derive(Debug, Clone)]
+pub enum Controller {
+    Standing(StandingCtrl),
+    Walking(WalkingCtrl),
+    /// The standalone kinematic walker (2× foot law). Selected for move commands
+    /// when [`LowerBodyConfig::kinematic`] is on; reports [`LocoMode::Walking`].
+    Kinematic(crate::kinematic::KinematicWalkCtrl),
+    BoostStart(BoostStartCtrl),
+    Jump(HopCtrl),
+    /// The learned policy behind the same seam (`plans/ppo-learned-walker.md`).
+    Learned(crate::learned::LearnedCtrl),
+    /// The hand-rolled jump stroke — the authored expert for the jump intent
+    /// (the `Jumping` mode; only reachable when `use_learned` is off).
+    Jumping(crate::jump::JumpCtrl),
+    /// The **jump residual** — a PPO policy correcting the authored expert in
+    /// the polar action space (`plans/jump-ppo-residual-polar-action.md`). Only
+    /// built when a residual policy is injected (`WalkerConfig::jump_residual`).
+    JumpResidual(crate::jump_residual::JumpResidual),
+}
+
+impl Controller {
+    /// Build the controller for a mode. `lower` supplies the gait config;
+    /// `learned` is the policy slot used for [`LocoMode::Learned`]. A `None`
+    /// with a `Learned` request is a wiring bug, so it falls back to Standing
+    /// rather than inventing a net.
+    pub fn for_mode(
+        mode: LocoMode,
+        lower: &LowerBodyConfig,
+        learned: Option<crate::learned::LearnedCtrl>,
+    ) -> Self {
+        match mode {
+            LocoMode::Standing => Controller::Standing(StandingCtrl::new(lower)),
+            LocoMode::Walking => {
+                if lower.kinematic {
+                    Controller::Kinematic(crate::kinematic::KinematicWalkCtrl::new(lower))
+                } else {
+                    Controller::Walking(WalkingCtrl::new(lower))
+                }
+            }
+            LocoMode::BoostStart => Controller::BoostStart(BoostStartCtrl::new(lower)),
+            LocoMode::Jump => Controller::Jump(HopCtrl::new(lower)),
+            LocoMode::Learned => match learned {
+                Some(c) => Controller::Learned(c),
+                None => Controller::Standing(StandingCtrl::new(lower)),
+            },
+            LocoMode::Jumping => Controller::Jumping(crate::jump::JumpCtrl::new(lower)),
+        }
+    }
+
+    /// Dispatch through the enum; one tick of control.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step(
+        &mut self,
+        cmd: &Command,
+        fiction: &Fiction,
+        cfg: &ControlConfig,
+        dt: f32,
+        facing: f32,
+    ) -> ControlOut {
+        match self {
+            Controller::Standing(c) => c.step(cmd, fiction, cfg, dt, facing),
+            Controller::Walking(c) => c.step(cmd, fiction, cfg, dt, facing),
+            Controller::Kinematic(c) => c.step(cmd, fiction, cfg, dt, facing),
+            Controller::BoostStart(c) => c.step(cmd, fiction, cfg, dt, facing),
+            Controller::Jump(c) => c.step(cmd, fiction, cfg, dt, facing),
+            Controller::Learned(c) => c.step(cmd, fiction, cfg, dt, facing),
+            Controller::Jumping(c) => c.step(cmd, fiction, cfg, dt, facing),
+            Controller::JumpResidual(c) => c.step(cmd, fiction, cfg, dt, facing),
+        }
+    }
+
+    pub fn mode(&self) -> LocoMode {
+        match self {
+            Controller::Standing(c) => c.mode(),
+            Controller::Walking(c) => c.mode(),
+            Controller::Kinematic(c) => c.mode(),
+            Controller::BoostStart(c) => c.mode(),
+            Controller::Jump(c) => c.mode(),
+            Controller::Learned(c) => c.mode(),
+            Controller::Jumping(c) => c.mode(),
+            Controller::JumpResidual(c) => c.mode(),
+        }
+    }
+
+    /// Hand the training harness this tick's recorded policy step
+    /// ([`crate::learned::LastStep`]) — the observation, sampled action, its
+    /// log-prob and the critic value. `None` from any non-learned controller.
+    /// The harness closes the transition with the reward/done it computes from
+    /// the *next* fiction (plan §4: controller reports, harness collects).
+    pub fn take_last(&mut self) -> Option<crate::learned::LastStep> {
+        match self {
+            Controller::Learned(c) => c.take_last(),
+            Controller::JumpResidual(c) => c.take_last(),
+            _ => None,
+        }
+    }
+
+    /// Whether the active jump controller has **completed a landing**: the
+    /// authored absorb played out and the body then held a stable grounded
+    /// stance for `ControlConfig::jump_land_hold`. `None` from any non-jump
+    /// controller, so a harness can tell "no landing concept" from "not yet
+    /// landed". Used to end a jump episode on a real landing, not on touchdown.
+    pub fn landing_complete(&self, cfg: &ControlConfig) -> Option<bool> {
+        match self {
+            // Only the authored stroke (`jump::JumpCtrl`) and its residual have
+            // a landing window; the legacy `control::HopCtrl` does not.
+            Controller::Jumping(c) => Some(c.landing_complete(cfg)),
+            Controller::JumpResidual(c) => Some(c.landing_complete(cfg)),
+            _ => None,
+        }
+    }
+
+    /// Whether the landing **grace window** is still open (touchdown → hold
+    /// elapsed). The harness keeps the fall gate silent during it, so a body
+    /// that is folding/wobbling on impact is not cut down before it can land.
+    /// `None` from any non-jump controller.
+    pub fn landing_window_open(&self, cfg: &ControlConfig) -> Option<bool> {
+        match self {
+            Controller::Jumping(c) => Some(c.landing_window_open(cfg)),
+            Controller::JumpResidual(c) => Some(c.landing_window_open(cfg)),
+            _ => None,
+        }
+    }
+
+    /// Whether the active jump controller has closed its authored **launch
+    /// window** (the power stroke was released and the stroke is now in Flight
+    /// or Land). `None` from any non-jump controller. The jump reward consumes
+    /// this for the §3 launch-missed termination:
+    /// [`crate::jump::JumpCtrl::launch_window_over`].
+    pub fn launch_window_over(&self) -> Option<bool> {
+        match self {
+            Controller::Jumping(c) => Some(c.launch_window_over()),
+            Controller::JumpResidual(c) => Some(c.launch_window_over()),
+            _ => None,
+        }
+    }
+}
+
+impl Default for Controller {
+    fn default() -> Self {
+        Controller::Standing(StandingCtrl::new(&LowerBodyConfig::default()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// State machine: decides only WHICH controller runs
+// ---------------------------------------------------------------------------
+
+/// The mode machine. It owns no gait state — only the current mode and how
+/// long it has held; it reads nothing but the command and the fiction.
+///
+/// Three states, one per controller:
+///
+/// ```text
+///               move + boost flag
+///  Standing ────────────────────────► BoostStart
+///    ▲  ▲                                  │  boost flag dropped
+///    │  │  command ended (None / stop)     │  (plain move still held)
+///    │  │                                  ▼
+///    │  └──────────── Walking ◄───────── (leaned stance → gait)
+///    │                 ▲   │
+///    └─────────────────┘   └── command ended → Standing
+///               plain move (no boost) goes Standing → Walking directly
+/// ```
+///
+/// The boost exit is **event-driven, and scheduled**: the launch holds while
+/// the `boost` flag is set AND the launch's own schedule has not played out
+/// (squash `boost_crouch_ts`, then push `boost_kick_ts`) AND the DCM has not
+/// yet reached the gathered front foot ([`boost_handover_due`]). Once all three
+/// hold, the handover fires the instant ξ crosses the frontmost foot — the very
+/// condition WalkingCtrl's own first `dcm_crossed` liftoff waits for — so the
+/// gait opens with a step in place. A timer handover (the old cell-end release)
+/// overshoots: the gather sweeps the foot *past* ξ, storing a gap the first step
+/// must spend as a giant leap (measured v_filt ran to 220 px/s against a 120
+/// command, past the reach envelope). A plain `move` cell (flag drop) still
+/// releases as a fallback when the event never fires. Command end — `None`, or a
+/// signed speed under [`ControlConfig::move_threshold`] — always returns to
+/// Standing from any mode.
+///
+/// The schedule gate exists because the DCM event can fire *during* the squash
+/// or a few ticks into the push: the body is given to the gait before the push
+/// has delivered its speed, and the walk then starts from rest against the full
+/// planned speed.
+#[derive(Debug, Clone, Copy)]
+pub struct LocoState {
+    pub mode: LocoMode,
+    /// Seconds in the current mode.
+    pub since: f32,
+}
+
+impl Default for LocoState {
+    fn default() -> Self {
+        Self {
+            mode: LocoMode::Standing,
+            since: 0.0,
+        }
+    }
+}
+
+impl LocoState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Decide the mode for this tick.
+    pub fn decide(
+        &mut self,
+        cmd: Option<Command>,
+        fiction: &Fiction,
+        cfg: &ControlConfig,
+        dt: f32,
+    ) -> LocoMode {
+        self.since += dt.max(0.0);
+        // A held command; anything else counts as no command at all. A jump is
+        // held even though its speed is zero — `is_move` alone would filter it
+        // out and drop the machine straight back to Standing.
+        let active = cmd.filter(|c| c.jump || c.is_move(cfg.move_threshold));
+
+        // The controller a *move* maps to: the authored gait, or the learned
+        // policy when `use_learned` routes it (plan §4). Standing/BoostStart
+        // stay authored either way.
+        let move_mode = if cfg.use_learned {
+            LocoMode::Learned
+        } else {
+            LocoMode::Walking
+        };
+        let next = match (self.mode, active) {
+            // A finished move while the body is still rolling stays in the
+            // gait so the torso servo can brake it (`v_cmd == 0`). Standing
+            // would hold the measured pose instead, coasting into a fall.
+            (LocoMode::Walking, None) if fiction.v_hip.x.abs() > cfg.walk_stop_speed => {
+                LocoMode::Walking
+            }
+            // Command ended (or never started): stand, from any mode.
+            (_, None) => LocoMode::Standing,
+            // Launch: a boosted move kicks the gait through BoostStart.
+            (LocoMode::Standing, Some(c)) if c.boost => LocoMode::BoostStart,
+            // A plain move enters the gait directly (already up to speed).
+            // With the kinematic gait, a jump is PART of the walk (both feet go
+            // to swing), so jump intent stays in the gait instead of the stroke.
+            (LocoMode::Standing, Some(c)) if c.jump && !cfg.kinematic => LocoMode::Jump,
+            // A PPO vertical jump intent (`dir.y < −0.5`) selects the hand-rolled
+            // expert stroke directly from standing.
+            (LocoMode::Standing, Some(c)) if !cfg.use_learned && c.is_jump() && !cfg.kinematic => {
+                LocoMode::Jumping
+            }
+            (LocoMode::Standing, Some(_)) => move_mode,
+            // The impulse hop owns the body until its command is released;
+            // landing is inside the stroke, never a hand-back to Standing.
+            (LocoMode::Jump, Some(c)) if c.jump => LocoMode::Jump,
+            (LocoMode::Jump, Some(_)) => LocoMode::Standing,
+            (LocoMode::BoostStart, Some(c)) => {
+                // Event handover: hold the launch while the boost flag is
+                // set, until the DCM crosses the gathered front foot; the
+                // first plain move releases it even if the event never fires.
+                if c.boost && !boost_handover_due(&c, fiction, cfg, self.since) {
+                    LocoMode::BoostStart
+                } else {
+                    move_mode
+                }
+            }
+            // A jump DURING the walk stays in the gait: `WalkingCtrl` runs the
+            // hop itself (crouch → extend → fly → land), so the torso servo and
+            // the foot schedule keep the horizontal speed through the jump.
+            // The scripted `Jumping` stroke is only entered from Standing; the
+            // learned path owns its own jump handling through `Learned`.
+            (LocoMode::Walking, Some(_)) => LocoMode::Walking,
+            (LocoMode::Learned, Some(_)) => LocoMode::Learned,
+            // The stroke self-clocks and re-hops while the jump intent is held;
+            // any non-jump command releases it back to the gait/learned mode.
+            (LocoMode::Jumping, Some(c)) if !cfg.use_learned && c.is_jump() => LocoMode::Jumping,
+            (LocoMode::Jumping, Some(_)) => move_mode,
+        };
+
+        if next != self.mode {
+            self.mode = next;
+            self.since = 0.0;
+        }
+        self.mode
+    }
+}
+/// The boost release event: has the DCM `ξ ≈ com + v_com·boost_lead_tau`
+/// (vello x; the boost body is barely moving, so the CoM term dominates) led
+/// past the FRONTMOST foot in travel? Walking's gather sweeps that foot to
+/// meet ξ; at the crossing both feet are behind ξ — the state in which the
+/// walking gait wants to liftoff the front foot *now* — and the launch
+/// converts to the fall.
+fn boost_handover_due(cmd: &Command, fiction: &Fiction, cfg: &ControlConfig, since: f32) -> bool {
+    // The launch has a SCHEDULE — squash (`boost_crouch_ts`), then push
+    // (`boost_kick_ts`) — and the DCM event alone can fire during the squash or
+    // a few ticks into the push, which hands the body to the gait BEFORE the
+    // push has delivered its speed. The walk then starts from (almost) rest
+    // while the plan asks for the full speed, and the first step is a leap.
+    // Hold the launch until the schedule has played out.
+    let launch_done = cfg.boost_crouch_ts.max(0.0) + cfg.boost_kick_ts.max(0.0);
+    if since < launch_done {
+        return false;
+    }
+    // Travel sign: a boost always carries a nonzero vx through the entry gate.
+    let s = cmd.vx().signum();
+    let xi = fiction.com.x + fiction.v_com.x * cfg.boost_lead_tau;
+    // No foot may remain ahead of ξ in the travel direction.
+    fiction.feet.iter().all(|f| (f.pos.x - xi) * s <= 0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::test_support::*;
+    use glam::Vec2;
+    #[test]
+    fn state_machine_starts_standing_and_stays_without_a_command() {
+        let cfg = ControlConfig::default();
+        let mut st = LocoState::new();
+        let f = centered();
+        for _ in 0..50 {
+            let m = st.decide(None, &f, &cfg, 1.0 / 90.0);
+            assert_eq!(m, LocoMode::Standing);
+        }
+        assert!(st.since > 0.5, "since accumulates while standing");
+    }
+
+    #[test]
+    fn a_plain_move_starts_the_gait_directly() {
+        let cfg = ControlConfig::default();
+        let mut st = LocoState::new();
+        let f = centered();
+        let m = st.decide(Some(Command::walk(120.0)), &f, &cfg, 1.0 / 90.0);
+        assert_eq!(m, LocoMode::Walking, "no boost flag ⇒ no launch window");
+    }
+
+    #[test]
+    fn a_jump_intent_mid_walk_stays_in_the_gait() {
+        // Run up (Walking) and switch the command's vertical channel: the
+        // jump is part of the walk, so the machine must NOT hand over to the
+        // scripted stroke — `WalkingCtrl` runs the hop itself.
+        let cfg = ControlConfig::default();
+        let mut st = LocoState::new();
+        let f = centered();
+        st.decide(Some(Command::walk(120.0)), &f, &cfg, 1.0 / 90.0);
+        assert_eq!(
+            st.decide(Some(Command::walk(120.0)), &f, &cfg, 1.0 / 90.0),
+            LocoMode::Walking
+        );
+        let m = st.decide(Some(Command::jump_vertical(120.0)), &f, &cfg, 1.0 / 90.0);
+        assert_eq!(m, LocoMode::Walking, "the hop runs inside the gait");
+    }
+
+    #[test]
+    fn a_jump_intent_selects_the_hand_rolled_stroke() {
+        let cfg = ControlConfig::default();
+        let mut st = LocoState::new();
+        let f = centered();
+        let m = st.decide(Some(Command::jump_vertical(100.0)), &f, &cfg, 1.0 / 90.0);
+        assert_eq!(m, LocoMode::Jumping, "dir.y < −0.5 ⇒ authored jump");
+        // Held jump intent stays in the stroke (it self-clocks and re-hops).
+        for _ in 0..90 {
+            let m = st.decide(Some(Command::jump_vertical(100.0)), &f, &cfg, 1.0 / 90.0);
+            assert_eq!(m, LocoMode::Jumping);
+        }
+        // Command end returns to standing like every other mode.
+        let m = st.decide(None, &f, &cfg, 1.0 / 90.0);
+        assert_eq!(m, LocoMode::Standing);
+    }
+
+    #[test]
+    fn a_walk_command_mid_stroke_releases_to_the_gait() {
+        let cfg = ControlConfig::default();
+        let mut st = LocoState::new();
+        let f = centered();
+        st.decide(Some(Command::jump_vertical(100.0)), &f, &cfg, 1.0 / 90.0);
+        let m = st.decide(Some(Command::walk(120.0)), &f, &cfg, 1.0 / 90.0);
+        assert_eq!(m, LocoMode::Walking, "no vertical intent ⇒ gait");
+    }
+
+    #[test]
+    fn the_learned_path_keeps_its_own_jump_handling() {
+        // With `use_learned` on (training/deploy), the jump intent must NOT
+        // route to the authored stroke — `Learned` owns it through the obs.
+        let mut cfg = ControlConfig::default();
+        cfg.use_learned = true;
+        let mut st = LocoState::new();
+        let f = centered();
+        let m = st.decide(Some(Command::jump_vertical(100.0)), &f, &cfg, 1.0 / 90.0);
+        assert_eq!(
+            m,
+            LocoMode::Learned,
+            "PPO path untouched by the expert gate"
+        );
+    }
+
+    #[test]
+    fn a_boosted_move_hands_over_when_the_boost_flag_drops() {
+        // The script (or keyboard) owns the lean window: BoostStart holds the
+        // pose exactly while the command carries `boost`; the first plain move
+        // — same speed, same direction, flag gone — is the handover tick.
+        let cfg = ControlConfig::default();
+        let mut st = LocoState::new();
+        let rest = centered();
+        let dt = 1.0 / 90.0;
+        let m = st.decide(Some(Command::boost(120.0)), &rest, &cfg, dt);
+        assert_eq!(m, LocoMode::BoostStart);
+
+        // Held boost keeps holding, however long (the pose is as stable as
+        // standing; there is no timer to expire).
+        for i in 0..900 {
+            let m = st.decide(Some(Command::boost(120.0)), &rest, &cfg, dt);
+            assert_eq!(m, LocoMode::BoostStart, "tick {i} still leaning");
+        }
+
+        // The plain move cell takes over on its very first tick.
+        let m = st.decide(Some(Command::walk(120.0)), &rest, &cfg, dt);
+        assert_eq!(m, LocoMode::Walking, "boost flag dropped => gait");
+    }
+
+    #[test]
+    fn the_boost_holds_until_the_dcm_passes_the_front_foot() {
+        // Event handover: a foot still AHEAD of ξ = com + v·τ keeps the
+        // launch; the instant the frontmost foot falls behind ξ (the gather
+        // swept it under, or the body raced past it) the gait takes over —
+        // that crossing is exactly WalkingCtrl's first `dcm_crossed` liftoff.
+        let cfg = ControlConfig::default();
+        let dt = 1.0 / 90.0;
+        // Rest-like pose: front (right) foot 39.5 AHEAD of the hip/CoM.
+        let holding = fiction(
+            Vec2::new(0.0, -140.0),
+            [Vec2::new(-33.0, -34.0), Vec2::new(39.5, -37.0)],
+            [true, true],
+            0.0,
+            Vec2::ZERO,
+        );
+        let mut st = LocoState::new();
+        st.decide(Some(Command::boost(120.0)), &holding, &cfg, dt);
+        for i in 0..300 {
+            assert_eq!(
+                st.decide(Some(Command::boost(120.0)), &holding, &cfg, dt),
+                LocoMode::BoostStart,
+                "tick {i}: a foot ahead of ξ must keep the launch"
+            );
+        }
+        // The gathered front foot sits under the hip — right with ξ: released.
+        let arrived = fiction(
+            Vec2::new(0.0, -140.0),
+            [Vec2::new(-33.0, -34.0), Vec2::new(0.0, -37.0)],
+            [true, true],
+            0.0,
+            Vec2::ZERO,
+        );
+        assert_eq!(
+            st.decide(Some(Command::boost(120.0)), &arrived, &cfg, dt),
+            LocoMode::Walking,
+            "ξ past every foot => the fall converts to the gait"
+        );
+        // A zooming body (ξ = 400·0.33 = 132) releases even with feet at hip —
+        // but only once the launch SCHEDULE (squash + push) has played out.
+        let mut st = LocoState::new();
+        st.decide(Some(Command::boost(120.0)), &holding, &cfg, dt);
+        let zooming = fiction(
+            Vec2::new(0.0, -140.0),
+            [Vec2::new(-33.0, -34.0), Vec2::new(39.5, -37.0)],
+            [true, true],
+            0.0,
+            Vec2::new(400.0, 0.0),
+        );
+        // Right at entry the schedule is not done: even a body that is already
+        // past ξ must hold, or the walk starts before the push has delivered.
+        assert_eq!(
+            st.decide(Some(Command::boost(120.0)), &zooming, &cfg, dt),
+            LocoMode::BoostStart,
+            "the launch schedule outranks the DCM event"
+        );
+        for _ in 0..40 {
+            st.decide(Some(Command::boost(120.0)), &holding, &cfg, dt);
+        }
+        assert_eq!(
+            st.decide(Some(Command::boost(120.0)), &zooming, &cfg, dt),
+            LocoMode::Walking,
+            "velocity feeds the event through ξ, once the schedule is done"
+        );
+        // The flag-drop fallback still releases even when the event never
+        // fires (front foot stays ahead of ξ):
+        let m = st.decide(Some(Command::walk(120.0)), &holding, &cfg, dt);
+        assert_eq!(m, LocoMode::Walking, "plain move lifts the flag anyway");
+    }
+
+    #[test]
+    fn command_end_returns_any_mode_to_standing() {
+        let cfg = ControlConfig::default();
+        let f = centered();
+        // From Walking: command gone ⇒ Standing.
+        let mut st = LocoState::new();
+        st.decide(Some(Command::walk(120.0)), &f, &cfg, 1.0 / 90.0);
+        assert_eq!(st.mode, LocoMode::Walking);
+        assert_eq!(st.decide(None, &f, &cfg, 1.0 / 90.0), LocoMode::Standing);
+
+        // A sub-threshold command counts as ended, not held.
+        let mut st = LocoState::new();
+        st.decide(Some(Command::walk(120.0)), &f, &cfg, 1.0 / 90.0);
+        let stop = Command {
+            dir: Vec2::X,
+            speed: cfg.move_threshold * 0.5,
+            boost: false,
+            jump: false,
+        };
+        assert_eq!(
+            st.decide(Some(stop), &f, &cfg, 1.0 / 90.0),
+            LocoMode::Standing,
+            "speed under the threshold = command ended"
+        );
+    }
+
+    #[test]
+    fn mode_entry_resets_since() {
+        let cfg = ControlConfig::default();
+        let mut st = LocoState::new();
+        let f = centered();
+        for _ in 0..10 {
+            st.decide(None, &f, &cfg, 1.0 / 90.0);
+        }
+        st.decide(Some(Command::boost(120.0)), &f, &cfg, 1.0 / 90.0);
+        assert!(
+            st.since < 0.02,
+            "entering BoostStart restarts the timeout clock"
+        );
+    }
+
+    #[test]
+    fn controller_slot_swaps_with_the_mode_and_dispatches() {
+        let low = LowerBodyConfig::default();
+        let cfg = ControlConfig::default();
+        let mut c = Controller::for_mode(LocoMode::Standing, &low, None);
+        assert_eq!(c.mode(), LocoMode::Standing);
+        let f = centered();
+        let out = c.step(&Command::default(), &f, &cfg, 1.0 / 90.0, 1.0);
+        assert_eq!(out.mode, LocoMode::Standing);
+
+        // Swapping the slot is just a reassignment — the enum shares one field.
+        c = Controller::for_mode(LocoMode::BoostStart, &low, None);
+        assert_eq!(c.mode(), LocoMode::BoostStart);
+        let out = c.step(&Command::walk(120.0), &f, &cfg, 1.0 / 90.0, 1.0);
+        assert_eq!(out.mode, LocoMode::BoostStart);
+
+        c = Controller::for_mode(LocoMode::Walking, &low, None);
+        assert_eq!(c.mode(), LocoMode::Walking);
+        let out = c.step(&Command::walk(120.0), &f, &cfg, 1.0 / 90.0, 1.0);
+        assert_eq!(out.mode, LocoMode::Walking);
+    }
+
+    #[test]
+    fn control_is_deterministic_for_identical_input_streams() {
+        let cfg = ControlConfig::default();
+        let low = LowerBodyConfig::default();
+        let run = || {
+            let mut c = Controller::for_mode(LocoMode::Standing, &low, None);
+            let mut st = LocoState::new();
+            let mut outs = Vec::new();
+            for i in 0..40 {
+                let v = Vec2::new(i as f32, 0.0);
+                let f = fiction(
+                    Vec2::new(i as f32, -140.0),
+                    [Vec2::new(-20.0, -90.0), Vec2::new(20.0, -90.0)],
+                    [i % 4 != 0, i % 5 != 0],
+                    0.01 * i as f32,
+                    v,
+                );
+                let cmd = if i % 3 == 0 {
+                    None
+                } else if i < 20 {
+                    Some(Command::boost(100.0))
+                } else {
+                    Some(Command::walk(100.0))
+                };
+                let mode = st.decide(cmd, &f, &cfg, 1.0 / 90.0);
+                if mode != c.mode() {
+                    c = Controller::for_mode(mode, &low, None);
+                }
+                let out = c.step(&cmd.unwrap_or_default(), &f, &cfg, 1.0 / 90.0, 1.0);
+                outs.push((
+                    out.mode,
+                    (out.pose.hip.x * 1000.0).round() as i64,
+                    (out.pose.upper_angle * 1000.0).round() as i64,
+                ));
+            }
+            outs
+        };
+        let a = run();
+        let b = run();
+        assert_eq!(a, b, "same inputs ⇒ same outputs (D1)");
+    }
+}
