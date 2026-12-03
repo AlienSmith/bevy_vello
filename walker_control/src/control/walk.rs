@@ -109,6 +109,13 @@ pub struct WalkingCtrl {
     /// Latched once the body has actually left the ground this hop, so the
     /// landing test cannot fire on the release tick.
     hop_airborne: bool,
+    /// Previous tick's jump intent (`cmd.jump || cmd.is_jump()`).
+    ///
+    /// The hop is armed on the **rising edge** only: holding the key inserts
+    /// one hop and then resumes the gait, instead of re-arming on the landing
+    /// tick and bunny-hopping forever. Releasing the key clears the latch, so
+    /// the next press inserts the next hop.
+    jump_held: bool,
 }
 
 impl WalkingCtrl {
@@ -133,6 +140,7 @@ impl WalkingCtrl {
             hop_target_len: 0.0,
             hop_offsets: [Vec2::ZERO; 2],
             hop_airborne: false,
+            jump_held: false,
         }
     }
 
@@ -199,14 +207,22 @@ impl Step for WalkingCtrl {
         let v_cmd = cmd.vx();
         let s = Self::travel_sign(cmd, facing);
 
-        // ---- Jump intent: latch the integrated hop ----
+        // ---- Jump intent: latch the integrated hop on a rising edge ----
         // A jump during the walk is part of the gait: the legs deliver it,
         // the torso servo keeps the horizontal speed, and the schedule resumes
-        // after landing. Both the in-place flag (`cmd.jump`) and the PPO
-        // vertical intent (`cmd.is_jump`, `dir.y < −0.5`) arm the same hop.
-        if self.hop.is_none() && (cmd.jump || cmd.is_jump()) {
+        // after landing. Both the in-place flag (`cmd.jump`, a held key with a
+        // direction) and the PPO vertical intent (`cmd.is_jump`, `dir.y <
+        // −0.5`, the script cell) arm the same hop.
+        //
+        // Only the EDGE arms it. An input source holds its command for as long
+        // as the key/cell is active; without the latch the hop would re-arm on
+        // the very tick it resolved and the walker would bounce continuously
+        // while the key stayed down. One press = one hop.
+        let jump_intent = cmd.jump || cmd.is_jump();
+        if self.hop.is_none() && jump_intent && !self.jump_held {
             self.hop = Some(WalkHop::Wait);
         }
+        self.jump_held = jump_intent;
 
         // ---- Gait clock: double support → swing → double support ----
         // Frozen while the hop owns the legs; `Wait` keeps walking until both
@@ -528,5 +544,43 @@ mod tests {
             "the upward impulse is negative (vello y-down): {}",
             out.jump_impulse
         );
+    }
+
+    #[test]
+    fn a_held_jump_intent_inserts_exactly_one_hop() {
+        // The input source holds its command for as long as the key is down.
+        // The hop must arm on the PRESS only; otherwise the walker bunny-hops
+        // continuously while the key stays held.
+        let low = LowerBodyConfig::default();
+        let cfg = ControlConfig::default();
+        let mut c = WalkingCtrl::new(&low);
+        let f = walker_fic(220.0, true, 120.0);
+        c.step(&Command::walk(120.0), &f, &cfg, DT, 1.0);
+
+        // The press (rising edge) arms the hop.
+        c.step(&Command::jump_vertical(120.0), &f, &cfg, DT, 1.0);
+        assert!(c.hop.is_some(), "a press arms the hop");
+
+        // Hold the key: the hop plays out and resolves …
+        let mut resolved = false;
+        for _ in 0..400 {
+            c.step(&Command::jump_vertical(120.0), &f, &cfg, DT, 1.0);
+            if c.hop.is_none() {
+                resolved = true;
+                break;
+            }
+        }
+        assert!(resolved, "the hop must resolve while the key is held");
+
+        // … and must NOT re-arm on the held intent.
+        for _ in 0..200 {
+            c.step(&Command::jump_vertical(120.0), &f, &cfg, DT, 1.0);
+            assert!(c.hop.is_none(), "a held key must not re-arm a second hop");
+        }
+
+        // Release, then press again: a fresh hop.
+        c.step(&Command::walk(120.0), &f, &cfg, DT, 1.0);
+        c.step(&Command::jump_vertical(120.0), &f, &cfg, DT, 1.0);
+        assert!(c.hop.is_some(), "a fresh press arms the next hop");
     }
 }

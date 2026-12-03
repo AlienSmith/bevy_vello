@@ -91,7 +91,10 @@ pub struct WalkerIntent {
     pub speed: f32,
     /// Launch this move through BoostStart before the gait takes over.
     pub boost: bool,
-    /// Request an in-place vertical hop this tick (`LocoMode::Jump`).
+    /// Request a vertical hop. With no horizontal move this is an in-place
+    /// `LocoMode::Jump`; held together with a direction it becomes the
+    /// **integrated hop** inside the walking gait (`WalkingCtrl`), so the body
+    /// keeps its horizontal speed through the jump.
     pub jump: bool,
 }
 
@@ -200,7 +203,11 @@ pub fn intent_system(
     }
     for (mut walker, intent) in walkers.iter_mut() {
         if let Some(intent) = intent {
-            if intent.dir.length() > 0.0 || intent.speed > 0.0 {
+            // `intent.jump` alone is a real command (an in-place hop with no
+            // horizontal move), so it must pass the "is there anything to do?"
+            // gate — otherwise a jump key with no direction would erase the
+            // command instead of holding it.
+            if intent.dir.length() > 0.0 || intent.speed > 0.0 || intent.jump {
                 walker.command = Some(Command {
                     dir: intent.dir,
                     speed: intent.speed,

@@ -17,10 +17,16 @@ pub struct Command {
     /// the launch schedule has played out *and* the DCM has passed the front
     /// foot (see [`boost_handover_due`]).
     pub boost: bool,
-    /// This command is a **vertical hop** (`LocoMode::Jump`): crouch, extend,
-    /// fly, absorb. Unlike `boost` it asks for no horizontal travel — the
-    /// stroke is in place (the loop-2 vertical law, `plans/raibert-xpbd-2d-walker.md`
-    /// §5). `dir`/`speed` are ignored by the jump controller.
+    /// This command is a **vertical hop**: crouch, extend, fly, absorb. Unlike
+    /// `boost` it asks for no horizontal travel — the stroke is in place (the
+    /// loop-2 vertical law, `plans/raibert-xpbd-2d-walker.md` §5).
+    ///
+    /// With no horizontal move (`dir.x·speed` at or below the machine's move
+    /// threshold, e.g. [`Self::jump`]) it selects [`LocoMode::Jump`] and
+    /// `dir`/`speed` are ignored by the stroke. When the command ALSO carries a
+    /// real move, [`LocoState::decide`] keeps the walking gait and
+    /// `WalkingCtrl` runs the hop **inside** it, preserving the horizontal
+    /// speed — the jump is then a gait event, not a controller handover.
     pub jump: bool,
 }
 

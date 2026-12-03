@@ -242,7 +242,13 @@ impl LocoState {
             // A finished move while the body is still rolling stays in the
             // gait so the torso servo can brake it (`v_cmd == 0`). Standing
             // would hold the measured pose instead, coasting into a fall.
-            (LocoMode::Walking, None) if fiction.v_hip.x.abs() > cfg.walk_stop_speed => {
+            (LocoMode::Walking, None)
+                if fiction.v_hip.x.abs() > cfg.walk_stop_speed || !fiction.grounded =>
+            {
+                // Also hold the gait while AIRBORNE: releasing the keys mid-hop
+                // must not swap the controller underneath a flying body, which
+                // would hand the rest pose to a ballistic CoM. The gait lands
+                // and then brakes/stands on the next grounded tick.
                 LocoMode::Walking
             }
             // Command ended (or never started): stand, from any mode.
@@ -252,7 +258,18 @@ impl LocoState {
             // A plain move enters the gait directly (already up to speed).
             // With the kinematic gait, a jump is PART of the walk (both feet go
             // to swing), so jump intent stays in the gait instead of the stroke.
-            (LocoMode::Standing, Some(c)) if c.jump && !cfg.kinematic => LocoMode::Jump,
+            //
+            // A jump that ALSO carries a horizontal move (`dir.x·speed` over
+            // the move threshold — the keyboard's direction+jump chord) does the
+            // same: it enters the gait, where `WalkingCtrl` inserts the hop and
+            // keeps the torso servo driving the horizontal speed through it.
+            // Only a PUMP in-place hop (`Command::jump()`, speed 0) takes the
+            // dedicated `LocoMode::Jump` stroke.
+            (LocoMode::Standing, Some(c))
+                if c.jump && !cfg.kinematic && !c.is_move(cfg.move_threshold) =>
+            {
+                LocoMode::Jump
+            }
             // A PPO vertical jump intent (`dir.y < −0.5`) selects the hand-rolled
             // expert stroke directly from standing.
             (LocoMode::Standing, Some(c)) if !cfg.use_learned && c.is_jump() && !cfg.kinematic => {
@@ -375,6 +392,75 @@ mod tests {
         // Command end returns to standing like every other mode.
         let m = st.decide(None, &f, &cfg, 1.0 / 90.0);
         assert_eq!(m, LocoMode::Standing);
+    }
+
+    #[test]
+    fn a_jump_with_a_held_direction_enters_the_gait() {
+        // The keyboard's direction+jump chord: the `jump` flag is set AND the
+        // command carries a real horizontal move. From standing this must open
+        // the walking gait (where `WalkingCtrl` integrates the hop), never the
+        // in-place `Jump` stroke — that would drop the horizontal command.
+        let cfg = ControlConfig::default();
+        let mut st = LocoState::new();
+        let f = centered();
+        let cmd = Command {
+            dir: Vec2::new(1.0, 0.0),
+            speed: 120.0,
+            boost: false,
+            jump: true,
+        };
+        assert_eq!(
+            st.decide(Some(cmd), &f, &cfg, 1.0 / 90.0),
+            LocoMode::Walking,
+            "a jump that also moves is a gait event"
+        );
+        for _ in 0..90 {
+            assert_eq!(
+                st.decide(Some(cmd), &f, &cfg, 1.0 / 90.0),
+                LocoMode::Walking,
+                "the held chord stays in the gait"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pure_jump_without_a_move_still_takes_the_stroke() {
+        // `Command::jump()` (speed 0) keeps the dedicated hop controller.
+        let cfg = ControlConfig::default();
+        let mut st = LocoState::new();
+        let f = centered();
+        assert_eq!(
+            st.decide(Some(Command::jump()), &f, &cfg, 1.0 / 90.0),
+            LocoMode::Jump,
+            "an in-place hop is not a move command"
+        );
+    }
+
+    #[test]
+    fn releasing_the_keys_airborne_keeps_the_gait() {
+        // A hop in flight with the command released must not swap the
+        // controller underneath a ballistic body; the gait lands first.
+        let cfg = ControlConfig::default();
+        let mut st = LocoState::new();
+        let grounded = centered();
+        st.decide(Some(Command::walk(120.0)), &grounded, &cfg, 1.0 / 90.0);
+        let airborne = fiction(
+            Vec2::new(0.0, -200.0),
+            [Vec2::new(-33.0, -90.0), Vec2::new(39.5, -90.0)],
+            [false, false],
+            0.0,
+            Vec2::ZERO,
+        );
+        assert_eq!(
+            st.decide(None, &airborne, &cfg, 1.0 / 90.0),
+            LocoMode::Walking,
+            "airborne + no command still belongs to the gait"
+        );
+        // Grounded and stopped ⇒ the command end finally parks it.
+        assert_eq!(
+            st.decide(None, &grounded, &cfg, 1.0 / 90.0),
+            LocoMode::Standing
+        );
     }
 
     #[test]

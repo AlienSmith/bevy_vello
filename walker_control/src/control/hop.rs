@@ -856,9 +856,12 @@ mod tests {
     }
 
     #[test]
-    fn a_jump_command_wins_over_a_plain_move() {
-        // A jump is not a walk: if both flags are set the vertical stroke owns
-        // the body (a hop with horizontal intent is out of scope for now).
+    fn a_jump_with_a_move_rides_inside_the_walk() {
+        // The contract changed with the integrated hop: a jump that ALSO asks
+        // for horizontal travel belongs to the walking gait, where
+        // `WalkingCtrl` inserts the hop and keeps the torso servo driving the
+        // speed through it. The in-place stroke is reserved for a jump with no
+        // move (`Command::jump()`, covered above).
         let f = centered();
         let cfg = ControlConfig::default();
         let mut st = LocoState::new();
@@ -868,6 +871,9 @@ mod tests {
             boost: false,
             jump: true,
         };
-        assert_eq!(st.decide(Some(both), &f, &cfg, 1.0 / 90.0), LocoMode::Jump);
+        assert_eq!(
+            st.decide(Some(both), &f, &cfg, 1.0 / 90.0),
+            LocoMode::Walking
+        );
     }
 }

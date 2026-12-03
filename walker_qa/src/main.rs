@@ -779,9 +779,23 @@ fn script_exit(
     }
 }
 
-/// Key → intent. No keys ⇒ no command (standing); a direction key holds a
-/// move, and holding Shift with it marks the move as a boost launch. This
-/// path is inert while a `ScriptResource` is installed (the plugin gates it).
+/// Key → intent. No keys ⇒ no command (standing).
+///
+/// Two distinct jump encodings, chosen by whether a direction is held:
+///
+/// - **Direction held + jump** (`D`+`W`): keep the horizontal command and set
+///   `jump`. The state machine stays in the walking gait and `WalkingCtrl`
+///   inserts the hop *inside* it, so the torso servo keeps the horizontal speed
+///   through the jump — the walk is interrupted, not abandoned. `jump` is held
+///   for as long as the key is, and the controller arms the hop on its rising
+///   edge, so one press = one hop.
+/// - **Jump alone** (`W`): the trained vertical intent `dir = (1,−1)` ⇒
+///   `vx = speed` passes the FSM move gate and `dir.y = −1` is the jump channel
+///   the trained policy reads, selecting `LocoMode::Jumping` from standing.
+///
+/// `Shift` marks a horizontal move as a boost launch; it is ignored while a hop
+/// is requested (a hop is not a launch, and `BoostStart` has no jump handling).
+/// This path is inert while a `ScriptResource` is installed (the plugin gates it).
 fn keyboard_intent(keys: Res<ButtonInput<KeyCode>>, mut intents: Query<&mut WalkerIntent>) {
     for mut intent in &mut intents {
         let mut dir = Vec2::ZERO;
@@ -791,18 +805,21 @@ fn keyboard_intent(keys: Res<ButtonInput<KeyCode>>, mut intents: Query<&mut Walk
         if keys.pressed(KeyCode::ArrowLeft) || keys.pressed(KeyCode::KeyA) {
             dir.x -= 1.0;
         }
+        let moving = dir.x != 0.0;
         let boost = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
-        // Jump intent (`Up`/`W`): dir (1,−1) ⇒ vx = speed passes the FSM move
-        // gate and dir.y = −1 is the jump channel the trained policy reads.
         let jump = keys.pressed(KeyCode::ArrowUp) || keys.pressed(KeyCode::KeyW);
-        if jump {
+
+        // Jump with no direction: the trained in-place intent (unchanged).
+        if jump && !moving {
             intent.dir = Vec2::new(1.0, -1.0);
             intent.speed = JUMP_SPEED;
             intent.boost = false;
+            intent.jump = false;
             continue;
         }
+
         intent.dir = dir;
-        intent.speed = if dir.length() > 0.0 {
+        intent.speed = if moving {
             if boost {
                 BOOST_SPEED
             } else {
@@ -811,7 +828,10 @@ fn keyboard_intent(keys: Res<ButtonInput<KeyCode>>, mut intents: Query<&mut Walk
         } else {
             0.0
         };
-        intent.boost = boost && dir.length() > 0.0;
+        // A hop chords better with the gait than with a launch: suppress boost.
+        intent.boost = boost && moving && !jump;
+        // Jump while moving → integrated hop inside the walk.
+        intent.jump = jump && moving;
     }
 }
 
