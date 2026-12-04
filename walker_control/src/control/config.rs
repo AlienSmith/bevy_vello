@@ -254,9 +254,9 @@ pub struct ControlConfig {
 impl Default for ControlConfig {
     fn default() -> Self {
         Self {
-            // Off by default (0 ⇒ no impulse): the stroke's own extension is
-            // the control case; a nonzero `JUMP_IMPULSE` turns on the real
-            // authority (see the field docs). `qa_prompt`/harness set it.
+            // 0 ⇒ apex-derived impulse (`sqrt(2·g·apex)`): `JUMP_APEX` alone
+            // produces the whole hop, matching `HopCtrl`/`JumpCtrl`. > 0 is a
+            // literal launch speed, < 0 disables the impulse.
             jump_launch_impulse: 0.0,
             // Gate the authored Load→Launch on measured compression (§11).
             jump_fire_r: 0.8,

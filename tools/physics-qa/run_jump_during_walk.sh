@@ -40,7 +40,12 @@ DEFAULTS=(
   "WALK_FORCE_KP=200.0"
   "SWING_TS=0.5"
   "STANCE_TS=0.5"
+  # The hop is launched by the BODY impulse in walk.rs: JUMP_IMPULSE=0 derives
+  # v0 = sqrt(2·g·JUMP_APEX) (~262 px/s for APEX=35) and the hip reference
+  # rides reality, so there is no over-extension and no foot flail. H=88 gives
+  # the stance leg horizontal reach; H=80 (deeper squat) still destabilizes.
   "WALK_HIP_HEIGHT=88"
+  "JUMP_APEX=35"
   "JUMP_IMPULSE=0"
   "CAM_FOLLOW=x"
 )
