@@ -529,6 +529,7 @@ mod tests {
             ],
             grounded: true,
             body_contact: false,
+            feet_guarded: [false; 2],
         }
     }
 

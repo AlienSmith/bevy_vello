@@ -36,9 +36,7 @@
 //! `JOINT_GUARD=1` — default off, existing behavior bit-identical.
 
 use bevy::prelude::*;
-use vello::kurbo::{
-    Affine, BezPath, CubicBez, PathEl, Point, QuadBez,
-};
+use vello::kurbo::{Affine, BezPath, CubicBez, PathEl, Point, QuadBez};
 
 use crate::collision::{RayTraceBatch, VelloRayTraceCommand, VELLO_COLLISION_WORLD_RATIO};
 use crate::integrations::physics::{
@@ -206,7 +204,9 @@ pub fn emit_particle_guard_rays(
         // the re-probe: the sweep then covers the skipped frame too, so no
         // crossing can hide in the gap.
         let prev = latches.history.get(&entity).map_or(pos, |h| h.cur);
-        latches.history.insert(entity, FrameSegment { prev, cur: pos });
+        latches
+            .history
+            .insert(entity, FrameSegment { prev, cur: pos });
         // A motion-direction ray is grazing-rejected for a foot landing with
         // forward speed, so the sweep stays vertical (horizontal motion never
         // shortens the floor's crossing distance). A foot above the floor by
@@ -228,7 +228,7 @@ pub fn emit_particle_guard_rays(
 /// (full re-grant); when `frames` runs out the hold simply disappears.
 #[derive(Clone, Copy, Debug)]
 struct LatchedPlane {
-    point: Vec2, // bevy space, standoff already applied
+    point: Vec2,  // bevy space, standoff already applied
     normal: Vec2, // bevy space, outward (up-facing)
     /// Armed frames left, INCLUDING the one about to arm. Set to
     /// [`GUARD_FRAMES`] on detection, decremented on every arming tick.
@@ -269,17 +269,24 @@ pub struct JointGuardLatches {
 pub fn arm_particle_guards(
     batch: Res<RayTraceBatch>,
     mut latches: ResMut<JointGuardLatches>,
-    particles: Query<&VelloParticle>,
+    mut particles: Query<&mut VelloParticle>,
     colliders: Query<&VelloCollider>,
     mut constraint_world: ResMut<VelloConstraintWorld>,
 ) {
+    // Publish the per-frame "heavy" status: clear it FIRST so a disabled guard
+    // (or a missed arm) never leaves a stale `guard_armed` behind.
+    for mut vp in particles.iter_mut() {
+        if vp.particle.contact_mass_max > 1.0 {
+            vp.guard_armed = false;
+        }
+    }
     if !joint_guard_enabled() {
         return;
     }
 
     // Guard history only matters while the particle exists (few entities — a
     // full retain each frame is the cheap correct sweep).
-    latches.history.retain(|e, _| particles.get(*e).is_ok());
+    latches.history.retain(|e, _| particles.get_mut(*e).is_ok());
 
     // --- refresh pass: every resolved collision (re-)grants its plane --------
     // Only emitted rays appear here, and a ray is only sent on a probing or
@@ -317,7 +324,7 @@ pub fn arm_particle_guards(
             reject("len", hit_len, entry.command.max_distance);
             continue;
         }
-        let Ok(vp) = particles.get(src) else {
+        let Ok(vp) = particles.get_mut(src) else {
             reject("no-particle", hit_len, entry.command.max_distance);
             continue;
         };
@@ -344,8 +351,7 @@ pub fn arm_particle_guards(
         } else {
             Vec2::NEG_Y
         };
-        let Some((point_bevy, normal_bevy)) =
-            resolve_hit_plane(collider, &entry.result, approach)
+        let Some((point_bevy, normal_bevy)) = resolve_hit_plane(collider, &entry.result, approach)
         else {
             reject("plane-reject", hit_len, entry.command.max_distance);
             continue; // grazes, down-facing, and unmappable hits stand down
@@ -381,7 +387,7 @@ pub fn arm_particle_guards(
     let mut armed = 0usize;
     let mut expired: Vec<Entity> = Vec::new();
     for (&particle_entity, latch) in latches.latches.iter_mut() {
-        let Ok(vp) = particles.get(particle_entity) else {
+        let Ok(mut vp) = particles.get_mut(particle_entity) else {
             expired.push(particle_entity);
             continue;
         };
@@ -401,6 +407,8 @@ pub fn arm_particle_guards(
             guard_margin(),
             guard_pin_band(),
         );
+        // The engine holds the boost + weld on this foot for THIS frame.
+        vp.guard_armed = true;
         latch.frames = latch.frames.saturating_sub(1);
         if latch.frames == 0 {
             expired.push(particle_entity);
@@ -418,7 +426,7 @@ pub fn arm_particle_guards(
         if guard_log() && t % 30 == 0 {
             let mut s = String::new();
             for (&e, l) in latches.latches.iter() {
-                if let Ok(vp) = particles.get(e) {
+                if let Ok(vp) = particles.get_mut(e) {
                     s.push_str(&format!(
                         " [frames={} plane_y={:.1} foot_y={:.1}]",
                         l.frames, l.point.y, vp.particle.pos.y
@@ -601,7 +609,11 @@ fn quad_nearest_t(q: QuadBez, p: Point) -> f64 {
             t = nt;
         }
         // Endpoints are candidates too (the closest point can sit at a corner).
-        let t = if k == 0 || k == 19 { t.clamp(0.0, 1.0) } else { t };
+        let t = if k == 0 || k == 19 {
+            t.clamp(0.0, 1.0)
+        } else {
+            t
+        };
         if !(0.0..=1.0).contains(&t) {
             continue;
         }
@@ -733,7 +745,11 @@ mod tests {
     fn quad_nearest_t_is_exact_for_on_curve_point() {
         // A straight quad along x: the nearest t to a point on the segment
         // equals the fractional position.
-        let q = QuadBez::new(Point::new(0.0, 0.0), Point::new(5.0, 0.0), Point::new(10.0, 0.0));
+        let q = QuadBez::new(
+            Point::new(0.0, 0.0),
+            Point::new(5.0, 0.0),
+            Point::new(10.0, 0.0),
+        );
         let t = quad_nearest_t(q, Point::new(7.0, 0.0));
         assert!((t - 0.7).abs() < 1e-3, "fractional position: {t}");
     }

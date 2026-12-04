@@ -129,7 +129,14 @@ impl VelloConstraintWorld {
     ) {
         if let Ok(group) = self.data.get_group_mut(character) {
             group.add_connect_joint_particle_collision(
-                &joint, point, normal, friction, restitution, pressure, margin, pin_band,
+                &joint,
+                point,
+                normal,
+                friction,
+                restitution,
+                pressure,
+                margin,
+                pin_band,
             );
         }
     }
@@ -166,8 +173,7 @@ pub use vello_physics::ConnectionConstraintInitConfig;
 use vello_physics::{
     utility::BalancedCoreFrame, AngularConstraintConfig, ConnectionConstraint, ConstraintWorld,
     DistanceConstraintConfig, ExternalPositionConstraintConfig, FrameInitConfig,
-    UprightConstraintConfig,
-    FRAME_PARTICLES_COUNT, SPINE_FRAME_PARTICLES_COUNT,
+    UprightConstraintConfig, FRAME_PARTICLES_COUNT, SPINE_FRAME_PARTICLES_COUNT,
 };
 
 // #[derive(Event)]
@@ -306,6 +312,12 @@ pub struct VelloParticle {
     /// the physics group each sync (same path as `particle`). Used by the game
     /// side for debug rendering of the FK target.
     pub fk_target: Option<Vec2>,
+    /// True on frames the joint guard arms this particle. Arming is exactly
+    /// when the contact-mass boost (`inv_mass / contact_mass_max`) and the
+    /// tangential weld are applied, so this is the "the foot is heavy THIS
+    /// frame" status. Cleared every arm pass and set only on the armed frames
+    /// (including the hold's second frame); always false with `JOINT_GUARD=0`.
+    pub guard_armed: bool,
 }
 
 impl VelloParticle {
@@ -315,6 +327,7 @@ impl VelloParticle {
             particle,
             root_entity: entity,
             fk_target: None,
+            guard_armed: false,
         }
     }
 }

@@ -93,13 +93,6 @@ const HOP_LAND_CAP: f32 = 0.45;
 /// touchdown straddles the CoM.
 const HOP_LAND_LEAD: f32 = 26.0;
 const HOP_LAND_TRAIL: f32 = 16.0;
-/// Feet must be this far above the latched floor line (px) before the hop's
-/// fore/aft stroke starts. The guard's tangential weld reaches `pin_band`
-/// (8 px) above the plane, so 10 px puts the foot outside the weld zone.
-const HOP_CLEAR_PX: f32 = 10.0;
-/// ...and must stay clear this long, s, so the guard's 2-frame hold has
-/// expired before a welded foot is asked to move tangentially.
-const HOP_CLEAR_TS: f32 = 0.025;
 
 /// The **simple force-driven walk**.
 ///
@@ -165,12 +158,9 @@ pub struct WalkingCtrl {
     /// `−HOP_LAND_TRAIL`. The flight pose eases from `stand_spread` (the
     /// measured plants, for a continuous takeoff) to this stagger.
     land_spread: [f32; 2],
-    /// Seconds both feet have been clear of the guard band while airborne. The
-    /// fore/aft stroke starts only after `HOP_CLEAR_TS`, so a held weld cannot
-    /// turn the stroke into a backward body impulse.
-    hop_clear_t: f32,
-    /// Seconds the airborne x-stagger has been running (after the clear
-    /// delay), so the x ease uses its own clock and starts continuously.
+    /// Seconds the airborne x-stagger has been running. The stroke clock starts
+    /// on the first frame NEITHER foot is guard-armed and then runs to
+    /// completion, so the x ease is continuous.
     hop_x_t: f32,
 
     /// Jump-during-walk sub-state (`None` = plain gait).
@@ -225,7 +215,6 @@ impl WalkingCtrl {
             fly_to_depth: cfg.hip_height,
             stand_spread: [0.0; 2],
             land_spread: [0.0; 2],
-            hop_clear_t: 0.0,
             hop_x_t: 0.0,
             jump_apex: cfg.jump_apex.max(0.0),
             gravity: cfg.gravity.max(1.0),
@@ -514,7 +503,6 @@ impl Step for WalkingCtrl {
                     self.hop = Some(WalkHop::Fly);
                     self.hop_t = 0.0;
                     self.hop_airborne = false;
-                    self.hop_clear_t = 0.0;
                     self.hop_x_t = 0.0;
                     release_impulse = true;
                     // Emit the FLIGHT pose on this impulse tick, exactly as
@@ -537,22 +525,19 @@ impl Step for WalkingCtrl {
                 self.hop_t += dt;
                 // AIRBORNE POSE: the depth eases from the release extension to
                 // the walking squat; the fore/aft offsets ease to the landing
-                // stagger, but ONLY after both feet are clear of the guard
-                // band. That is the same "lift first, then move" rule the swing
-                // phase already obeys: while the foot is still welded, a
-                // tangential stroke is turned into a backward body impulse
-                // (measured: the second hop lost a large part of its forward
-                // speed at liftoff). Height comes from the launch impulse.
+                // stagger, but only from the first frame NEITHER foot is
+                // guard-armed. `feet_guarded` is the engine's own per-frame
+                // status (the exact frames the contact-mass boost + tangential
+                // weld are on), so this is the "lift first, then move" rule the
+                // swing phase already obeys: a stroke through an armed foot is
+                // turned into a backward body impulse (measured at the second
+                // hop's liftoff). Once started, the stroke runs to completion so
+                // a descending foot re-arming does not freeze it mid-ease.
+                // Height comes from the launch impulse.
                 let tuck = smoothstep01(self.hop_t / HOP_TUCK_TS.max(1e-3));
                 let base = self.stand_depth + (self.fly_to_depth - self.stand_depth) * tuck;
-                let clear = fiction.feet[0].pos.y < self.hop_floor_y - HOP_CLEAR_PX
-                    && fiction.feet[1].pos.y < self.hop_floor_y - HOP_CLEAR_PX;
-                if clear {
-                    self.hop_clear_t += dt;
-                } else {
-                    self.hop_clear_t = 0.0;
-                }
-                if self.hop_clear_t >= HOP_CLEAR_TS {
+                let both_free = !fiction.feet_guarded[0] && !fiction.feet_guarded[1];
+                if both_free || self.hop_x_t > 0.0 {
                     self.hop_x_t += dt;
                 }
                 let x_tuck = smoothstep01(self.hop_x_t / HOP_TUCK_TS.max(1e-3));

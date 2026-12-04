@@ -294,6 +294,7 @@ mod tests {
             ],
             grounded: touching[0] || touching[1],
             body_contact,
+            feet_guarded: [false; 2],
         }
     }
 
@@ -334,7 +335,6 @@ mod tests {
     fn total(outs: &[StepOut]) -> f32 {
         outs.iter().map(|o| o.reward).sum()
     }
-
 
     #[test]
     fn nothing_pays_until_the_window_completes() {
@@ -395,16 +395,28 @@ mod tests {
         let mut rw = JumpReward::new(cfg);
         confirm_liftoff(&mut rw, 0.0);
         rw.step(&down, false);
-        let halfway =
-            fiction(STAND_Z * 0.05, -60.0, cfg.fall_angle * 0.5, 0.0, [0.0, 0.0], false);
+        let halfway = fiction(
+            STAND_Z * 0.05,
+            -60.0,
+            cfg.fall_angle * 0.5,
+            0.0,
+            [0.0, 0.0],
+            false,
+        );
         let out2 = rw.step(&halfway, false);
         assert!(out2.reward > 0.0 && out2.reward < out.reward);
         // Beyond the fall angle it still pays r_fail — the hold never survives a tilt.
         let mut rw = JumpReward::new(cfg);
         confirm_liftoff(&mut rw, 0.0);
         rw.step(&down, false);
-        let tipped =
-            fiction(STAND_Z * 0.05, -60.0, cfg.fall_angle + 0.05, 0.0, [0.0, 0.0], false);
+        let tipped = fiction(
+            STAND_Z * 0.05,
+            -60.0,
+            cfg.fall_angle + 0.05,
+            0.0,
+            [0.0, 0.0],
+            false,
+        );
         let out3 = rw.step(&tipped, false);
         assert_eq!(out3.reward, cfg.r_fail);
         assert_eq!(out3.termination, Termination::TiltedOver);
@@ -496,7 +508,10 @@ mod tests {
         rw.step(&down, false);
         rw.step(&down, false);
         let out = rw.step(&tipped, false);
-        assert_eq!(out.reward, -1.0, "tilting in recovery forfeits the bonus and pays r_fail");
+        assert_eq!(
+            out.reward, -1.0,
+            "tilting in recovery forfeits the bonus and pays r_fail"
+        );
         assert_eq!(out.termination, Termination::TiltedOver);
     }
 
@@ -544,7 +559,10 @@ mod tests {
         let mut rw = JumpReward::new(cfg);
         confirm_liftoff(&mut rw, 0.0);
         for _ in 0..10 {
-            assert_eq!(rw.step(&airborne(0.0), false).termination, Termination::None);
+            assert_eq!(
+                rw.step(&airborne(0.0), false).termination,
+                Termination::None
+            );
         }
         let down = fiction(STAND_Z * 0.05, -60.0, 0.0, 0.0, [0.0, 0.0], false);
         let out = rw.step(&down, false);

@@ -87,6 +87,11 @@ pub struct Fiction {
     /// the jump-reward termination rule (`plans/reward_plan.md` §3): any
     /// non-foot link touching the ground ends the episode.
     pub body_contact: bool,
+    /// Per-foot joint-guard status `[left, right]` this tick: the guard armed
+    /// the foot, so the contact-mass boost + tangential weld are ON. The hop's
+    /// "lift first, then move" gate reads this — a stroked armed foot drags the
+    /// body backward (measured on the second hop).
+    pub feet_guarded: [bool; 2],
 }
 
 impl Default for Fiction {
@@ -104,6 +109,7 @@ impl Default for Fiction {
             feet: [FootState::default(); 2],
             grounded: false,
             body_contact: false,
+            feet_guarded: [false; 2],
         }
     }
 }
@@ -147,6 +153,8 @@ pub struct FootSample {
     pub pos: Vec2,
     pub vel: Vec2,
     pub touching: bool,
+    /// The joint guard armed this foot this tick (heavy: boost + weld on).
+    pub guarded: bool,
 }
 
 /// One full tick's raw measurements (borrowed body slice — the owned variant
@@ -505,6 +513,7 @@ impl Observer {
             feet,
             grounded,
             body_contact: s.body_contact,
+            feet_guarded: [s.feet[0].guarded, s.feet[1].guarded],
         };
         self.fiction = fiction;
         fiction
@@ -598,17 +607,20 @@ pub fn sample(
             pos: Vec2::ZERO,
             vel: Vec2::ZERO,
             touching: touching[0],
+            guarded: false,
         },
         FootSample {
             pos: Vec2::ZERO,
             vel: Vec2::ZERO,
             touching: touching[1],
+            guarded: false,
         },
     ];
     for i in 0..2 {
-        if let Some(p) = g(handles.feet[i]) {
-            feet[i].pos = p.pos;
-            feet[i].vel = p.velocity;
+        if let Ok(vp) = p_q.get(handles.feet[i]) {
+            feet[i].pos = vp.particle.pos;
+            feet[i].vel = vp.particle.velocity;
+            feet[i].guarded = vp.guard_armed;
         }
     }
 
@@ -737,11 +749,13 @@ mod tests {
                     pos: Vec2::new(-20.0, -90.0),
                     vel: v_hip,
                     touching: touching[0],
+                    guarded: false,
                 },
                 FootSample {
                     pos: Vec2::new(20.0, -90.0),
                     vel: v_hip,
                     touching: touching[1],
+                    guarded: false,
                 },
             ],
             body,
@@ -792,6 +806,7 @@ mod tests {
             feet: [FootState::default(); 2],
             grounded: false,
             body_contact: false,
+            feet_guarded: [false; 2],
         };
         // Ripple: alternating 400 / 200 → true average 300.
         for i in 0..90 {

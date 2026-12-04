@@ -14,12 +14,16 @@
 //!   Assemble   assemble_system   the only formatter, in sorted-entity order
 //! ```
 //!
-//! The whole set is anchored `.before(update_constraint_world)`: `bevy_vello`'s
-//! physics plugin runs `make_collision_constraints → update_constraint_world →
-//! …` as one `FixedUpdate` chain, and `update_constraint_world` consumes the
-//! queued [`crate::emit`] events in the *same* tick. Observe reads the particle
-//! positions before they move and last tick's [`CollisionEventBatch`] — the
-//! intended 1-tick detect→respond lag — so the chain sits ahead of the solver.
+//! The whole set is anchored `.after(arm_particle_guards).before(
+//! update_constraint_world)`: `bevy_vello`'s physics plugin runs
+//! `make_collision_constraints → arm_particle_guards → update_constraint_world
+//! → …` as one `FixedUpdate` chain. The `after` edge is not cosmetic: the guard
+//! arms the contact-mass boost / tangential weld at the start of the tick from
+//! the previous frame's raytrace, and any per-particle guard status a consumer
+//! reads must be this tick's arm, not last tick's. Observe still reads the
+//! particle positions before they move and last tick's [`CollisionEventBatch`]
+//! — the intended 1-tick detect→respond lag — so the chain sits ahead of the
+//! solver.
 //!
 //! Four constraints shape this file:
 //!
@@ -313,7 +317,14 @@ impl Plugin for WalkerControlPlugin {
                     // `add_systems`) means the order is a property of the sets, so
                     // any system a host adds into a set inherits it. Mirrors the
                     // host idiom `drive_hip_pin.before(update_constraint_world)`.
+                    //
+                    // `after(arm_particle_guards)`: the joint guard reads the
+                    // previous frame's raytrace and arms the contact-mass boost at
+                    // the start of the physics chain. Observe must run after that
+                    // so a `guard_armed`/`touching` read describes this tick, not
+                    // the previous one.
                     .chain()
+                    .after(bevy_vello::collision::joint_guard::arm_particle_guards)
                     .before(update_constraint_world),
             )
             .add_systems(
