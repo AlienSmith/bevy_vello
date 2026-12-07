@@ -1,11 +1,11 @@
 //! Joint-particle collision guards: raycast-predicted contact planes armed as
-//! engine-side halfspace guards on flagged skeleton particles.
+//! engine-side joint contact constraints on flagged skeleton particles.
 //!
 //! Two systems, mirroring the collider-against-collider flow exactly
 //! (detect late in tick N, respond early in tick N+1):
 //!
 //! - [`emit_particle_guard_rays`] (FixedUpdate, before `collect_raytrace_commands`):
-//!   for every skeleton particle flagged `contact_mass_max > 1.0`, sweep the
+//!   for every skeleton particle flagged `contact_guarded`, sweep the
 //!   particle's TRUE last-frame→this-frame segment straight down through the
 //!   existing GPU raytrace pipeline — positions tracked by this module, because
 //!   the engine's `previous_pos` is a velocity carrier (substep-reset,
@@ -15,7 +15,7 @@
 //! - [`arm_particle_guards`] (FixedUpdate, before `update_constraint_world`): read
 //!   the raytrace batch, resolve the hit plane (point + outward normal — CPU-side
 //!   cubic projection, since the GPU result carries no normal), and arm the engine
-//!   `add_joint_particle_collision_constraint` guard for that frame.
+//!   `arm_joint_contact` guard for that frame.
 //!
 //! The hold cycle, per foot: frame N sends the ray; if its batch reports a
 //! collision, frame N+1 ARMS the plane and sends NO ray (the contact found by
@@ -30,7 +30,7 @@
 //! collision simply re-grants [`GUARD_FRAMES`] armed frames, and the engine
 //! drops every armed constraint at the end of its own frame.
 //!
-//! The guard supersedes the contact-report-driven foot halfspace for a guarded
+//! The guard supersedes the contact-report-driven soft collision for a guarded
 //! joint (engine-side skip), and a ray miss leaves no guard armed, so the old
 //! contact-driven path stands in as fallback. Everything is gated behind
 //! `JOINT_GUARD=1` — default off, existing behavior bit-identical.
@@ -58,7 +58,7 @@ const CCD_MARGIN: f32 = 1.0;
 /// surface lips they merely brush. Reject and let the contact fallback serve.
 const GRAZE_MIN_COS: f32 = 0.2;
 /// The armed wall sits this many px ABOVE the traced surface (`GUARD_STANDOFF`).
-/// Keeps the halfspace out of the raytrace's own tie zone: a particle resting at
+/// Keeps the contact plane out of the raytrace's own tie zone: a particle resting at
 /// the wall is never exactly on the curve, so hit/miss and the t≈0 boundary stay
 /// unambiguous. The rig hides the float; the contact fallback absorbs real press.
 const DEFAULT_STANDOFF: f32 = 0.5;
@@ -75,7 +75,8 @@ fn env_f32(key: &str, default: f32) -> f32 {
 }
 
 /// `JOINT_GUARD=1` arms the whole feature (read once, like the engine's
-/// `FOOT_HALFSPACE_*` knobs). Default off: no rays, no arming, no behavior change.
+/// `DEFAULT_NORMAL_INV_MASS_SCALE`). Default off: no rays, no arming, no
+/// behavior change.
 pub fn joint_guard_enabled() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
@@ -88,7 +89,7 @@ pub fn joint_guard_enabled() -> bool {
 
 /// Coulomb friction coefficient for armed guards (unbounded). High by default:
 /// the guard exists precisely to make stance contact immovable (sliding is the
-/// enemy) — it caps tangent erase per substep at `friction · (push + pressure)`
+/// enemy) — it caps the tangent erase per substep at `friction · penetration`
 /// px. The budget is load-bearing: unbounded friction slingshots the boot mesh
 /// into a trampoline. Tune down with `GUARD_FRICTION` for skid feel.
 fn guard_friction() -> f32 {
@@ -114,7 +115,7 @@ fn guard_pressure() -> f32 {
     *P.get_or_init(|| env_f32("GUARD_PRESSURE", 3.0))
 }
 
-/// Guard halfspace margin, px (`GUARD_MARGIN`).
+/// Guard contact-plane margin, px (`GUARD_MARGIN`).
 fn guard_margin() -> f32 {
     use std::sync::OnceLock;
     static M: OnceLock<f32> = OnceLock::new();
@@ -180,7 +181,7 @@ pub fn emit_particle_guard_rays(
         return;
     }
     for (entity, vp) in particles.iter() {
-        if vp.particle.contact_mass_max <= 1.0 {
+        if !vp.particle.contact_guarded {
             continue;
         }
         // Frame 1 of 2 of a hold: the collision it found is being resolved NOW.
@@ -276,7 +277,7 @@ pub fn arm_particle_guards(
     // Publish the per-frame "heavy" status: clear it FIRST so a disabled guard
     // (or a missed arm) never leaves a stale `guard_armed` behind.
     for mut vp in particles.iter_mut() {
-        if vp.particle.contact_mass_max > 1.0 {
+        if vp.particle.contact_guarded {
             vp.guard_armed = false;
         }
     }
@@ -328,7 +329,7 @@ pub fn arm_particle_guards(
             reject("no-particle", hit_len, entry.command.max_distance);
             continue;
         };
-        if vp.particle.contact_mass_max <= 1.0 {
+        if !vp.particle.contact_guarded {
             reject("unmarked", hit_len, entry.command.max_distance);
             continue;
         }
@@ -369,7 +370,7 @@ pub fn arm_particle_guards(
                 normal_bevy.y
             );
         }
-        // Hold the wall `standoff` px above the traced surface (the halfspace
+        // Hold the wall `standoff` px above the traced surface (the contact plane
         // must not coincide with the curve the raytrace resolves against).
         latches.latches.insert(
             src,
@@ -396,7 +397,7 @@ pub fn arm_particle_guards(
         // transforms with mat4_to_affine only — no scaling on the body transform).
         let point_engine = flip(latch.point);
         let normal_engine = flip(latch.normal);
-        let _ = constraint_world.add_joint_particle_collision_constraint(
+        let _ = constraint_world.arm_joint_contact(
             vp.root_entity,
             particle_entity,
             point_engine,
@@ -407,7 +408,7 @@ pub fn arm_particle_guards(
             guard_margin(),
             guard_pin_band(),
         );
-        // The engine holds the boost + weld on this foot for THIS frame.
+        // The engine holds the contact tensor + friction on this foot for THIS frame.
         vp.guard_armed = true;
         latch.frames = latch.frames.saturating_sub(1);
         if latch.frames == 0 {

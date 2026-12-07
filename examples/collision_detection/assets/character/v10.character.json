@@ -408,7 +408,7 @@
           551.75006
         ],
         "inv_mass": 1.0,
-        "contact_mass_max": 100
+        "contact_guarded": true
       }
     },
     {
@@ -420,7 +420,7 @@
           557.75006
         ],
         "inv_mass": 1.0,
-        "contact_mass_max": 100
+        "contact_guarded": true
       }
     }
   ],

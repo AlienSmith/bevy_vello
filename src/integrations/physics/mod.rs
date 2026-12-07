@@ -105,17 +105,16 @@ impl VelloConstraintWorld {
         }
     }
 
-    /// Arm a raytrace-resolved joint-particle collision guard on one skeleton
-    /// joint particle for a single frame — the joint-particle analogue of the
-    /// per-frame collider-against-collider constraints (`make_collision_constraints`).
-    /// Must be re-armed every frame while wanted; the engine drops it at frame end.
-    /// An armed guard supersedes the contact-report-driven foot halfspace for that
-    /// joint. `point`/`normal` are in engine physics space (x right, y down); the
-    /// normal points to the side the particle must stay on. Resolution is
-    /// kinematic: project to the plane within the arming frame, rewrite the
-    /// carrier velocity with `friction` (0..=1: 1 = planted, 0 = slide) and
-    /// `restitution` (0..=1: 0 = dead stop, 1 = full rebound).
-    pub fn add_joint_particle_collision_constraint(
+    /// Arm a raytrace-resolved joint contact guard on one skeleton joint
+    /// particle for a single frame — the joint-particle analogue of the per-frame
+    /// collider-against-collider constraints (`make_collision_constraints`). Must
+    /// be re-armed every frame while wanted; the engine drops it at frame end.
+    /// An armed guard supersedes the contact-report-driven soft collision for
+    /// that joint. `point`/`normal` are in engine physics space (x right, y
+    /// down); the normal points to the side the particle must stay on. Resolution
+    /// is kinematic: project to the plane within the arming frame, then rewrite
+    /// the carrier velocity with `friction` (planted vs. sliding).
+    pub fn arm_joint_contact(
         &mut self,
         character: Entity,
         joint: Entity,
@@ -128,7 +127,7 @@ impl VelloConstraintWorld {
         pin_band: f32,
     ) {
         if let Ok(group) = self.data.get_group_mut(character) {
-            group.add_connect_joint_particle_collision(
+            group.arm_joint_contact(
                 &joint,
                 point,
                 normal,
@@ -313,8 +312,8 @@ pub struct VelloParticle {
     /// side for debug rendering of the FK target.
     pub fk_target: Option<Vec2>,
     /// True on frames the joint guard arms this particle. Arming is exactly
-    /// when the contact-mass boost (`inv_mass / contact_mass_max`) and the
-    /// tangential weld are applied, so this is the "the foot is heavy THIS
+    /// when the anisotropic contact tensor (`inv_mass_normal`) and the contact
+    /// friction budget are applied, so this is the "the foot is anchored THIS
     /// frame" status. Cleared every arm pass and set only on the armed frames
     /// (including the hold's second frame); always false with `JOINT_GUARD=0`.
     pub guard_armed: bool,

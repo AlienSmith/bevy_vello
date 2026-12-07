@@ -64,7 +64,7 @@ impl Plugin for VelloCollisionResponsePlugin {
                     //     raytrace batch (JOINT_GUARD=1; no-op otherwise). Same
                     //     detect-at-N / respond-at-N+1 timing as collider
                     //     collisions; the guard supersedes the contact-driven
-                    //     foot halfspace for guarded joints.
+                    //     soft collision for guarded joints.
                     arm_particle_guards,
                     // 2. Step the physics simulation (XPBD solver) with constraints.
                     update_constraint_world,
