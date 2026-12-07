@@ -1448,3 +1448,46 @@ fiction velocity feedback for cruise — candidates measured inadequate so far:
 Test harness: `tools/physics-qa/walk_bands.py` (air/net/stall/bands recipe,
 calibrated against the §3d/§3e tables). 173 lower_body tests green; analyzer
 script committed with §3f.
+
+## 27. Plain-gait feet: hip-relative neutral placement (2026-12-07)
+
+**Symptom**: at ~7 s a left swing lifted 23 px but advanced only 21 px
+horizontally. Data: `tmp/walker_qa/jumpwalk.csv` (old) vs `neutral4.csv` (new),
+both with `contact_friction = 4.0`.
+
+**Cause (placement, not contact)**: the old law sized the plant from a single
+`fiction.v_hip.x` sample at the double-support tick
+(`lead = v·(T + ½T)`, `walk.rs:361`). That sample sits on the gait-frequency
+velocity ripple (hip vx 7↔130 px/s, sd 29), and the just-landed foot brakes the
+hip, so some handoffs sampled the trough. Same-foot strides in the run:
+26/107/81/46/60 px, including one −13 px backward plant. Second issue: the arc
+started from the stance `pin_x`, which trails the real foot by ~5 px (actuator
+steady-state offset), so the first ~0.1 s commanded a step backwards.
+
+**Plan**: the torso drive owns horizontal motion; the feet only place the
+support point. Two primitives: world-pinned stance and hip-relative free foot.
+The plain swing starts at the measured foot and plants at
+`hip + ½·(hip_now − hip_lift)` — the neutral point for the swing's ACTUAL hip
+travel, so the stance sweeps ±½·travel around the hip at any speed. The hop's
+Wait/Push/Fly/Land keep their logic but emit through the same two helpers.
+
+**Rejected intermediate**: `A = v_cmd·T/2` (fixed offset). It is a brake away
+from the commanded speed: QA settled at 34 px/s (sd 17) because the foot stayed
+ahead of the hip on average.
+
+**QA** (`run_jump_during_walk.sh`, μ=4.0, same script):
+
+| | old | new |
+|---|---|---|
+| hip vx 5–8 s | 71.1 px/s, sd 28.8 | 110.8 px/s, sd 10.0 |
+| net hip x | 626 px | 934 px |
+| ~7 s left swing | 20.9 px (lift 23) | 103.6 px (lift 20.9) |
+| same-foot strides | 26…120 px | ~115–120 px |
+| jumps | 2 in `walking` | 2 in `walking`, rise ~23 px |
+
+Foot penetration ≤ 2 px, 0 % of samples > 2 px. The walk→stand handoff at
+~11.5 s still launches the hip with both feet airborne for ~0.5 s — pre-existing
+(present in the old run), not addressed here.
+
+Tests: `cargo test -p walker_control --lib` → 149 pass (3 new: neutral plant,
+measured-foot start, position-not-velocity).
