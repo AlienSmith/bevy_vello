@@ -408,7 +408,8 @@
           551.75006
         ],
         "inv_mass": 1.0,
-        "contact_guarded": true
+        "contact_guarded": true,
+        "contact_friction": 4.0
       }
     },
     {
@@ -420,7 +421,8 @@
           557.75006
         ],
         "inv_mass": 1.0,
-        "contact_guarded": true
+        "contact_guarded": true,
+        "contact_friction": 4.0
       }
     }
   ],

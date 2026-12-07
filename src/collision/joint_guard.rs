@@ -87,11 +87,14 @@ pub fn joint_guard_enabled() -> bool {
     })
 }
 
-/// Coulomb friction coefficient for armed guards (unbounded). High by default:
+/// Default Coulomb friction coefficient for armed guards (unbounded) when a
+/// particle leaves its `contact_friction` unset (negative). High by default:
 /// the guard exists precisely to make stance contact immovable (sliding is the
-/// enemy) — it caps the tangent erase per substep at `friction · penetration`
-/// px. The budget is load-bearing: unbounded friction slingshots the boot mesh
-/// into a trampoline. Tune down with `GUARD_FRICTION` for skid feel.
+/// enemy) — it caps the tangent erase per substep at
+/// `friction · (push + pressure)` px. The budget is load-bearing: unbounded
+/// friction slingshots the boot mesh into a trampoline. A guarded particle's
+/// own `contact_friction` overrides this per foot: `0.0` = frictionless,
+/// `4.0` = a reasonable stance value.
 fn guard_friction() -> f32 {
     use std::sync::OnceLock;
     static FR: OnceLock<f32> = OnceLock::new();
