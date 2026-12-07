@@ -1,6 +1,7 @@
 //! Minimal walker scene: the existing character-assembly + physics + render
-//! plugins, a static floor, the v10 character spawned on top of it, and the
-//! `walker_control` plugin attached to the root once the rig is assembled.
+//! plugins, a level map (flat ground by default; `MAP=platforms` for two low
+//! platforms), the v10 character spawned on top of it, and the `walker_control`
+//! plugin attached to the root once the rig is assembled.
 //!
 //! The observer (reality) and actuator (constraints) are wired to the character
 //! by [`WalkerControlPlugin`]; the keyboard only writes [`WalkerIntent`]. Run
@@ -17,13 +18,10 @@
 
 use bevy::{asset::AssetMetaCheck, input::keyboard::KeyCode, prelude::*, window::PresentMode};
 use bevy_vello::{
-    collision::{path_to_ccw_quad_path, VelloCollisionWorld, VELLO_COLLISION_COOL_DOWN_TIME},
+    collision::VelloCollisionWorld,
     integrations::physics::VelloConstraintWorld,
     prelude::*,
-    vello::{
-        kurbo::{Rect, Shape},
-        peniko,
-    },
+    vello::{kurbo, peniko},
     VelloCollider, VelloCollisionResponsePlugin, VelloPlugin,
 };
 use game_lib::{
@@ -50,6 +48,12 @@ use walker_control::{
 };
 use walker_nn::PolicyBundle;
 
+mod env;
+mod maps;
+
+use crate::env::env_f32;
+use crate::maps::Map;
+
 // The character rig is resolved at startup by `CharacterAssetPaths` (default:
 // `character/v10.character.*` under the repo's `examples/collision_detection/
 // assets`). `--character`/`CHARACTER_JSON` makes QA open exactly the files
@@ -69,17 +73,6 @@ const GRAVITY: Vec2 = Vec2::new(0.0, 980.0);
 /// the feet throughout the drop.
 const SPAWN_TRANSLATION: Vec3 = Vec3::new(0.0, -30.0, 100.0);
 const SPAWN_SCALE: Vec3 = Vec3::new(0.5, 0.5, 1.0);
-
-/// Floor surface line in physics space (y-down, below the origin). The v10
-/// seed pose at scale 0.5 puts the foot particles near y = +310; with the
-/// 30 px spawn lift the colliders clear the floor on spawn and land after a
-/// short drop. Collider Transforms are in Bevy y-up space: the floor spawns
-/// at y = −(this + half thickness).
-const FOOT_SURFACE_Y: f32 = 312.0;
-/// The floor collider's half thickness (40 px rect, same as the harness).
-const FLOOR_HALF_THICKNESS: f32 = 20.0;
-/// Half-length of the floor rect (4800 px total).
-const FLOOR_HALF_LEN: f64 = 2400.0;
 
 /// Commanded speed for a held direction key (px/s).
 const WALK_SPEED: f32 = 120.0;
@@ -155,6 +148,8 @@ fn main() {
         .flatten();
     App::default()
         .insert_resource(PolicySlot(policy))
+        // The level map: `MAP=flat|platforms` (legacy `PLATFORMS=1` also works).
+        .insert_resource(Map::from_env())
         // `CAM_FOLLOW=xy|x|none` — `xy` (default) cancels a vertical hop on
         // screen; `x` keeps the hop at its true height while still panning.
         .insert_resource(CamFollowMode::from_env())
@@ -209,14 +204,6 @@ fn main() {
         )
         .add_systems(OnEnter(WalkerState::Game), spawn_character)
         .run();
-}
-
-/// Optional env override of an f32 (empty/invalid ⇒ `None`).
-fn env_f32(key: &str) -> Option<f32> {
-    std::env::var(key)
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .and_then(|v| v.trim().parse::<f32>().ok())
 }
 
 /// Tune the boost shape from env so a lean sweep can test how much stored
@@ -435,7 +422,7 @@ fn install_script(mut commands: Commands, mut slot: ResMut<ScriptSlot>) {
     }
 }
 
-fn setup_scene(mut commands: Commands) {
+fn setup_scene(mut commands: Commands, map: Res<Map>) {
     commands.spawn((
         Camera2d::default(),
         CamFollow {
@@ -444,20 +431,6 @@ fn setup_scene(mut commands: Commands) {
             live: false,
         },
     ));
-
-    // Static floor: a 40 px-thick rect whose TOP surface sits on the live foot
-    // line. Collider transforms are Bevy y-up, so "below the feet" (physics
-    // y-down, larger y) = more negative Bevy y; the center is one
-    // half-thickness below the surface (same convention as the headless harness).
-    let floor_y = -(FOOT_SURFACE_Y + FLOOR_HALF_THICKNESS);
-    let rect = Rect::new(
-        -FLOOR_HALF_LEN,
-        -(FLOOR_HALF_THICKNESS as f64),
-        FLOOR_HALF_LEN,
-        FLOOR_HALF_THICKNESS as f64,
-    );
-    let shape = path_to_ccw_quad_path(&rect.to_path(0.1));
-    let transform = Transform::from_xyz(0.0, floor_y, 0.0);
 
     // White backdrop at identity (covers the whole viewport).
     let mut bg = VelloScene::default();
@@ -473,43 +446,9 @@ fn setup_scene(mut commands: Commands) {
         ..default()
     });
 
-    // The collider alone is invisible: `visualize_colliders` repaints the
-    // `VelloScene` of entities that carry BOTH a scene and a collider, and a
-    // scene-less collider entity is never drawn. The tuning app's static shapes
-    // co-spawn a scene authored in the collider's LOCAL frame (the same `rect`);
-    // do the same here so the engine paints this slab (red debug brush) every
-    // frame, and author one identical fill so frame 0 shows it too.
-    let mut floor_scene = VelloScene::default();
-    floor_scene.fill(
-        peniko::Fill::NonZero,
-        kurbo::Affine::IDENTITY,
-        peniko::Color::rgb(0.6, 0.6, 0.6),
-        None,
-        &rect,
-    );
-    commands.spawn((
-        VelloSceneBundle {
-            scene: floor_scene,
-            transform,
-            ..default()
-        },
-        VelloCollider::new(
-            &shape,
-            None,
-            &rect,
-            Vec2::ZERO,
-            peniko::Brush::Solid(peniko::Color::rgb(1.0, 0.0, 0.0)),
-            0.0,
-            false,
-            None,
-            None,
-            None,
-            0,
-            transform,
-            VELLO_COLLISION_COOL_DOWN_TIME,
-        ),
-    ));
-    info!("floor: surface y={FOOT_SURFACE_Y:.0}, center y={floor_y:.0}");
+    // Static level geometry: one map, one `spawn`.
+    map.spawn(&mut commands);
+    info!("map: {}", map.name());
 }
 
 /// Spawn the character root; the assembly factories do the rest (particles,

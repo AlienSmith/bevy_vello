@@ -32,7 +32,9 @@ use bevy_vello::integrations::physics::{
 use walker_math::LowerBodyConfig;
 
 use crate::actuate::{ActuatorConfig, LegLive};
-use crate::control::{Command, ControlConfig, ControlOut, Controller, LocoMode, LocoState};
+use crate::control::{
+    Command, ControlConfig, ControlOut, Controller, LocoMode, LocoState, StandingCtrl,
+};
 use crate::emit::{drive_legs, LegHandles};
 use crate::observe::{Fiction, ObserveConfig, Observer};
 use crate::telemetry::TickRecord;
@@ -194,6 +196,21 @@ pub fn control_stage(w: &mut Walker) {
         .decide(w.command, &w.observer.fiction, &w.config.control, dt);
 
     if mode != w.controller.mode() {
+        // A handoff INTO standing starts from the leg pose the previous mode was
+        // already commanding and eases it into the rest stance. The walk hands
+        // off a squat with the feet close together while the rest stance is long
+        // and wide; emitting that step in one tick is a body velocity spike
+        // (measured `P3vy −859 px/s` and a ~50 px pop after every stop).
+        let settle_from = if mode == LocoMode::Standing {
+            w.actuator.out.as_ref().map(|o| {
+                [
+                    o.pose.left_foot.pos - o.pose.hip,
+                    o.pose.right_foot.pos - o.pose.hip,
+                ]
+            })
+        } else {
+            None
+        };
         // Hand the policy slot (shared `Arc`, cheap clone) to the learned
         // controller when the machine enters [`LocoMode::Learned`], and to the
         // jump residual when one is injected and the machine enters `Jumping`.
@@ -202,6 +219,8 @@ pub fn control_stage(w: &mut Walker) {
                 Some(residual) => Controller::JumpResidual(residual),
                 None => Controller::for_mode(mode, &w.config.lower, w.config.learned.clone()),
             }
+        } else if let Some(entry) = settle_from {
+            Controller::Standing(StandingCtrl::settling_from(entry))
         } else {
             Controller::for_mode(mode, &w.config.lower, w.config.learned.clone())
         };
@@ -464,6 +483,54 @@ mod tests {
             w.out().unwrap().mode,
             LocoMode::Standing,
             "sub-threshold command = ended"
+        );
+    }
+
+    #[test]
+    fn a_walk_to_stand_handoff_starts_from_the_walking_pose() {
+        // The walk stops in a squat with the feet close together; the rest
+        // stance is long and wide. Snapping the commanded offsets in one tick
+        // is a body velocity spike (QA: P3vy −859 px/s, ~50 px pop). The handoff
+        // must continue from the last walking pose and ease over ~0.3 s.
+        let mut w = Walker::new(WalkerConfig::default(), 1.0);
+        w.observer.fiction = standing_fiction();
+        set_command(&mut w, Vec2::new(1.0, 0.0), 120.0, false);
+        control_stage(&mut w);
+        assert_eq!(w.controller.mode(), LocoMode::Walking);
+        let walk_out = *w.out().unwrap();
+        let walk_off = [
+            walk_out.pose.left_foot.pos - walk_out.pose.hip,
+            walk_out.pose.right_foot.pos - walk_out.pose.hip,
+        ];
+
+        // Command ends while the body is already below the stop speed: the
+        // machine hands off to Standing on this tick, from the walking pose.
+        set_command(&mut w, Vec2::ZERO, 0.0, false);
+        w.observer.fiction.v_hip = Vec2::ZERO;
+        control_stage(&mut w);
+        assert_eq!(w.controller.mode(), LocoMode::Standing);
+        let first = *w.out().unwrap();
+        assert_eq!(
+            first.pose.left_foot.pos - first.pose.hip,
+            walk_off[0],
+            "first standing tick continues the walking pose"
+        );
+        assert_eq!(first.pose.right_foot.pos - first.pose.hip, walk_off[1]);
+
+        // The settle window later the controller emits the v10 rest stance.
+        for _ in 0..40 {
+            control_stage(&mut w);
+        }
+        let settled = *w.out().unwrap();
+        assert_eq!(
+            settled.pose.left_foot.pos - settled.pose.hip,
+            Vec2::new(-33.0, 106.0),
+            "the settle lands on the v10 left rest offset"
+        );
+        assert_eq!(
+            settled.pose.right_foot.pos - settled.pose.hip,
+            Vec2::new(39.5, 103.0),
+            "the settle lands on the v10 right rest offset"
         );
     }
 

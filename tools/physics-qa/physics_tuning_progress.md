@@ -1491,3 +1491,104 @@ Foot penetration ≤ 2 px, 0 % of samples > 2 px. The walk→stand handoff at
 
 Tests: `cargo test -p walker_control --lib` → 149 pass (3 new: neutral plant,
 measured-foot start, position-not-velocity).
+
+## 28. Jump apex: release is a launch-speed target, not a fixed Δv (2026-12-07)
+
+**Symptom**: after §27 the two scripted jumps looked lower. The PNG is
+misleading here (see below); the CSV `P3y` rise is the height:
+
+| run | hop 1 | hop 2 | comment |
+|---|---|---|---|
+| `jumpwalk` (old gait, before §27) | 30.2 px | 32.8 px | free push transient |
+| `neutral4` (§27 gait, fixed Δv) | 23.3 px | 23.0 px | |
+| `apexfix` (§27 gait, velocity target) | 24.9 px | 25.3 px | |
+| `apexfix` (P3vy at first airborne) | −227 px/s | −229 px/s | old: −246 / −260 |
+
+**Cause (state at release, not hop code)**: with the old braked gait the push
+ended with the hip already rising (`v_hip.y ≈ −57…−60` px/s), so the fixed
+`Δv = −sqrt(2·g·35) = −262` px/s landed on top of that: first airborne tick
+`P3vy = −246/−260`, rise 30/33 px. The neutral gait arrives level/sinking
+(`v_hip.y ≈ +10`), the same Δv measures −219/−217, rise 23 px. The impulse is
+also ~89 % efficient (one tick of contact + the flight chain): even an exact
+launch speed delivers ≈ 0.79·`jump_apex` (≈28 px at 35).
+
+**Fix**: on the release tick, size the impulse so the body LEAVES at the
+configured launch speed: `Δv = −(launch + v_hip.y)`. Still a real impulse on
+every body particle (`J = Δv/inv_mass` in `walker.rs`); `JUMP_IMPULSE`
+semantics unchanged (> 0 literal, 0 apex-derived, < 0 disabled). Both hops now
+agree within 0.4 px and no longer depend on the gait's vertical phase.
+
+**Restoring the old 30 px** is a tuning choice: raise `JUMP_APEX` 35 → ~43,
+or compensate the ~11 % impulse efficiency. The law itself is now
+phase-independent.
+
+**Plot scale caveat**: [`plot_p3.py`](plot_p3.py:148) autoscales every panel.
+The later stop-handoff blip is higher in the new runs (apex y 138.6 vs 166.5
+old), which stretches the y-axis and makes the 25 px hop look smaller than it
+is. Compare `P3y`, not the PNG.
+
+**QA**: `run_jump_during_walk.sh apexfix` (μ = 4.0); walk unchanged (net hip
+939 px, avg 70 px/s, penetration ≤ 2 px, 0 % > 2 px). Tests:
+`cargo test -p walker_control --lib` → 150 pass (1 new: the release targets a
+launch speed, so rising and sinking bodies get different Δv).
+
+## 29. Walk→stand: ease the handoff pose into the rest stance (2026-12-07)
+
+**Symptom**: at the end of the last walk cell (t≈11.6 s) the body was launched
+50–59 px into the air, both feet off the floor for ~0.6 s. `P3vy` spiked to
+−859 px/s (`neutral4`); the old gait did the same at −773 (it was only masked by
+its lower start pose).
+
+**Cause**: the walk's last commanded pose is its squat — feet ~26 px apart at
+~88 px below the hip. `StandingCtrl` emitted the v10 rest stance — feet ~72 px
+apart at 104–106 px below the hip — in ONE tick. The strut is a rest-length
+servo on `|pose.hip − pose.foot|`: the handoff asked for ~18 px of extension
+**and** ~45 px of splay simultaneously, and the solver delivered that as a body
+velocity spike. The energy was the walk's own squat, released by the pose step.
+
+**Fix**: `StandingCtrl::settling_from(entry)` starts from the previous mode's
+last commanded `hip → foot` offsets and eases them into the rest stance over
+`STAND_SETTLE_TS = 0.30 s` (smoothstep). `control_stage` builds it on any
+non-standing → standing swap, so the actuator's target is continuous across the
+handoff. `StandingCtrl::new` (spawn) still emits the rest pose immediately.
+
+**QA** (`standsettle`, μ = 4.0, same script):
+
+| | `neutral4` | `standsettle` |
+|---|---|---|
+| max upward `P3vy` at the stop | −859 px/s | −124 px/s |
+| airborne ticks after 11.4 s | 57 | 0 |
+| hip y during the stop | 147…223 | 200…224 |
+| squat → rest | 1 tick | ~0.5 s (hip rises ~19 px) |
+| final stance offsets L / R | (−32, 106) / (+38, 104) | (−31, 107) / (+38, 104) |
+| scripted jumps | 24.9 / 25.3 px | 24.9 / 25.3 px |
+| penetration > 2 px | 0 % | 0 % |
+
+The stand-up is now the real extension over ~0.5 s; no airborne phase, no
+spike. The feet adopt the rest splay gradually (~30–60 px over 0.6 s) instead of
+being yanked. Tests: `cargo test -p walker_control --lib` → 152 pass (2 new: the
+settle eases monotonically to rest, and the walk→stand handoff starts from the
+walking pose).
+
+## 30. Minimal platform level + modular maps (2026-12-07)
+
+**Structure**: the QA scene now selects a level with `MAP=flat|platform`
+(legacy `PLATFORMS=1`). Each level is its own struct with its own `spawn`:
+`FlatGround` and `OnePlatform` (with `Platform { center_x, half_w, rise }`),
+sharing `maps::spawn_slab` for the collider + visible fill. Flat ground stays
+the default, so every earlier QA run is unchanged.
+
+**Level**: one slab 20 px above the floor, x 455..615 (top y 292), laid out
+from `plans/jump_during_walk_script.json`. Jump 1 takes off with the front foot
+at hip x≈436; the lead foot catches the slab's top at x≈457 (t≈4.84), the body
+is supported at platform height (hip y≈204, feet y≈291), walks the slab for
+~1 s, walks off at x≈615, and drops back to the floor (feet y≈310) 166 ticks
+before the second jump, which takes off from the floor at t≈8.47.
+
+**QA**: `run_jump_during_walk.sh oneplat MAP=platforms` +
+`tools/physics-qa/analyze_platform.py` → all checks PASS (lands on platform,
+walks 0.99 s, drops to floor, second jump from the floor). Final state:
+standing on the floor at x≈1242, feet y 308.7, penetration ≤ 1.5 px. The hop
+is reported as two airborne windows because the lead foot catches the slab's
+front lip before the body settles on the top (the real "catch the lip, step
+up"). Layout overridable with `PLAT_X`, `PLAT_HALF_W`, `PLAT_RISE`.

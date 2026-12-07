@@ -204,11 +204,14 @@ pub struct WalkingCtrl {
     /// Latched once the body has actually left the ground this hop, so the
     /// landing test cannot fire on the release tick.
     hop_airborne: bool,
-    /// Target apex (px above the launch height) the hop's impulse is sized to
-    /// when [`ControlConfig::jump_launch_impulse`] is `0`, latched from the
-    /// rig's `jump_apex`. The height authority is the body impulse, never a
-    /// hip-joint reference: driving the reference above the measured hip
-    /// over-extends the strut past leg reach and the IK yanks the feet (see
+    /// Target apex (px above the launch height) the hop's release impulse is
+    /// sized to when [`ControlConfig::jump_launch_impulse`] is `0`, latched from
+    /// the rig's `jump_apex`. The release targets a LAUNCH SPEED
+    /// (`sqrt(2·g·apex)`) by cancelling the body's measured vertical velocity,
+    /// so the apex does not depend on the gait's vertical bounce phase. The
+    /// height authority is the body impulse, never a hip-joint reference:
+    /// driving the reference above the measured hip over-extends the strut past
+    /// leg reach and the IK yanks the feet (see
     /// `plans/jump_during_walk_fix.md`).
     jump_apex: f32,
     /// Gravity (px/s²), latched from the rig. Sizes the apex-derived launch
@@ -670,8 +673,19 @@ impl Step for WalkingCtrl {
         //   == 0 derived from the apex target (`sqrt(2·g·apex)`), so
         //        `JUMP_APEX` alone produces the whole hop,
         //   < 0  DISABLED — no impulse (pure leg experiment).
-        let jump_impulse = if release_impulse {
-            -self.launch_speed(cfg)
+        //
+        // The impulse is a VELOCITY TARGET, not a fixed Δv: it cancels the
+        // body's current vertical velocity so the release starts at `launch`
+        // px/s upward. The body does not arrive at the release at rest — the
+        // gait's vertical bounce sets `v_hip.y`. Measured in QA: the old braked
+        // gait handed the hop `v_hip.y ≈ −60` px/s (already rising) and the apex
+        // measured 30 px; the neutral gait hands it `≈ +10` px/s (slightly
+        // sinking) and the SAME impulse measured 23 px. Adding a fixed Δv on
+        // top of that velocity makes the apex a gait-phase lottery; cancelling
+        // it makes the apex the command.
+        let launch = self.launch_speed(cfg);
+        let jump_impulse = if release_impulse && launch > 0.0 {
+            -(launch + fiction.v_hip.y)
         } else {
             0.0
         };
@@ -756,6 +770,18 @@ mod tests {
             [touching, touching],
             0.0,
             Vec2::new(vx, 0.0),
+        )
+    }
+
+    /// A centred walking body with a vertical hip velocity (`vy`, vello y-down:
+    /// positive = sinking), for the release-impulse tests.
+    fn sinking_fic(hip_y: f32, vy: f32) -> Fiction {
+        fiction(
+            Vec2::new(0.0, hip_y),
+            [Vec2::new(-36.0, 311.0), Vec2::new(36.0, 311.0)],
+            [true, true],
+            0.0,
+            Vec2::new(120.0, vy),
         )
     }
 
@@ -929,6 +955,40 @@ mod tests {
             (out.jump_impulse + 200.0).abs() < 1e-3,
             "the upward impulse is negative (vello y-down): {}",
             out.jump_impulse
+        );
+    }
+
+    #[test]
+    fn the_release_impulse_targets_a_launch_speed_not_a_fixed_delta_v() {
+        // The hop must land the same LAUNCH SPEED whatever vertical velocity the
+        // gait hands it, otherwise the apex changes with the gait phase (QA:
+        // 30 px in the old braked gait vs 23 px in the neutral gait, same
+        // impulse). Release Δv = −(v0 + v_hip.y) ⇒ the body leaves at v0.
+        let low = LowerBodyConfig::default();
+        let cfg = ControlConfig::default();
+        let v0 = (2.0 * low.gravity * low.jump_apex.max(1.0)).sqrt();
+        let mut impulses = Vec::new();
+        for vy in [-60.0_f32, 0.0, 40.0] {
+            let f = sinking_fic(220.0, vy);
+            let mut c = WalkingCtrl::new(&low);
+            c.step(&Command::walk(120.0), &f, &cfg, DT, 1.0);
+            let mut release = None;
+            let mut guard = 0;
+            while !matches!(c.hop, Some(WalkHop::Fly)) && guard < 40 {
+                release = Some(c.step(&Command::jump_vertical(120.0), &f, &cfg, DT, 1.0));
+                guard += 1;
+            }
+            let out = release.expect("a release tick");
+            assert!(
+                (out.jump_impulse + vy + v0).abs() < 1e-2,
+                "vy {vy}: impulse {} must land the launch speed {v0}",
+                out.jump_impulse
+            );
+            impulses.push(out.jump_impulse);
+        }
+        assert!(
+            impulses[0] > impulses[1] && impulses[1] > impulses[2],
+            "a rising body needs a smaller upward impulse: {impulses:?}"
         );
     }
 
