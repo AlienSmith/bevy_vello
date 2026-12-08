@@ -238,6 +238,18 @@ pub struct ControlConfig {
     /// the torso servo can brake to a stop instead of the pose hold coasting
     /// into a fall.
     pub walk_stop_speed: f32,
+    /// **Jump reproduction** — stance-leg extension time, seconds
+    /// (`JUMP_EXTEND_TS`). Default `0.10`.
+    ///
+    /// The minimal jump probe (the known jump bug's reproducer): on a jump
+    /// command the gait keeps stepping until a touching stance foot sits
+    /// directly under the hip, then extends that stance leg **linearly** from
+    /// its measured hip→foot depth to just inside full reach over this window.
+    /// The controller then holds the extension (still in the walking state)
+    /// while the body is airborne, and resumes the gait once the feet land again
+    /// after this window plus a fixed `0.2 s` margin. Exposed as `JUMP_EXTEND_TS`
+    /// for sweeps.
+    pub walk_jump_extend_ts: f32,
     /// Route move commands through [`LocoMode::Learned`] instead of the authored
     /// [`Walking`](LocoMode::Walking) gait (`plans/ppo-learned-walker.md`).
     /// Off by default so every existing scene/test keeps the DCM pipeline; the
@@ -319,6 +331,8 @@ impl Default for ControlConfig {
             walk_force_kp: 3.0,
             walk_force_accel_max: 450.0,
             walk_stop_speed: 12.0,
+            // A short linear stance-leg extension for the jump probe.
+            walk_jump_extend_ts: 0.10,
             // The authored gait is the default; the learned path is opted into
             // by the training app / `POLICY=` deploy.
             use_learned: false,

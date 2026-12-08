@@ -21,6 +21,32 @@ enum WalkPhase {
     Swing,
 }
 
+/// One-shot **jump reproduction** sub-state. Deliberately minimal: the goal is
+/// to isolate a known jump bug, not to walk gracefully through it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WalkJump {
+    /// Jump intent latched. The normal gait keeps stepping until a touching
+    /// stance foot sits directly under the hip.
+    Wait,
+    /// Extending the stance leg linearly over
+    /// [`ControlConfig::walk_jump_extend_ts`], then holding the extension while
+    /// the body is airborne. The controller stays in the walking state the
+    /// whole time; once the feet land again (after the extension plus
+    /// [`JUMP_LAND_MARGIN`]) it resumes the gait.
+    Extend,
+}
+
+/// A stance foot within this x-distance (px) of the hip counts as "directly
+/// under the hip" — the clean launch base the probe waits for.
+const JUMP_CENTER_TOL: f32 = 6.0;
+/// Leave this much chord unused at full reach so the knee IK never asks for the
+/// `acos` singularity at the end of the extension.
+const JUMP_REACH_MARGIN: f32 = 2.0;
+/// Grace after the extension before a floor contact counts as the landing, s.
+/// It keeps the launch tick itself (feet still near the floor) from ending the
+/// hop.
+const JUMP_LAND_MARGIN: f32 = 0.2;
+
 /// World-pinned stance foot: `x` is the world latch, `y` rides the measured hip
 /// `depth` below it. This is the only world-anchored foot primitive — a planted
 /// foot gives the torso drive its friction reaction and carries the weight.
@@ -93,6 +119,17 @@ pub struct WalkingCtrl {
     swing_hip_x: f32,
     /// Completed swings; the first lift-off also waits out the squat ramp.
     steps: u32,
+
+    /// Jump-reproduction sub-state (`None` = plain gait).
+    jump: Option<WalkJump>,
+    /// Previous tick's jump intent, so the probe arms on a rising edge only.
+    jump_held: bool,
+    /// Leg being extended (`0` = left, `1` = right).
+    jump_stance: usize,
+    /// Hip→foot depth (px) the extension starts from, latched at the wait's end.
+    jump_from_depth: f32,
+    /// Seconds into the linear extension (and, afterwards, the airborne wait).
+    jump_t: f32,
 }
 
 impl WalkingCtrl {
@@ -111,6 +148,11 @@ impl WalkingCtrl {
             swing_from_dx: 0.0,
             swing_hip_x: 0.0,
             steps: 0,
+            jump: None,
+            jump_held: false,
+            jump_stance: 0,
+            jump_from_depth: 0.0,
+            jump_t: 0.0,
         }
     }
 
@@ -178,106 +220,197 @@ impl Step for WalkingCtrl {
         let v_cmd = cmd.vx();
         let s = Self::travel_sign(cmd, facing);
 
-        // ---- Gait clock: double support → swing → double support ----
-        match self.phase {
-            WalkPhase::DoubleSupport => {
-                self.timer += dt;
-                let wait = if self.steps == 0 {
-                    crouch_t + cfg.walk_double_ts.max(0.0)
-                } else {
-                    cfg.walk_double_ts.max(0.0)
-                };
-                if self.timer >= wait {
-                    // The feet are decorative horizontally: the torso drive
-                    // is the only horizontal authority, so the swing only
-                    // relocates the support point. Keep the plan purely
-                    // geometric and hip-relative:
-                    //
-                    // - start at the foot's MEASURED offset (the stance pin
-                    //   trails the real foot by the actuator's steady-state
-                    //   offset, so starting from the pin commands a backward
-                    //   first tick), and
-                    // - latch the hip x so the arc can plant at the NEUTRAL
-                    //   point for this swing's actual hip travel:
-                    //   `hip + ½·travel`. The stance then sweeps the foot
-                    //   ±½·travel around the hip, so the gait is neutral at
-                    //   whatever speed the torso drive produces. Using the
-                    //   command speed here instead is a brake whenever the
-                    //   body is slower than commanded (measured: 71 → 34
-                    //   px/s over the same script).
-                    self.swing_from_dx = fiction.feet[self.swing_leg].pos.x - fiction.hip.x;
-                    self.swing_hip_x = fiction.hip.x;
-                    self.phase = WalkPhase::Swing;
-                    self.timer = 0.0;
+        // ---- Jump reproduction: wait for a stance foot under the hip ----
+        // One-shot probe: on a jump command the gait keeps stepping until a
+        // touching stance foot is directly under the hip, then the stance leg is
+        // extended linearly over `walk_jump_extend_ts`. The controller then
+        // holds the extension, staying in the walking state, until the feet land
+        // (after the extension + `JUMP_LAND_MARGIN`) and resumes the gait.
+        let jump_intent = cmd.jump || cmd.is_jump();
+        if self.jump.is_none() && jump_intent && !self.jump_held {
+            self.jump = Some(WalkJump::Wait);
+        }
+        self.jump_held = jump_intent;
+
+        if let Some(WalkJump::Wait) = self.jump {
+            // Nearest TOUCHING foot to the hip; the probe fires when it sits
+            // directly under the hip (|dx| ≤ JUMP_CENTER_TOL).
+            let mut best: Option<(usize, f32)> = None;
+            for i in 0..2 {
+                if fiction.feet[i].touching {
+                    let dx = (fiction.feet[i].pos.x - fiction.hip.x).abs();
+                    if best.map_or(true, |(_, b)| dx < b) {
+                        best = Some((i, dx));
+                    }
                 }
             }
-            WalkPhase::Swing => {
-                self.timer += dt;
-                if self.timer >= self.swing_ts {
-                    // Touchdown: freeze the pin at where the foot ACTUALLY
-                    // landed, not the commanded offset. The swing target is a
-                    // hip-relative prediction and the foot can plant a few px
-                    // off it; using the target as the pin makes the leg servo
-                    // drag the planted foot toward a point it is not on — a
-                    // source of stance slide. Pinning the measured x gives the
-                    // servo zero horizontal pull once loaded.
-                    self.pin_x[self.swing_leg] = fiction.feet[self.swing_leg].pos.x;
-                    self.swing_leg = 1 - self.swing_leg;
-                    self.phase = WalkPhase::DoubleSupport;
-                    self.timer = 0.0;
-                    self.steps += 1;
+            if let Some((i, dx)) = best {
+                if dx <= JUMP_CENTER_TOL {
+                    // Latch the extension: pin the foot's world x and start from
+                    // the MEASURED hip→foot depth.
+                    self.jump_stance = i;
+                    self.pin_x[i] = fiction.feet[i].pos.x;
+                    self.jump_from_depth = (fiction.feet[i].pos.y - fiction.hip.y)
+                        .clamp(20.0, (self.reach - JUMP_REACH_MARGIN).max(20.0));
+                    self.jump_t = 0.0;
+                    self.jump = Some(WalkJump::Extend);
                 }
             }
         }
 
-        // ---- Foot targets (plain gait) ----
-        let mut feet = [Vec2::ZERO; 2];
-        let mut stance = [true; 2];
-        let swing = self.phase == WalkPhase::Swing;
-        let u = if swing {
-            (self.timer / self.swing_ts.max(1e-3)).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        for i in 0..2 {
-            if swing && i == self.swing_leg {
-                // Quintic ease for the hip-relative x offset: zero
-                // velocity AND zero acceleration at both ends, so the
-                // foot does not jerk sideways at lift-off or plant.
-                let e = smootherstep01(u);
-                // Neutral plant: the foot lands at half the hip's ACTUAL
-                // travel over this swing, so the stance sweeps it
-                // ±½·travel around the hip at any speed. A displacement
-                // over the swing is already a swing-length average, so it
-                // cannot alias the gait-frequency velocity ripple the way
-                // a single `v_hip` sample did. `max_dx` is a real
-                // over-speed/reach guard only.
-                let travelled = ((fiction.hip.x - self.swing_hip_x) * s).clamp(0.0, 2.0 * max_dx);
-                let plant_dx = s * 0.5 * travelled;
-                let dx = self.swing_from_dx + (plant_dx - self.swing_from_dx) * e;
-                // `sin²` bell for the lift: zero slope at u=0 and u=1,
-                // unlike `sin`, which leaves/arrives with
-                // `π·step_height` of vertical speed. Measured with `sin`,
-                // the target dropped ~230 px/s into touchdown, the foot
-                // lagged ~12 px above it, then snapped down one tick
-                // later (855 px/s). The bell lets the foot settle.
-                let bell = (std::f32::consts::PI * u).sin();
-                let lift = self.step_height * bell * bell;
-                feet[i] = free_foot(fiction.hip, dx, depth - lift);
-                stance[i] = false;
-            } else {
-                feet[i] = stance_foot(self.pin_x[i], fiction.hip.y, depth);
+        // ---- Gait clock: double support → swing → double support ----
+        // Frozen while the jump probe extends the stance leg.
+        let extending = matches!(self.jump, Some(WalkJump::Extend));
+        if !extending {
+            match self.phase {
+                WalkPhase::DoubleSupport => {
+                    self.timer += dt;
+                    let wait = if self.steps == 0 {
+                        crouch_t + cfg.walk_double_ts.max(0.0)
+                    } else {
+                        cfg.walk_double_ts.max(0.0)
+                    };
+                    if self.timer >= wait {
+                        // The feet are decorative horizontally: the torso drive
+                        // is the only horizontal authority, so the swing only
+                        // relocates the support point. Keep the plan purely
+                        // geometric and hip-relative:
+                        //
+                        // - start at the foot's MEASURED offset (the stance pin
+                        //   trails the real foot by the actuator's steady-state
+                        //   offset, so starting from the pin commands a backward
+                        //   first tick), and
+                        // - latch the hip x so the arc can plant at the NEUTRAL
+                        //   point for this swing's actual hip travel:
+                        //   `hip + ½·travel`. The stance then sweeps the foot
+                        //   ±½·travel around the hip, so the gait is neutral at
+                        //   whatever speed the torso drive produces. Using the
+                        //   command speed here instead is a brake whenever the
+                        //   body is slower than commanded (measured: 71 → 34
+                        //   px/s over the same script).
+                        self.swing_from_dx = fiction.feet[self.swing_leg].pos.x - fiction.hip.x;
+                        self.swing_hip_x = fiction.hip.x;
+                        self.phase = WalkPhase::Swing;
+                        self.timer = 0.0;
+                    }
+                }
+                WalkPhase::Swing => {
+                    self.timer += dt;
+                    if self.timer >= self.swing_ts {
+                        // Touchdown: freeze the pin at where the foot ACTUALLY
+                        // landed, not the commanded offset. The swing target is a
+                        // hip-relative prediction and the foot can plant a few px
+                        // off it; using the target as the pin makes the leg servo
+                        // drag the planted foot toward a point it is not on — a
+                        // source of stance slide. Pinning the measured x gives the
+                        // servo zero horizontal pull once loaded.
+                        self.pin_x[self.swing_leg] = fiction.feet[self.swing_leg].pos.x;
+                        self.swing_leg = 1 - self.swing_leg;
+                        self.phase = WalkPhase::DoubleSupport;
+                        self.timer = 0.0;
+                        self.steps += 1;
+                    }
+                }
             }
         }
-        // Export the plain-gait foot TARGETS (the plant the law asked for) so QA
-        // can compare the commanded swing target against the realized foot.
-        let plan = feet;
+
+        // ---- Foot targets: the jump extension, or the plain gait ----
+        let mut feet = [Vec2::ZERO; 2];
+        let mut stance = [true; 2];
+        let plan;
+        if extending {
+            // Linear extension of the stance leg: the foot stays pinned at its
+            // stance world x while the commanded hip→foot depth ramps from the
+            // measured start depth to just inside full reach. The strut then
+            // pushes the hip up — this is the launch the probe is measuring.
+            self.jump_t += dt;
+            let ue = (self.jump_t / cfg.walk_jump_extend_ts.max(1e-3)).clamp(0.0, 1.0);
+            let target = (self.reach - JUMP_REACH_MARGIN).max(20.0);
+            let depth_ext = self.jump_from_depth + (target - self.jump_from_depth) * ue;
+            for i in 0..2 {
+                let d = if i == self.jump_stance {
+                    depth_ext
+                } else {
+                    depth
+                };
+                feet[i] = stance_foot(self.pin_x[i], fiction.hip.y, d);
+                stance[i] = true;
+            }
+            plan = feet;
+            // Landing: once the extension has played out plus the margin, and
+            // the feet are back on the floor, resume the gait from a settled
+            // double support. Until then the controller stays in the walking
+            // state holding the extension (the body is airborne).
+            let landed = self.jump_t >= cfg.walk_jump_extend_ts.max(0.0) + JUMP_LAND_MARGIN
+                && fiction.grounded;
+            if landed {
+                self.jump = None;
+                for i in 0..2 {
+                    self.pin_x[i] = fiction.feet[i].pos.x;
+                }
+                let behind = |i: usize| (fiction.feet[i].pos.x - fiction.hip.x) * s;
+                self.swing_leg = if behind(0) <= behind(1) { 0 } else { 1 };
+                self.swing_from_dx = 0.0;
+                self.swing_hip_x = 0.0;
+                self.phase = WalkPhase::DoubleSupport;
+                self.timer = 0.0;
+                // Re-ease the squat from the landing depth so the gait does not
+                // step the chord in a single tick.
+                let mut d = 0.0;
+                for i in 0..2 {
+                    d += (fiction.feet[i].pos.y - fiction.hip.y) * 0.5;
+                }
+                self.entry_depth = d.clamp(20.0, self.reach);
+                self.since = 0.0;
+            }
+        } else {
+            let swing = self.phase == WalkPhase::Swing;
+            let u = if swing {
+                (self.timer / self.swing_ts.max(1e-3)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            for i in 0..2 {
+                if swing && i == self.swing_leg {
+                    // Quintic ease for the hip-relative x offset: zero
+                    // velocity AND zero acceleration at both ends, so the
+                    // foot does not jerk sideways at lift-off or plant.
+                    let e = smootherstep01(u);
+                    // Neutral plant: the foot lands at half the hip's ACTUAL
+                    // travel over this swing, so the stance sweeps it
+                    // ±½·travel around the hip at any speed. A displacement
+                    // over the swing is already a swing-length average, so it
+                    // cannot alias the gait-frequency velocity ripple the way
+                    // a single `v_hip` sample did. `max_dx` is a real
+                    // over-speed/reach guard only.
+                    let travelled =
+                        ((fiction.hip.x - self.swing_hip_x) * s).clamp(0.0, 2.0 * max_dx);
+                    let plant_dx = s * 0.5 * travelled;
+                    let dx = self.swing_from_dx + (plant_dx - self.swing_from_dx) * e;
+                    // `sin²` bell for the lift: zero slope at u=0 and u=1,
+                    // unlike `sin`, which leaves/arrives with
+                    // `π·step_height` of vertical speed. Measured with `sin`,
+                    // the target dropped ~230 px/s into touchdown, the foot
+                    // lagged ~12 px above it, then snapped down one tick
+                    // later (855 px/s). The bell lets the foot settle.
+                    let bell = (std::f32::consts::PI * u).sin();
+                    let lift = self.step_height * bell * bell;
+                    feet[i] = free_foot(fiction.hip, dx, depth - lift);
+                    stance[i] = false;
+                } else {
+                    feet[i] = stance_foot(self.pin_x[i], fiction.hip.y, depth);
+                }
+            }
+            // Export the plain-gait foot TARGETS (the plant the law asked for)
+            // so QA can compare the commanded swing target against the foot.
+            plan = feet;
+        }
 
         // ---- Torso drive: the gait's only horizontal authority ----
         // Ground friction is the reaction, so the drive is grounded-gated.
         // `v_cmd` is 0 during the FSM's braking hold, which decelerates to a
         // stop as before.
-        let alpha = if cfg.walk_force_kp != 0.0 && fiction.grounded {
+        let alpha = if !extending && cfg.walk_force_kp != 0.0 && fiction.grounded {
             let err = v_cmd - fiction.v_hip.x;
             (cfg.walk_force_kp * err).clamp(-cfg.walk_force_accel_max, cfg.walk_force_accel_max)
                 * ramp
@@ -539,5 +672,87 @@ mod tests {
             "the arc must start at the measured foot ({start}), not the pin ({})",
             seeded.feet[leg].pos.x
         );
+    }
+
+    #[test]
+    fn the_probe_waits_while_no_foot_is_under_the_hip() {
+        // Feet 36 px from the hip never satisfy JUMP_CENTER_TOL, so the probe
+        // must keep waiting instead of extending.
+        let low = LowerBodyConfig::default();
+        let cfg = ControlConfig::default();
+        let mut c = WalkingCtrl::new(&low);
+        let f = fiction(
+            Vec2::new(0.0, 220.0),
+            [Vec2::new(-36.0, 311.0), Vec2::new(36.0, 311.0)],
+            [true, true],
+            0.0,
+            Vec2::new(120.0, 0.0),
+        );
+        c.step(&Command::walk(120.0), &f, &cfg, DT, 1.0);
+        for _ in 0..50 {
+            c.step(&Command::jump_vertical(120.0), &f, &cfg, DT, 1.0);
+            assert!(
+                matches!(c.jump, Some(WalkJump::Wait)),
+                "the probe must wait for a foot directly under the hip"
+            );
+        }
+    }
+
+    #[test]
+    fn a_jump_command_extends_then_resumes_walking_on_landing() {
+        // With the left stance foot 5 px from the hip (inside JUMP_CENTER_TOL),
+        // the stance leg extends linearly, the controller stays in the walking
+        // state while airborne past extend_ts + JUMP_LAND_MARGIN, then resumes
+        // the gait on the next floor contact.
+        let low = LowerBodyConfig::default();
+        let cfg = ControlConfig::default();
+        let mut c = WalkingCtrl::new(&low);
+        let grounded = fiction(
+            Vec2::new(0.0, 220.0),
+            [Vec2::new(-5.0, 311.0), Vec2::new(5.0, 311.0)],
+            [true, true],
+            0.0,
+            Vec2::new(120.0, 0.0),
+        );
+        c.step(&Command::walk(120.0), &grounded, &cfg, DT, 1.0);
+        assert!(c.jump.is_none(), "a plain walk does not arm the probe");
+
+        // Jump: the foot is under the hip, so it starts extending this tick.
+        let first = c.step(&Command::jump_vertical(120.0), &grounded, &cfg, DT, 1.0);
+        assert!(matches!(c.jump, Some(WalkJump::Extend)));
+        let start = first.pose.left_foot.pos.y - first.pose.hip.y;
+
+        // Airborne: hold the extension for well past extend + margin.
+        let air = fiction(
+            Vec2::new(0.0, 150.0),
+            [Vec2::new(-5.0, 241.0), Vec2::new(5.0, 241.0)],
+            [false, false],
+            0.0,
+            Vec2::new(120.0, -300.0),
+        );
+        let mut peak = start;
+        for _ in 0..40 {
+            let o = c.step(&Command::jump_vertical(120.0), &air, &cfg, DT, 1.0);
+            peak = peak.max(o.pose.left_foot.pos.y - o.pose.hip.y);
+        }
+        assert!(
+            peak > start + 5.0,
+            "the stance leg must extend past its start depth: {start} → {peak}"
+        );
+        assert!(
+            matches!(c.jump, Some(WalkJump::Extend)),
+            "the controller retains the walk state while airborne"
+        );
+
+        // Landing: floor contact after the margin resumes the gait.
+        let landed = fiction(
+            Vec2::new(0.0, 220.0),
+            [Vec2::new(-5.0, 311.0), Vec2::new(5.0, 311.0)],
+            [true, true],
+            0.0,
+            Vec2::new(120.0, 0.0),
+        );
+        c.step(&Command::jump_vertical(120.0), &landed, &cfg, DT, 1.0);
+        assert!(c.jump.is_none(), "landing resumes the walking gait");
     }
 }

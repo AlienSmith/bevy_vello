@@ -267,6 +267,11 @@ fn apply_control_env(cfg: &mut walker_control::control::ControlConfig) {
     if let Some(v) = env_f32("WALK_STOP_SPEED") {
         cfg.walk_stop_speed = v;
     }
+    // Jump reproduction: seconds of linear stance-leg extension once a jump
+    // command has waited for a stance foot directly under the hip.
+    if let Some(v) = env_f32("JUMP_EXTEND_TS") {
+        cfg.walk_jump_extend_ts = v;
+    }
     // Mirror `LowerBodyConfig::kinematic` (set in apply_lower_env) so the FSM
     // keeps jump intent inside the kinematic gait.
     if let Some(v) = env_f32("KINEMATIC") {
