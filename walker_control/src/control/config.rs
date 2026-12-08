@@ -280,9 +280,6 @@ pub struct ControlConfig {
     pub jump_swing_forward: f32,
     /// Decoration: how far the free foot lifts toward the hip at full leap, px.
     pub jump_swing_lift: f32,
-    /// Decoration: ease time for the free-leg leap, seconds (floored so the
-    /// swing stays smooth even with a very short `walk_jump_extend_ts`).
-    pub jump_swing_ts: f32,
     /// Route move commands through [`LocoMode::Learned`] instead of the authored
     /// [`Walking`](LocoMode::Walking) gait (`plans/ppo-learned-walker.md`).
     /// Off by default so every existing scene/test keeps the DCM pipeline; the
@@ -374,10 +371,10 @@ impl Default for ControlConfig {
             jump_torso_speed: 0.0,
             jump_torso_accel_max: 12000.0,
             jump_torso_ts: 0.15,
-            // Free-leg leap decoration for the simple jump.
+            // Free-leg leap decoration for the simple jump. The ease is tied to
+            // `walk_jump_extend_ts`, not a separate clock.
             jump_swing_forward: 30.0,
             jump_swing_lift: 25.0,
-            jump_swing_ts: 0.12,
             // The authored gait is the default; the learned path is opted into
             // by the training app / `POLICY=` deploy.
             use_learned: false,

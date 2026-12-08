@@ -149,10 +149,10 @@ impl Step for SimpleJumpCtrl {
         let depth = from + (self.reach - from) * ue;
 
         // Decoration: the FREE (non-stance) leg eases into a forward "leap" —
-        // lift the foot toward the hip and swing it forward — as the stance leg
-        // extends. Timing is floored by `jump_swing_ts` so it stays smooth even
-        // when `walk_jump_extend_ts` is very short.
-        let leap = smoothstep01(self.t / cfg.jump_swing_ts.max(1e-3));
+        // lift the foot toward the hip and swing it forward — in step with the
+        // stance-leg extension (`walk_jump_extend_ts`), so there is no second
+        // clock to keep consistent.
+        let leap = smoothstep01(self.t / cfg.walk_jump_extend_ts.max(1e-3));
         let fwd = if facing < 0.0 { -1.0 } else { 1.0 };
 
         let mut feet = [Vec2::ZERO; 2];
