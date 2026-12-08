@@ -211,13 +211,29 @@ impl Default for Controller {
 /// or a few ticks into the push: the body is given to the gait before the push
 /// has delivered its speed, and the walk then starts from rest against the full
 /// planned speed.
+/// A stance foot within this x-distance (px) of the hip counts as "directly
+/// above the hip"; the machine only hands the body to the jump then.
+const JUMP_ALIGN_TOL: f32 = 6.0;
+
+/// True when a TOUCHING foot sits directly above/under the hip — the clean
+/// launch base the jump wants. The gait keeps stepping until this holds.
+fn jump_aligned(fiction: &Fiction) -> bool {
+    fiction
+        .feet
+        .iter()
+        .any(|f| f.touching && (f.pos.x - fiction.hip.x).abs() <= JUMP_ALIGN_TOL)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct LocoState {
     pub mode: LocoMode,
     /// Seconds in the current mode.
     pub since: f32,
-    /// Previous tick's jump intent, so entering the standalone jump is
-    /// edge-triggered (holding the key does not re-arm it after landing).
+    /// A jump intent was seen on a rising edge and is waiting for the hip to be
+    /// aligned over a stance foot. While armed the gait keeps running; the
+    /// hand-over to [`LocoMode::SimpleJump`] consumes it.
+    jump_armed: bool,
+    /// Previous tick's jump intent (rising-edge detect).
     jump_prev: bool,
 }
 
@@ -226,6 +242,7 @@ impl Default for LocoState {
         Self {
             mode: LocoMode::Standing,
             since: 0.0,
+            jump_armed: false,
             jump_prev: false,
         }
     }
@@ -250,11 +267,19 @@ impl LocoState {
         // out and drop the machine straight back to Standing.
         let active = cmd.filter(|c| c.jump || c.is_move(cfg.move_threshold));
 
-        // Rising edge of the jump intent: entering the standalone jump is
-        // edge-triggered so holding the key does not re-arm it after landing.
+        // Jump intent: a rising edge ARMS the jump, and it stays armed until the
+        // hip is aligned over a stance foot (the gait keeps stepping meanwhile)
+        // or the intent is released. It is consumed when the jump starts, so a
+        // held key does not re-trigger after landing.
         let jump_intent = active.map_or(false, |c| c.jump || c.is_jump());
-        let jump_edge = jump_intent && !self.jump_prev;
+        if jump_intent && !self.jump_prev {
+            self.jump_armed = true;
+        }
+        if !jump_intent {
+            self.jump_armed = false;
+        }
         self.jump_prev = jump_intent;
+        let jump_ready = self.jump_armed && jump_aligned(fiction);
 
         // The controller a *move* maps to: the authored gait, or the learned
         // policy when `use_learned` routes it (plan §4). Standing/BoostStart
@@ -322,9 +347,10 @@ impl LocoState {
                 }
             }
             // A jump intent DURING the walk hands the body to the standalone
-            // jump controller (rising edge only). The gait itself never handles
-            // jumps; the machine hands back once the jump has landed.
-            (LocoMode::Walking, Some(_)) if jump_edge && !cfg.use_learned && !cfg.kinematic => {
+            // jump controller once the hip is aligned over a stance foot. Until
+            // then the gait keeps stepping (that is the "wait"). The gait never
+            // handles jumps; the machine hands back once the jump has landed.
+            (LocoMode::Walking, Some(_)) if jump_ready && !cfg.use_learned && !cfg.kinematic => {
                 LocoMode::SimpleJump
             }
             (LocoMode::Walking, Some(_)) => LocoMode::Walking,
@@ -335,6 +361,10 @@ impl LocoState {
             (LocoMode::Jumping, Some(_)) => move_mode,
         };
 
+        // Consume the armed request when the jump actually starts.
+        if next == LocoMode::SimpleJump && self.mode != LocoMode::SimpleJump {
+            self.jump_armed = false;
+        }
         if next != self.mode {
             self.mode = next;
             self.since = 0.0;
@@ -393,23 +423,45 @@ mod tests {
     }
 
     #[test]
-    fn a_jump_intent_mid_walk_hands_over_to_the_standalone_jump() {
-        // Run up (Walking), then switch the command's vertical channel. The
-        // gait no longer handles jumps, so the machine hands the body to the
-        // standalone jump controller on the rising edge.
+    fn a_jump_intent_waits_for_alignment_then_hands_over() {
+        // The gait keeps running until a stance foot is directly under the hip;
+        // only then does the machine hand the body to the standalone jump.
         let cfg = ControlConfig::default();
         let mut st = LocoState::new();
-        let f = centered();
+        let f = centered(); // feet at ±10 px: not aligned
         st.decide(Some(Command::walk(120.0)), &f, &cfg, 1.0 / 90.0);
         assert_eq!(
             st.decide(Some(Command::walk(120.0)), &f, &cfg, 1.0 / 90.0),
             LocoMode::Walking
         );
-        let m = st.decide(Some(Command::jump_vertical(120.0)), &f, &cfg, 1.0 / 90.0);
-        assert_eq!(m, LocoMode::SimpleJump, "jump intent leaves the gait");
-        // Holding the key keeps it in the standalone jump.
-        let m = st.decide(Some(Command::jump_vertical(120.0)), &f, &cfg, 1.0 / 90.0);
-        assert_eq!(m, LocoMode::SimpleJump);
+        // Jump pressed, but the hip is still between the feet: keep walking.
+        assert_eq!(
+            st.decide(Some(Command::jump_vertical(120.0)), &f, &cfg, 1.0 / 90.0),
+            LocoMode::Walking
+        );
+        // Held intent stays armed while the gait steps.
+        assert_eq!(
+            st.decide(Some(Command::jump_vertical(120.0)), &f, &cfg, 1.0 / 90.0),
+            LocoMode::Walking
+        );
+        // A stance foot under the hip ⇒ hand over to the standalone jump.
+        let aligned = fiction(
+            Vec2::new(0.0, -140.0),
+            [Vec2::new(-3.0, -90.0), Vec2::new(10.0, -90.0)],
+            [true, true],
+            0.0,
+            Vec2::ZERO,
+        );
+        assert_eq!(
+            st.decide(
+                Some(Command::jump_vertical(120.0)),
+                &aligned,
+                &cfg,
+                1.0 / 90.0
+            ),
+            LocoMode::SimpleJump,
+            "hip over a stance foot ⇒ jump"
+        );
     }
 
     #[test]
