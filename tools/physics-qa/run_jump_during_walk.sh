@@ -12,13 +12,12 @@
 # `SWING_TS`) so the hop is measured against the walking setup you already have.
 # Any KEY=VALUE you pass is appended AFTER the defaults, so it wins:
 #
-#   tools/physics-qa/run_jump_during_walk.sh jumpwalk JUMP_IMPULSE=200
+#   tools/physics-qa/run_jump_during_walk.sh jumpwalk WALK_HIP_HEIGHT=84
 #
 # Useful levers:
 #   SCRIPT=path.json         command track (default plans/jump_during_walk_script.json)
 #   JOINT_GUARD=1            raytrace joint guard on
-#   WALK_HIP_HEIGHT=88       squat depth; lower ⇒ more chord to extend ⇒ higher hop
-#   JUMP_IMPULSE=0           extra vertical Δv at release (px/s); 0 = pure legs
+#   WALK_HIP_HEIGHT=88       squat depth
 #   SWING_TS=0.5             walking swing duration
 #   CAM_FOLLOW=x             keep the hop's vertical motion on screen
 set -euo pipefail
@@ -40,13 +39,9 @@ DEFAULTS=(
   "WALK_FORCE_KP=200.0"
   "SWING_TS=0.5"
   "STANCE_TS=0.5"
-  # The hop is launched by the BODY impulse in walk.rs: JUMP_IMPULSE=0 derives
-  # v0 = sqrt(2·g·JUMP_APEX) (~262 px/s for APEX=35) and the hip reference
-  # rides reality, so there is no over-extension and no foot flail. H=88 gives
-  # the stance leg horizontal reach; H=80 (deeper squat) still destabilizes.
+  # H=88 gives the stance leg horizontal reach; H=80 (deeper squat) still
+  # destabilizes.
   "WALK_HIP_HEIGHT=88"
-  "JUMP_APEX=35"
-  "JUMP_IMPULSE=0"
   "CAM_FOLLOW=x"
 )
 
@@ -136,8 +131,7 @@ if not walk_jumps:
     print("NO JUMP DURING WALK FOUND.")
     if other:
         print(f"  ({len(other)} other airborne segment(s): landing blips / held-intent chain)")
-    print("  Try: WALK_HIP_HEIGHT=82 (deeper squat), JUMP_IMPULSE=150, or a longer"
-          " jump cell (dur >= 0.3).")
+    print("  Try: WALK_HIP_HEIGHT=82 (deeper squat) or a longer jump cell (dur >= 0.3).")
     sys.exit(0)
 
 table(walk_jumps, f"jump during walk: {len(walk_jumps)} found")
