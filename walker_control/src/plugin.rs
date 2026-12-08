@@ -275,6 +275,37 @@ pub fn actuate_system(
     }
 }
 
+/// Mirror the jump controller's request onto the physics particles: while the
+/// stance leg is near full extension, mark that foot `guard_disabled` so the
+/// strict line-trace joint guard cannot weld it at the reach limit (where the
+/// line and the soft body disagree). Runs after `actuate_system` because it
+/// needs `&mut VelloParticle`; `bevy_vello`'s `arm_particle_guards` consumes
+/// the flag on the next fixed tick.
+pub fn jump_guard_system(
+    mut particles: Query<&mut VelloParticle>,
+    walkers: Query<(&Walker, &WalkerRig)>,
+) {
+    for (walker, rig) in walkers.iter() {
+        // Clear both feet every tick so a finished/aborted jump cannot leave a
+        // stale disable behind.
+        for leg in [&rig.left, &rig.right] {
+            if let Ok(mut vp) = particles.get_mut(leg.parts[3]) {
+                vp.guard_disabled = false;
+            }
+        }
+        if let Some(leg) = walker.controller.jump_guard_disabled() {
+            let foot = if leg == 0 {
+                rig.left.parts[3]
+            } else {
+                rig.right.parts[3]
+            };
+            if let Ok(mut vp) = particles.get_mut(foot) {
+                vp.guard_disabled = true;
+            }
+        }
+    }
+}
+
 /// The only formatter: one row per walker per tick, entities sorted so a
 /// multi-character scene has a stable row order.
 pub fn assemble_system(
@@ -344,7 +375,9 @@ impl Plugin for WalkerControlPlugin {
                         .in_set(WalkerControlSet::Input),
                     observe_system.in_set(WalkerControlSet::Observe),
                     control_system.in_set(WalkerControlSet::Control),
-                    actuate_system.in_set(WalkerControlSet::Actuate),
+                    (actuate_system, jump_guard_system)
+                        .chain()
+                        .in_set(WalkerControlSet::Actuate),
                     assemble_system.in_set(WalkerControlSet::Assemble),
                 ),
             );

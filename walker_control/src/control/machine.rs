@@ -164,6 +164,16 @@ impl Controller {
             _ => false,
         }
     }
+
+    /// When the standalone jump wants its stance foot un-guarded this tick,
+    /// returns that leg index (`0` = left, `1` = right). `None` for every other
+    /// controller or when the guard should stay on.
+    pub fn jump_guard_disabled(&self) -> Option<usize> {
+        match self {
+            Controller::SimpleJump(c) if c.guard_disabled() => Some(c.stance_leg()),
+            _ => None,
+        }
+    }
 }
 
 impl Default for Controller {

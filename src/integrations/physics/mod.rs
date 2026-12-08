@@ -317,6 +317,13 @@ pub struct VelloParticle {
     /// frame" status. Cleared every arm pass and set only on the armed frames
     /// (including the hold's second frame); always false with `JOINT_GUARD=0`.
     pub guard_armed: bool,
+    /// Runtime **override**: when true the joint guard skips this particle for
+    /// the frame — no ray is emitted, no engine contact is armed, and any held
+    /// latch is dropped. A controller can set this per tick (e.g. a jump
+    /// releasing the stance foot at full extension where the strict line trace
+    /// and the soft body disagree). Consumed by [`crate::collision::joint_guard`]
+    /// on the following fixed tick. Default false.
+    pub guard_disabled: bool,
 }
 
 impl VelloParticle {
@@ -327,6 +334,7 @@ impl VelloParticle {
             root_entity: entity,
             fk_target: None,
             guard_armed: false,
+            guard_disabled: false,
         }
     }
 }

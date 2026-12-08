@@ -187,6 +187,22 @@ pub fn emit_particle_guard_rays(
         if !vp.particle.contact_guarded {
             continue;
         }
+        let pos = flip(vp.particle.pos);
+        // Runtime override (a jump releasing at full extension): behave as if
+        // unguarded. Drop any held latch and keep the tracking history current
+        // so the next armed frame's CCD sweep starts fresh instead of spanning
+        // the disabled gap.
+        if vp.guard_disabled {
+            latches.latches.remove(&entity);
+            latches.history.insert(
+                entity,
+                FrameSegment {
+                    prev: pos,
+                    cur: pos,
+                },
+            );
+            continue;
+        }
         // Frame 1 of 2 of a hold: the collision it found is being resolved NOW.
         // (Frame 2 already expired before this system runs, so it falls through
         // and probes.)
@@ -199,7 +215,6 @@ pub fn emit_particle_guard_rays(
             .get(vp.root_entity)
             .map(|r| (r.collision_group != 0).then_some(r.collision_group))
             .unwrap_or(None);
-        let pos = flip(vp.particle.pos);
         // TRUE frame history, ours: the position this particle had at the last
         // emit (previous frame's post-solve state). The engine's `previous_pos`
         // is a velocity carrier — reset every substep, rewritten by damping and
@@ -336,6 +351,10 @@ pub fn arm_particle_guards(
             reject("unmarked", hit_len, entry.command.max_distance);
             continue;
         }
+        if vp.guard_disabled {
+            reject("disabled", hit_len, entry.command.max_distance);
+            continue;
+        }
         let Ok(collider) = colliders.get(hit_entity) else {
             reject("no-collider", hit_len, entry.command.max_distance);
             continue;
@@ -395,6 +414,12 @@ pub fn arm_particle_guards(
             expired.push(particle_entity);
             continue;
         };
+        // Runtime override: do not arm the engine guard; drop the latch so it
+        // re-acquires fresh once the override clears.
+        if vp.guard_disabled {
+            expired.push(particle_entity);
+            continue;
+        }
         armed += 1;
         // Engine space = bevy y-flipped, ratio 1 (generate_soft_body_for_collider
         // transforms with mat4_to_affine only — no scaling on the body transform).

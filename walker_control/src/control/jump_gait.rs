@@ -35,6 +35,14 @@ use super::step::Step;
 /// only matters for a launch that never leaves the floor: a real flight lands
 /// on contact regardless.
 const JUMP_LAND_MARGIN: f32 = 0.2;
+/// Start un-guarding the stance foot once the leg is within this many px of
+/// full reach. The collision is a strict line but the body is a soft body; at
+/// the exact reach limit the line guard can weld the foot while the soft solver
+/// still wants to move, so we release the guard just before the limit.
+const GUARD_RELEASE_MARGIN: f32 = 3.0;
+/// Hard bound on how long the stance foot may stay un-guarded if no apex is seen
+/// (a launch that never really leaves the floor), seconds after the extension.
+const GUARD_MAX_OFF_TS: f32 = 0.6;
 
 /// The standalone simple jump.
 #[derive(Debug, Clone)]
@@ -51,6 +59,9 @@ pub struct SimpleJumpCtrl {
     t: f32,
     /// Whether the body has left the floor since the extension began.
     airborne: bool,
+    /// Stance foot temporarily un-guarded (near full extension → restored
+    /// shortly after full extension / apex).
+    guard_off: bool,
     /// Set once the jump has landed; the machine hands back to the gait.
     done: bool,
 }
@@ -64,6 +75,7 @@ impl SimpleJumpCtrl {
             offset: [Vec2::ZERO; 2],
             t: 0.0,
             airborne: false,
+            guard_off: false,
             done: false,
         }
     }
@@ -71,6 +83,16 @@ impl SimpleJumpCtrl {
     /// True once the jump has landed and should hand control back.
     pub fn done(&self) -> bool {
         self.done
+    }
+
+    /// True while the stance foot should be un-guarded this tick.
+    pub fn guard_disabled(&self) -> bool {
+        self.guard_off
+    }
+
+    /// The stance leg this jump is extending (`0` = left, `1` = right).
+    pub fn stance_leg(&self) -> usize {
+        self.stance_leg
     }
 
     /// First tick: pick the stance leg (nearest touching foot to the hip) and
@@ -148,6 +170,23 @@ impl Step for SimpleJumpCtrl {
             self.done = true;
         }
 
+        // --- Guard release at full extension ---
+        // Collision is a strict line but the body is a soft body: at the exact
+        // reach limit the guard can weld the stance foot while the soft solver
+        // still disagrees. Un-guard as the leg approaches full reach, then put
+        // the guard back shortly after full extension or at/after the apex.
+        let stance_len = (fiction.feet[self.stance_leg].pos - fiction.hip).length();
+        if depth >= self.reach - GUARD_RELEASE_MARGIN
+            || stance_len >= self.reach - GUARD_RELEASE_MARGIN
+        {
+            self.guard_off = true;
+        }
+        let apex_passed = self.airborne && fiction.v_hip.y >= 0.0;
+        let past_full = self.t >= cfg.walk_jump_extend_ts.max(0.0) + GUARD_MAX_OFF_TS;
+        if self.guard_off && (apex_passed || past_full || self.done) {
+            self.guard_off = false;
+        }
+
         ControlOut {
             pose: Pose {
                 hip: fiction.hip,
@@ -223,6 +262,50 @@ mod tests {
         // Landing: contact after the flight finishes the jump.
         c.step(&Command::jump_vertical(120.0), &grounded, &cfg, DT, 1.0);
         assert!(c.done(), "landing hands control back");
+    }
+
+    #[test]
+    fn releases_the_stance_guard_near_full_extension_then_restores() {
+        // The line-trace guard must not weld the stance foot at the exact reach
+        // limit: it is released as the leg nears full extension and put back
+        // once the body is past the apex.
+        let low = LowerBodyConfig::default();
+        let cfg = ControlConfig::default();
+        let mut c = SimpleJumpCtrl::new(&low);
+        let grounded = fiction(
+            Vec2::new(0.0, 220.0),
+            [Vec2::new(-3.0, 311.0), Vec2::new(5.0, 311.0)],
+            [true, true],
+            0.0,
+            Vec2::new(120.0, 0.0),
+        );
+        c.step(&Command::jump_vertical(120.0), &grounded, &cfg, DT, 1.0);
+        // Ascending (v_hip.y < 0 in y-down). The extension reaches full reach
+        // around extend_ts, where the guard must be off.
+        let rising = fiction(
+            Vec2::new(0.0, 150.0),
+            [Vec2::new(-3.0, 241.0), Vec2::new(5.0, 241.0)],
+            [false, false],
+            0.0,
+            Vec2::new(120.0, -300.0),
+        );
+        let mut saw_off = false;
+        for _ in 0..12 {
+            c.step(&Command::jump_vertical(120.0), &rising, &cfg, DT, 1.0);
+            saw_off |= c.guard_disabled();
+        }
+        assert!(saw_off, "the guard must release near full extension");
+
+        // Past apex: v_hip.y >= 0 while airborne ⇒ guard back on.
+        let descending = fiction(
+            Vec2::new(0.0, 150.0),
+            [Vec2::new(-3.0, 241.0), Vec2::new(5.0, 241.0)],
+            [false, false],
+            0.0,
+            Vec2::new(120.0, 60.0),
+        );
+        c.step(&Command::jump_vertical(120.0), &descending, &cfg, DT, 1.0);
+        assert!(!c.guard_disabled(), "the guard restores after the apex");
     }
 
     #[test]
