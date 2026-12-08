@@ -282,6 +282,10 @@ fn apply_control_env(cfg: &mut walker_control::control::ControlConfig) {
     if let Some(v) = env_f32("JUMP_TORSO_TS") {
         cfg.jump_torso_ts = v;
     }
+    // Literal target launch speed (px/s). > 0 overrides sqrt(2·g·jump_apex).
+    if let Some(v) = env_f32("JUMP_TORSO_SPEED") {
+        cfg.jump_torso_speed = v;
+    }
     // Mirror `LowerBodyConfig::kinematic` (set in apply_lower_env) so the FSM
     // keeps jump intent inside the kinematic gait.
     if let Some(v) = env_f32("KINEMATIC") {
@@ -301,6 +305,11 @@ fn apply_lower_env(cfg: &mut walker_math::LowerBodyConfig) {
     // real reach envelope (at 90 px: √(111² − 90²) ≈ 65 px).
     if let Some(v) = env_f32("HIP_HEIGHT") {
         cfg.hip_height = v;
+    }
+    // `JUMP_APEX=<px>`: target apex rise. With no literal `JUMP_TORSO_SPEED`
+    // the jump torso drive derives its launch speed as sqrt(2·g·apex).
+    if let Some(v) = env_f32("JUMP_APEX") {
+        cfg.jump_apex = v;
     }
     // `KINEMATIC=1`: swap the deadbeat DCM gait for the standalone kinematic
     // walker (2x foot law). Needs the upright couple + welded feet to hold.

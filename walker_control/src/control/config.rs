@@ -262,6 +262,10 @@ pub struct ControlConfig {
     /// arm wobble / foot contact that made repeated jumps differ in height.
     /// `<= 0` disables the drive (pure leg-extension launch).
     pub jump_torso_kp: f32,
+    /// Literal target upward torso speed at launch, px/s (`JUMP_TORSO_SPEED`).
+    /// `> 0` overrides the apex-derived `sqrt(2·g·jump_apex)`; `<= 0` uses the
+    /// apex-derived value. **Raise this to jump higher** (apex ∝ speed²).
+    pub jump_torso_speed: f32,
     /// Jump torso-drive saturation, px/s² (`JUMP_TORSO_ACCEL`). Must exceed
     /// gravity to actually lift the torso.
     pub jump_torso_accel_max: f32,
@@ -355,6 +359,9 @@ impl Default for ControlConfig {
             // Short vertical torso velocity servo at launch: pins the launch
             // speed so repeated jumps do not differ with gait phase / arm swing.
             jump_torso_kp: 20.0,
+            // 0 ⇒ apex-derived (`sqrt(2·g·jump_apex)`); set a literal px/s to
+            // override and jump higher/lower.
+            jump_torso_speed: 0.0,
             jump_torso_accel_max: 12000.0,
             jump_torso_ts: 0.15,
             // The authored gait is the default; the learned path is opted into

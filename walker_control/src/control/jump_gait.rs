@@ -203,9 +203,17 @@ impl Step for SimpleJumpCtrl {
         // sees no error and does not eat it. This makes the launch speed
         // independent of the gait-phase spin / arm wobble / foot contact that
         // otherwise made repeated jumps differ in height.
-        let target_vy = -self.launch_speed;
+        // A literal `jump_torso_speed` overrides the apex-derived target, so the
+        // jump can be made stronger without changing `jump_apex` (which also
+        // drives the authored hop).
+        let speed = if cfg.jump_torso_speed > 0.0 {
+            cfg.jump_torso_speed
+        } else {
+            self.launch_speed
+        };
+        let target_vy = -speed;
         let in_window = self.t <= cfg.jump_torso_ts.max(0.0);
-        let alpha_y = if in_window && cfg.jump_torso_kp > 0.0 && self.launch_speed > 0.0 {
+        let alpha_y = if in_window && cfg.jump_torso_kp > 0.0 && speed > 0.0 {
             (cfg.jump_torso_kp * (target_vy - fiction.v_hip.y))
                 .clamp(-cfg.jump_torso_accel_max, cfg.jump_torso_accel_max)
         } else {
