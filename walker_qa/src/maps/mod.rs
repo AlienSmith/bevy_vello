@@ -10,16 +10,18 @@
 
 mod flat;
 mod one_platform;
+mod ramp;
 
 pub use flat::FlatGround;
 pub use one_platform::OnePlatform;
+pub use ramp::Ramp;
 
 use bevy::prelude::*;
 use bevy_vello::{
     collision::{path_to_ccw_quad_path, VELLO_COLLISION_COOL_DOWN_TIME},
     prelude::*,
     vello::{
-        kurbo::{Affine, Rect, Shape},
+        kurbo::{Affine, BezPath, Point, Rect, Shape},
         peniko,
     },
     VelloCollider,
@@ -45,16 +47,19 @@ pub enum Map {
     Flat(FlatGround),
     /// A floor plus one low platform.
     Platform(OnePlatform),
+    /// A platform with a tilted (triangular wedge) top surface.
+    Ramp(Ramp),
 }
 
 impl Map {
-    /// `MAP=flat|platform`; the older `PLATFORMS=1` shorthand also selects the
-    /// platform map, and the default is flat ground.
+    /// `MAP=flat|platform|ramp`; the older `PLATFORMS=1` shorthand also selects
+    /// the platform map, and the default is flat ground.
     pub fn from_env() -> Self {
         let name = std::env::var("MAP").unwrap_or_default();
         let name = name.trim().to_ascii_lowercase();
         match name.as_str() {
             "platforms" | "platform" | "one_platform" => Map::Platform(OnePlatform::from_env()),
+            "ramp" | "tilt" | "slope" | "tilted_platform" => Map::Ramp(Ramp::from_env()),
             "flat" | "flat_ground" => Map::Flat(FlatGround::new()),
             "" if env_flag("PLATFORMS") => Map::Platform(OnePlatform::from_env()),
             "" => Map::Flat(FlatGround::new()),
@@ -70,6 +75,7 @@ impl Map {
         match self {
             Map::Flat(map) => map.name(),
             Map::Platform(map) => map.name(),
+            Map::Ramp(map) => map.name(),
         }
     }
 
@@ -78,20 +84,91 @@ impl Map {
         match self {
             Map::Flat(map) => map.spawn(commands),
             Map::Platform(map) => map.spawn(commands),
+            Map::Ramp(map) => map.spawn(commands),
         }
     }
 }
 
-/// Spawn one static slab: `2·half_w` wide, 40 px thick, its top surface at
+/// Spawn a static convex polygon from **physics-space** vertices. The collider
+/// and the scene are authored in a local frame centred on the polygon's
+/// bounding box and placed by the transform (Bevy y-up, so the local y is
+/// flipped — the same convention as [`spawn_slab`]'s rect).
+fn spawn_polygon(commands: &mut Commands, points: &[(f32, f32)]) {
+    let min_x = points.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
+    let max_x = points.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max);
+    let min_y = points.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
+    let max_y = points.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max);
+    let cx = 0.5 * (min_x + max_x);
+    let cy = 0.5 * (min_y + max_y);
+
+    let mut path = BezPath::new();
+    for (i, (x, y)) in points.iter().enumerate() {
+        let local = Point::new((x - cx) as f64, (cy - y) as f64);
+        if i == 0 {
+            path.move_to(local);
+        } else {
+            path.line_to(local);
+        }
+    }
+    path.close_path();
+    let shape = path_to_ccw_quad_path(&path);
+    let rect = Rect::new(
+        (min_x - cx) as f64,
+        (cy - max_y) as f64,
+        (max_x - cx) as f64,
+        (cy - min_y) as f64,
+    );
+    let transform = Transform::from_xyz(cx, -cy, 0.0);
+
+    let mut scene = VelloScene::default();
+    scene.fill(
+        peniko::Fill::NonZero,
+        Affine::IDENTITY,
+        peniko::Color::rgb(0.6, 0.6, 0.6),
+        None,
+        &path,
+    );
+    commands.spawn((
+        VelloSceneBundle {
+            scene,
+            transform,
+            ..default()
+        },
+        VelloCollider::new(
+            &shape,
+            None,
+            &rect,
+            Vec2::ZERO,
+            peniko::Brush::Solid(peniko::Color::rgb(1.0, 0.0, 0.0)),
+            0.0,
+            false,
+            None,
+            None,
+            None,
+            0,
+            transform,
+            VELLO_COLLISION_COOL_DOWN_TIME,
+        ),
+    ));
+    info!("polygon: bbox x {min_x:.0}..{max_x:.0}, y {min_y:.0}..{max_y:.0}");
+}
+
+/// Spawn one static slab: `2·half_w` wide, `2·half_t` thick, its top surface at
 /// `top_surface_y` (physics y-down).
 ///
 /// The collider is a rect in its LOCAL frame placed by the transform (Bevy
 /// y-up). The scene fill uses the identical local rect, so
 /// `visualize_colliders` paints it (the engine repaints the scene of entities
 /// that carry both a scene and a collider) and frame 0 shows it too.
-fn spawn_slab(commands: &mut Commands, center_x: f32, half_w: f32, top_surface_y: f32) {
-    let half_t = SLAB_HALF_THICKNESS as f64;
-    let center_y = -(top_surface_y + SLAB_HALF_THICKNESS); // Bevy y-up
+fn spawn_slab(
+    commands: &mut Commands,
+    center_x: f32,
+    half_w: f32,
+    top_surface_y: f32,
+    half_t: f32,
+) {
+    let half_t = half_t as f64;
+    let center_y = -(top_surface_y + half_t as f32); // Bevy y-up
     let rect = Rect::new(-(half_w as f64), -half_t, half_w as f64, half_t);
     let shape = path_to_ccw_quad_path(&rect.to_path(0.1));
     let transform = Transform::from_xyz(center_x, center_y, 0.0);

@@ -2,7 +2,7 @@
 
 use bevy::prelude::*;
 
-use super::{spawn_slab, FLOOR_HALF_LEN, FOOT_SURFACE_Y};
+use super::{spawn_slab, FLOOR_HALF_LEN, FOOT_SURFACE_Y, SLAB_HALF_THICKNESS};
 
 /// Flat-ground level.
 #[derive(Debug, Default, Clone, Copy)]
@@ -18,6 +18,12 @@ impl FlatGround {
     }
 
     pub fn spawn(&self, commands: &mut Commands) {
-        spawn_slab(commands, 0.0, FLOOR_HALF_LEN, FOOT_SURFACE_Y);
+        spawn_slab(
+            commands,
+            0.0,
+            FLOOR_HALF_LEN,
+            FOOT_SURFACE_Y,
+            SLAB_HALF_THICKNESS,
+        );
     }
 }

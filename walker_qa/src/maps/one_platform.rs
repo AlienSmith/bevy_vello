@@ -15,7 +15,7 @@
 
 use bevy::prelude::*;
 
-use super::{spawn_slab, FLOOR_HALF_LEN, FOOT_SURFACE_Y};
+use super::{spawn_slab, FLOOR_HALF_LEN, FOOT_SURFACE_Y, SLAB_HALF_THICKNESS};
 use crate::env::env_f32;
 
 /// Default platform rise above the floor line, px.
@@ -24,6 +24,9 @@ pub const PLATFORM_RISE: f32 = 20.0;
 pub const PLATFORM_CENTER_X: f32 = 535.0;
 /// Default platform half width, px.
 pub const PLATFORM_HALF_W: f32 = 80.0;
+/// Default platform half thickness, px. A small `PLAT_HALF_T` (e.g. 2) gives a
+/// sharp 4 px ledge for tunneling tests; the floor always stays 40 px thick.
+pub const PLATFORM_HALF_T: f32 = SLAB_HALF_THICKNESS;
 
 /// One platform slab.
 #[derive(Debug, Clone, Copy)]
@@ -34,6 +37,8 @@ pub struct Platform {
     pub half_w: f32,
     /// Top surface above the floor line, px.
     pub rise: f32,
+    /// Half thickness, px (`2·half_t` is the slab's y extent).
+    pub half_t: f32,
 }
 
 impl Platform {
@@ -42,7 +47,14 @@ impl Platform {
             center_x,
             half_w,
             rise,
+            half_t: PLATFORM_HALF_T,
         }
+    }
+
+    /// Override the slab thickness (for thin-edge tests).
+    pub fn with_half_t(mut self, half_t: f32) -> Self {
+        self.half_t = half_t;
+        self
     }
 
     /// Physics-space top surface (vello y-down).
@@ -69,15 +81,16 @@ pub struct OnePlatform {
 }
 
 impl OnePlatform {
-    /// Layout overridable from env: `PLAT_X`, `PLAT_HALF_W`, `PLAT_RISE`
-    /// (each optional; defaults above).
+    /// Layout overridable from env: `PLAT_X`, `PLAT_HALF_W`, `PLAT_RISE`,
+    /// `PLAT_HALF_T` (each optional; defaults above).
     pub fn from_env() -> Self {
         Self {
             platform: Platform::new(
                 env_f32("PLAT_X").unwrap_or(PLATFORM_CENTER_X),
                 env_f32("PLAT_HALF_W").unwrap_or(PLATFORM_HALF_W),
                 env_f32("PLAT_RISE").unwrap_or(PLATFORM_RISE),
-            ),
+            )
+            .with_half_t(env_f32("PLAT_HALF_T").unwrap_or(PLATFORM_HALF_T)),
         }
     }
 
@@ -86,7 +99,13 @@ impl OnePlatform {
     }
 
     pub fn spawn(&self, commands: &mut Commands) {
-        spawn_slab(commands, 0.0, FLOOR_HALF_LEN, FOOT_SURFACE_Y);
+        spawn_slab(
+            commands,
+            0.0,
+            FLOOR_HALF_LEN,
+            FOOT_SURFACE_Y,
+            SLAB_HALF_THICKNESS,
+        );
         let (lo, hi) = self.platform.span();
         info!(
             "platform: x {lo:.0}..{hi:.0}, top y {:.0} ({:.0} px above the floor)",
@@ -98,6 +117,7 @@ impl OnePlatform {
             self.platform.center_x,
             self.platform.half_w,
             self.platform.top_y(),
+            self.platform.half_t,
         );
     }
 }

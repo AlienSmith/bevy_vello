@@ -590,3 +590,12 @@ zombie@zombie-Z390-UD:~/bender/bevy_vello$ tools/physics-qa/run_walker_qa.sh 2 S
 S=0.5
 walk jump 2026.12.3
 tools/physics-qa/run_jump_during_walk.sh jumpwalk
+
+
+# 20 px slab: walk straight into it (no jump)
+tools/physics-qa/run_jump_during_walk.sh walkin MAP=platform \
+  SCRIPT=plans/walk_into_platform_script.json
+
+# jump onto it (the previous 20 px scenario)
+tools/physics-qa/run_jump_during_walk.sh oneplat MAP=platform
+python3 tools/physics-qa/analyze_platform.py tmp/walker_qa/oneplat.csv
