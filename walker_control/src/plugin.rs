@@ -355,18 +355,18 @@ impl Plugin for WalkerControlPlugin {
 mod tests {
     use super::*;
     use crate::control::Command;
-    use crate::telemetry::SCALAR_COLUMNS;
+    use crate::telemetry::{particle_channel_count, SCALAR_COLUMNS};
 
     /// A walker with no rig attached must not be touched by the stage systems:
     /// `Query<(Entity, &mut Walker, &WalkerRig)>` simply skips it, which is why
     /// the plugin can be installed before any character spawns.
     #[test]
-    fn header_matches_the_frozen_scalar_columns() {
+    fn header_matches_the_scalar_and_particle_columns() {
         let buffer = WalkerTelemetryBuffer::new();
         assert_eq!(buffer.header, legacy_header());
         assert_eq!(
             buffer.header.split(',').count(),
-            SCALAR_COLUMNS.len() + 4 * crate::telemetry::REALITY_PARTICLES.len()
+            SCALAR_COLUMNS.len() + particle_channel_count()
         );
         assert!(buffer.rows.is_empty());
     }
