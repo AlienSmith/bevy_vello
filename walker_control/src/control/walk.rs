@@ -21,30 +21,6 @@ enum WalkPhase {
     Swing,
 }
 
-/// One-shot **jump** sub-state for the walking controller. Deliberately
-/// minimal: from the moment the intent is latched the jump owns the whole body
-/// and the normal gait is fully disabled until the body lands again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WalkJump {
-    /// Jump intent latched. Every gait decision is frozen: the feet are held
-    /// where they are and the controller waits only for the hip to pass
-    /// directly above the current stance foot.
-    Wait,
-    /// The stance leg is extended to its full reach over
-    /// [`ControlConfig::walk_jump_extend_ts`]. Only that leg is driven; the
-    /// other leg is left free. The extension is held through the flight until
-    /// the body lands, at which point the gait resumes.
-    Extend,
-}
-
-/// A stance foot within this x-distance (px) of the hip counts as "directly
-/// above the hip" — the condition [`WalkJump::Wait`] releases on.
-const JUMP_CENTER_TOL: f32 = 6.0;
-/// Grace after the extension before a grounded body counts as landed, s. It
-/// only matters for a launch that never leaves the floor: a real flight lands
-/// on contact regardless.
-const JUMP_LAND_MARGIN: f32 = 0.2;
-
 /// World-pinned stance foot: `x` is the world latch, `y` rides the measured hip
 /// `depth` below it. This is the only world-anchored foot primitive — a planted
 /// foot gives the torso drive its friction reaction and carries the weight.
@@ -117,21 +93,6 @@ pub struct WalkingCtrl {
     swing_hip_x: f32,
     /// Completed swings; the first lift-off also waits out the squat ramp.
     steps: u32,
-
-    /// Jump sub-state (`None` = plain gait). `Some` disables the entire gait.
-    jump: Option<WalkJump>,
-    /// Previous tick's jump intent, so the jump arms on a rising edge only.
-    jump_held: bool,
-    /// Stance leg being extended (`0` = left, `1` = right).
-    jump_stance: usize,
-    /// Each foot's offset FROM the hip, latched when the extension fires. The
-    /// jump drives the feet as `hip + offset`, so they track the body through
-    /// the flight instead of chasing a stale world pin.
-    jump_offset: [Vec2; 2],
-    /// Seconds into the linear extension (and, afterwards, the flight).
-    jump_t: f32,
-    /// Whether the body has left the floor since the extension began.
-    jump_airborne: bool,
 }
 
 impl WalkingCtrl {
@@ -150,12 +111,6 @@ impl WalkingCtrl {
             swing_from_dx: 0.0,
             swing_hip_x: 0.0,
             steps: 0,
-            jump: None,
-            jump_held: false,
-            jump_stance: 0,
-            jump_offset: [Vec2::ZERO; 2],
-            jump_t: 0.0,
-            jump_airborne: false,
         }
     }
 
@@ -193,127 +148,6 @@ impl WalkingCtrl {
         self.swing_from_dx = 0.0;
         self.swing_hip_x = 0.0;
     }
-
-    /// One tick of the **isolated jump**. While `self.jump` is `Some`, the
-    /// normal gait is entirely bypassed: no squat ramp, no gait clock, no torso
-    /// drive. The jump owns both feet until it lands.
-    fn step_jump(
-        &mut self,
-        cmd: &Command,
-        fiction: &Fiction,
-        cfg: &ControlConfig,
-        dt: f32,
-        facing: f32,
-    ) -> ControlOut {
-        let mut feet = [Vec2::ZERO; 2];
-        let mut stance = [false; 2];
-
-        match self.jump {
-            Some(WalkJump::Wait) => {
-                // Command nothing: pass the measured foot pose straight through
-                // (target == current ⇒ inert). Nothing else runs; we only wait
-                // for the hip to pass above the stance foot.
-                for i in 0..2 {
-                    feet[i] = fiction.feet[i].pos;
-                    stance[i] = fiction.feet[i].touching;
-                }
-                let dx = (fiction.feet[self.jump_stance].pos.x - fiction.hip.x).abs();
-                if dx <= JUMP_CENTER_TOL {
-                    // Hip is above the stance foot: latch both feet's offsets
-                    // FROM the hip, so the extension and the flight track the
-                    // body instead of a stale world pin.
-                    for i in 0..2 {
-                        self.jump_offset[i] = fiction.feet[i].pos - fiction.hip;
-                    }
-                    self.jump_t = 0.0;
-                    self.jump_airborne = false;
-                    self.jump = Some(WalkJump::Extend);
-                }
-            }
-            Some(WalkJump::Extend) => {
-                // Extend ONLY the stance leg, linearly, to its full reach.
-                self.jump_t += dt;
-                let ue = (self.jump_t / cfg.walk_jump_extend_ts.max(1e-3)).clamp(0.0, 1.0);
-                let from = self.jump_offset[self.jump_stance].y.clamp(20.0, self.reach);
-                let depth = from + (self.reach - from) * ue;
-                for i in 0..2 {
-                    if i == self.jump_stance {
-                        // Stance leg: hip-relative and extended below the hip.
-                        // The foot tracks the hip through the whole flight
-                        // instead of being tied to a world pin.
-                        feet[i] = fiction.hip + Vec2::new(self.jump_offset[i].x, depth);
-                        stance[i] = true;
-                    } else {
-                        // The other leg is FREE: hold its hip-relative offset,
-                        // with no stance authority.
-                        feet[i] = fiction.hip + self.jump_offset[i];
-                        stance[i] = false;
-                    }
-                }
-                // Hold the extension until the body lands: either it left the
-                // floor and came back, or (a launch that never left) a short
-                // grace has elapsed. The gait resumes only on this event.
-                let extended = self.jump_t >= cfg.walk_jump_extend_ts.max(0.0);
-                if extended && !fiction.grounded {
-                    self.jump_airborne = true;
-                }
-                let landed = extended
-                    && fiction.grounded
-                    && (self.jump_airborne
-                        || self.jump_t >= cfg.walk_jump_extend_ts.max(0.0) + JUMP_LAND_MARGIN);
-                if landed {
-                    self.jump = None;
-                    self.land(cmd, fiction, facing);
-                }
-            }
-            None => {}
-        }
-
-        ControlOut {
-            pose: Pose {
-                hip: fiction.hip,
-                left_foot: FootPose {
-                    pos: feet[0],
-                    stance: stance[0],
-                },
-                right_foot: FootPose {
-                    pos: feet[1],
-                    stance: stance[1],
-                },
-                facing,
-                upper_angle: 0.0,
-                stance_split: true,
-            },
-            // No gait authority during the jump.
-            hip_vel: Vec2::ZERO,
-            jump_impulse: 0.0,
-            torso_accel: Vec2::ZERO,
-            plan: feet,
-            mode: LocoMode::Walking,
-            debug: None,
-        }
-    }
-
-    /// Resume the plain gait after a jump: re-latch the pins from the measured
-    /// feet and restart from a settled double support.
-    fn land(&mut self, cmd: &Command, fiction: &Fiction, facing: f32) {
-        for i in 0..2 {
-            self.pin_x[i] = fiction.feet[i].pos.x;
-        }
-        let s = Self::travel_sign(cmd, facing);
-        let behind = |i: usize| (fiction.feet[i].pos.x - fiction.hip.x) * s;
-        self.swing_leg = if behind(0) <= behind(1) { 0 } else { 1 };
-        self.swing_from_dx = 0.0;
-        self.swing_hip_x = 0.0;
-        self.phase = WalkPhase::DoubleSupport;
-        self.timer = 0.0;
-        let mut d = 0.0;
-        for i in 0..2 {
-            d += (fiction.feet[i].pos.y - fiction.hip.y) * 0.5;
-        }
-        self.entry_depth = d.clamp(20.0, self.reach);
-        self.since = 0.0;
-    }
 }
 
 impl Step for WalkingCtrl {
@@ -329,43 +163,6 @@ impl Step for WalkingCtrl {
             self.seed(cmd, fiction, facing);
         }
         let dt = dt.max(0.0);
-
-        // ---- Jump: on a rising edge the jump takes over the whole body ----
-        // While `self.jump` is `Some`, every gait decision below is skipped:
-        // `step_jump` runs the jump end-to-end until the body lands.
-        let jump_intent = cmd.jump || cmd.is_jump();
-        if self.jump.is_none() && jump_intent && !self.jump_held {
-            // Stance foot to extend: nearest TOUCHING foot to the hip (nearest
-            // foot overall if neither is touching).
-            let mut stance_leg = 0;
-            let mut best_dx = f32::MAX;
-            for i in 0..2 {
-                if fiction.feet[i].touching {
-                    let dx = (fiction.feet[i].pos.x - fiction.hip.x).abs();
-                    if dx < best_dx {
-                        best_dx = dx;
-                        stance_leg = i;
-                    }
-                }
-            }
-            if best_dx == f32::MAX {
-                stance_leg = if (fiction.feet[0].pos.x - fiction.hip.x).abs()
-                    <= (fiction.feet[1].pos.x - fiction.hip.x).abs()
-                {
-                    0
-                } else {
-                    1
-                };
-            }
-            self.jump_stance = stance_leg;
-            self.jump = Some(WalkJump::Wait);
-        }
-        self.jump_held = jump_intent;
-
-        if self.jump.is_some() {
-            return self.step_jump(cmd, fiction, cfg, dt, facing);
-        }
-
         self.since += dt;
         let crouch_t = cfg.walk_crouch_ts.max(1e-3);
 
@@ -735,87 +532,5 @@ mod tests {
             "the arc must start at the measured foot ({start}), not the pin ({})",
             seeded.feet[leg].pos.x
         );
-    }
-
-    #[test]
-    fn the_probe_waits_while_no_foot_is_under_the_hip() {
-        // Feet 36 px from the hip never satisfy JUMP_CENTER_TOL, so the probe
-        // must keep waiting instead of extending.
-        let low = LowerBodyConfig::default();
-        let cfg = ControlConfig::default();
-        let mut c = WalkingCtrl::new(&low);
-        let f = fiction(
-            Vec2::new(0.0, 220.0),
-            [Vec2::new(-36.0, 311.0), Vec2::new(36.0, 311.0)],
-            [true, true],
-            0.0,
-            Vec2::new(120.0, 0.0),
-        );
-        c.step(&Command::walk(120.0), &f, &cfg, DT, 1.0);
-        for _ in 0..50 {
-            c.step(&Command::jump_vertical(120.0), &f, &cfg, DT, 1.0);
-            assert!(
-                matches!(c.jump, Some(WalkJump::Wait)),
-                "the probe must wait for a foot directly under the hip"
-            );
-        }
-    }
-
-    #[test]
-    fn a_jump_command_extends_then_resumes_walking_on_landing() {
-        // With the left stance foot 5 px from the hip (inside JUMP_CENTER_TOL),
-        // the stance leg extends linearly, the controller stays in the walking
-        // state while airborne past extend_ts + JUMP_LAND_MARGIN, then resumes
-        // the gait on the next floor contact.
-        let low = LowerBodyConfig::default();
-        let cfg = ControlConfig::default();
-        let mut c = WalkingCtrl::new(&low);
-        let grounded = fiction(
-            Vec2::new(0.0, 220.0),
-            [Vec2::new(-5.0, 311.0), Vec2::new(5.0, 311.0)],
-            [true, true],
-            0.0,
-            Vec2::new(120.0, 0.0),
-        );
-        c.step(&Command::walk(120.0), &grounded, &cfg, DT, 1.0);
-        assert!(c.jump.is_none(), "a plain walk does not arm the probe");
-
-        // Jump: the foot is under the hip, so it starts extending this tick.
-        let first = c.step(&Command::jump_vertical(120.0), &grounded, &cfg, DT, 1.0);
-        assert!(matches!(c.jump, Some(WalkJump::Extend)));
-        let start = first.pose.left_foot.pos.y - first.pose.hip.y;
-
-        // Airborne: hold the extension for well past extend + margin.
-        let air = fiction(
-            Vec2::new(0.0, 150.0),
-            [Vec2::new(-5.0, 241.0), Vec2::new(5.0, 241.0)],
-            [false, false],
-            0.0,
-            Vec2::new(120.0, -300.0),
-        );
-        let mut peak = start;
-        for _ in 0..40 {
-            let o = c.step(&Command::jump_vertical(120.0), &air, &cfg, DT, 1.0);
-            peak = peak.max(o.pose.left_foot.pos.y - o.pose.hip.y);
-        }
-        assert!(
-            peak > start + 5.0,
-            "the stance leg must extend past its start depth: {start} → {peak}"
-        );
-        assert!(
-            matches!(c.jump, Some(WalkJump::Extend)),
-            "the controller retains the walk state while airborne"
-        );
-
-        // Landing: floor contact after the margin resumes the gait.
-        let landed = fiction(
-            Vec2::new(0.0, 220.0),
-            [Vec2::new(-5.0, 311.0), Vec2::new(5.0, 311.0)],
-            [true, true],
-            0.0,
-            Vec2::new(120.0, 0.0),
-        );
-        c.step(&Command::jump_vertical(120.0), &landed, &cfg, DT, 1.0);
-        assert!(c.jump.is_none(), "landing resumes the walking gait");
     }
 }

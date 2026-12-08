@@ -191,9 +191,31 @@ pub fn observe_stage(
 /// one tick — no dead pose between the two.
 pub fn control_stage(w: &mut Walker) {
     let dt = w.observer.fiction.dt;
+    let jump_done = w.controller.jump_finished();
     let mode = w
         .state
         .decide(w.command, &w.observer.fiction, &w.config.control, dt);
+
+    // Hand back from the standalone jump once it has landed: to the gait if a
+    // move command is still held, otherwise to standing.
+    let mode = if jump_done && w.state.mode == LocoMode::SimpleJump {
+        let move_threshold = w.config.control.move_threshold;
+        let held = w.command.map_or(false, |c| {
+            c.is_move(move_threshold) || c.jump || c.is_jump()
+        });
+        let next = if held {
+            LocoMode::Walking
+        } else {
+            LocoMode::Standing
+        };
+        if next != w.state.mode {
+            w.state.mode = next;
+            w.state.since = 0.0;
+        }
+        next
+    } else {
+        mode
+    };
 
     if mode != w.controller.mode() {
         // A handoff INTO standing starts from the leg pose the previous mode was

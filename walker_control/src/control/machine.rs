@@ -6,6 +6,7 @@ use super::boost::BoostStartCtrl;
 use super::command::{Command, LocoMode};
 use super::config::ControlConfig;
 use super::hop::HopCtrl;
+use super::jump_gait::SimpleJumpCtrl;
 use super::output::ControlOut;
 use super::standing::StandingCtrl;
 use super::step::Step;
@@ -26,6 +27,8 @@ pub enum Controller {
     /// The hand-rolled jump stroke — the authored expert for the jump intent
     /// (the `Jumping` mode; only reachable when `use_learned` is off).
     Jumping(crate::jump::JumpCtrl),
+    /// The standalone simple jump, fully decoupled from the gait.
+    SimpleJump(SimpleJumpCtrl),
     /// The **jump residual** — a PPO policy correcting the authored expert in
     /// the polar action space (`plans/jump-ppo-residual-polar-action.md`). Only
     /// built when a residual policy is injected (`WalkerConfig::jump_residual`).
@@ -58,6 +61,7 @@ impl Controller {
                 None => Controller::Standing(StandingCtrl::new(lower)),
             },
             LocoMode::Jumping => Controller::Jumping(crate::jump::JumpCtrl::new(lower)),
+            LocoMode::SimpleJump => Controller::SimpleJump(SimpleJumpCtrl::new(lower)),
         }
     }
 
@@ -79,6 +83,7 @@ impl Controller {
             Controller::Jump(c) => c.step(cmd, fiction, cfg, dt, facing),
             Controller::Learned(c) => c.step(cmd, fiction, cfg, dt, facing),
             Controller::Jumping(c) => c.step(cmd, fiction, cfg, dt, facing),
+            Controller::SimpleJump(c) => c.step(cmd, fiction, cfg, dt, facing),
             Controller::JumpResidual(c) => c.step(cmd, fiction, cfg, dt, facing),
         }
     }
@@ -92,6 +97,7 @@ impl Controller {
             Controller::Jump(c) => c.mode(),
             Controller::Learned(c) => c.mode(),
             Controller::Jumping(c) => c.mode(),
+            Controller::SimpleJump(c) => c.mode(),
             Controller::JumpResidual(c) => c.mode(),
         }
     }
@@ -148,6 +154,16 @@ impl Controller {
             _ => None,
         }
     }
+
+    /// Whether the active standalone jump has landed and should hand control
+    /// back to the gait (`true` only for [`Controller::SimpleJump`] after its
+    /// landing event; `false` for every other controller).
+    pub fn jump_finished(&self) -> bool {
+        match self {
+            Controller::SimpleJump(c) => c.done(),
+            _ => false,
+        }
+    }
 }
 
 impl Default for Controller {
@@ -200,6 +216,9 @@ pub struct LocoState {
     pub mode: LocoMode,
     /// Seconds in the current mode.
     pub since: f32,
+    /// Previous tick's jump intent, so entering the standalone jump is
+    /// edge-triggered (holding the key does not re-arm it after landing).
+    jump_prev: bool,
 }
 
 impl Default for LocoState {
@@ -207,6 +226,7 @@ impl Default for LocoState {
         Self {
             mode: LocoMode::Standing,
             since: 0.0,
+            jump_prev: false,
         }
     }
 }
@@ -230,6 +250,12 @@ impl LocoState {
         // out and drop the machine straight back to Standing.
         let active = cmd.filter(|c| c.jump || c.is_move(cfg.move_threshold));
 
+        // Rising edge of the jump intent: entering the standalone jump is
+        // edge-triggered so holding the key does not re-arm it after landing.
+        let jump_intent = active.map_or(false, |c| c.jump || c.is_jump());
+        let jump_edge = jump_intent && !self.jump_prev;
+        self.jump_prev = jump_intent;
+
         // The controller a *move* maps to: the authored gait, or the learned
         // policy when `use_learned` routes it (plan §4). Standing/BoostStart
         // stay authored either way.
@@ -251,6 +277,11 @@ impl LocoState {
                 // and then brakes/stands on the next grounded tick.
                 LocoMode::Walking
             }
+            // The standalone jump owns the body until it lands; the control
+            // stage hands back (see `Controller::jump_finished`). It does not
+            // drop to Standing on command end, so a released key mid-flight
+            // never swaps the controller under a ballistic body.
+            (LocoMode::SimpleJump, _) => LocoMode::SimpleJump,
             // Command ended (or never started): stand, from any mode.
             (_, None) => LocoMode::Standing,
             // Launch: a boosted move kicks the gait through BoostStart.
@@ -290,11 +321,12 @@ impl LocoState {
                     move_mode
                 }
             }
-            // A jump DURING the walk stays in the gait: `WalkingCtrl` runs the
-            // hop itself (crouch → extend → fly → land), so the torso servo and
-            // the foot schedule keep the horizontal speed through the jump.
-            // The scripted `Jumping` stroke is only entered from Standing; the
-            // learned path owns its own jump handling through `Learned`.
+            // A jump intent DURING the walk hands the body to the standalone
+            // jump controller (rising edge only). The gait itself never handles
+            // jumps; the machine hands back once the jump has landed.
+            (LocoMode::Walking, Some(_)) if jump_edge && !cfg.use_learned && !cfg.kinematic => {
+                LocoMode::SimpleJump
+            }
             (LocoMode::Walking, Some(_)) => LocoMode::Walking,
             (LocoMode::Learned, Some(_)) => LocoMode::Learned,
             // The stroke self-clocks and re-hops while the jump intent is held;
@@ -361,10 +393,10 @@ mod tests {
     }
 
     #[test]
-    fn a_jump_intent_mid_walk_stays_in_the_gait() {
-        // Run up (Walking) and switch the command's vertical channel: the
-        // jump is part of the walk, so the machine must NOT hand over to the
-        // scripted stroke — `WalkingCtrl` runs the hop itself.
+    fn a_jump_intent_mid_walk_hands_over_to_the_standalone_jump() {
+        // Run up (Walking), then switch the command's vertical channel. The
+        // gait no longer handles jumps, so the machine hands the body to the
+        // standalone jump controller on the rising edge.
         let cfg = ControlConfig::default();
         let mut st = LocoState::new();
         let f = centered();
@@ -374,7 +406,10 @@ mod tests {
             LocoMode::Walking
         );
         let m = st.decide(Some(Command::jump_vertical(120.0)), &f, &cfg, 1.0 / 90.0);
-        assert_eq!(m, LocoMode::Walking, "the hop runs inside the gait");
+        assert_eq!(m, LocoMode::SimpleJump, "jump intent leaves the gait");
+        // Holding the key keeps it in the standalone jump.
+        let m = st.decide(Some(Command::jump_vertical(120.0)), &f, &cfg, 1.0 / 90.0);
+        assert_eq!(m, LocoMode::SimpleJump);
     }
 
     #[test]

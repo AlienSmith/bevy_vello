@@ -121,6 +121,10 @@ pub enum LocoMode {
     /// (`dir.y < −0.5`). Chosen only when `use_learned` is off; the learned
     /// path keeps its own jump handling through `Learned` untouched.
     Jumping,
+    /// The **standalone simple jump** ([`crate::control::SimpleJumpCtrl`]).
+    /// Fully decoupled from the gait: on a jump intent during `Walking` the
+    /// machine hands the body to it, and it hands back once it has landed.
+    SimpleJump,
 }
 
 impl Default for LocoMode {
