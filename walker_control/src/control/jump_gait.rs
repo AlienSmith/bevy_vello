@@ -158,13 +158,20 @@ impl Step for SimpleJumpCtrl {
             }
         }
 
-        // Land: extension played out and the body is back on the floor.
+        // Land: the extension has played out AND the body is descending onto the
+        // floor. A single no-contact tick during the launch sets `airborne`, but
+        // the contact flicker that can follow is still ASCENDING — it must not
+        // be read as a landing (with a very short `extend_ts` that flicker lands
+        // right after the extension and used to hand the body back to the gait
+        // mid-flight). `v_hip.y >= 0` (y-down) means "past the apex".
         let extended = self.t >= cfg.walk_jump_extend_ts.max(0.0);
         if extended && !fiction.grounded {
             self.airborne = true;
         }
+        let descending = fiction.v_hip.y >= 0.0;
         let landed = extended
             && fiction.grounded
+            && descending
             && (self.airborne || self.t >= cfg.walk_jump_extend_ts.max(0.0) + JUMP_LAND_MARGIN);
         if landed {
             self.done = true;
@@ -306,6 +313,58 @@ mod tests {
         );
         c.step(&Command::jump_vertical(120.0), &descending, &cfg, DT, 1.0);
         assert!(!c.guard_disabled(), "the guard restores after the apex");
+    }
+
+    #[test]
+    fn an_ascending_contact_flicker_during_launch_is_not_a_landing() {
+        // A one-tick loss of contact at takeoff sets `airborne`; the immediate
+        // grounded flicker while still ASCENDING must not end the jump (it used
+        // to hand back to Walking mid-flight for short `extend_ts`).
+        let low = LowerBodyConfig::default();
+        let mut cfg = ControlConfig::default();
+        cfg.walk_jump_extend_ts = 0.01;
+        let mut c = SimpleJumpCtrl::new(&low);
+
+        let grounded = fiction(
+            Vec2::new(0.0, 220.0),
+            [Vec2::new(-3.0, 311.0), Vec2::new(5.0, 311.0)],
+            [true, true],
+            0.0,
+            Vec2::new(120.0, 0.0),
+        );
+        c.step(&Command::jump_vertical(120.0), &grounded, &cfg, DT, 1.0);
+
+        // Takeoff: no contact, still ascending (v_hip.y < 0 in y-down).
+        let rising = fiction(
+            Vec2::new(0.0, 210.0),
+            [Vec2::new(-3.0, 301.0), Vec2::new(5.0, 301.0)],
+            [false, false],
+            0.0,
+            Vec2::new(120.0, -400.0),
+        );
+        c.step(&Command::jump_vertical(120.0), &rising, &cfg, DT, 1.0);
+
+        // One-tick grounded flicker, still ascending: NOT a landing.
+        let flicker = fiction(
+            Vec2::new(0.0, 205.0),
+            [Vec2::new(-3.0, 296.0), Vec2::new(5.0, 296.0)],
+            [true, true],
+            0.0,
+            Vec2::new(120.0, -300.0),
+        );
+        c.step(&Command::jump_vertical(120.0), &flicker, &cfg, DT, 1.0);
+        assert!(!c.done(), "ascending contact flicker must not end the jump");
+
+        // Real landing: descending (v_hip.y >= 0) and grounded.
+        let land = fiction(
+            Vec2::new(0.0, 220.0),
+            [Vec2::new(-3.0, 311.0), Vec2::new(5.0, 311.0)],
+            [true, true],
+            0.0,
+            Vec2::new(120.0, 40.0),
+        );
+        c.step(&Command::jump_vertical(120.0), &land, &cfg, DT, 1.0);
+        assert!(c.done(), "descending contact lands the jump");
     }
 
     #[test]
