@@ -286,6 +286,16 @@ fn apply_control_env(cfg: &mut walker_control::control::ControlConfig) {
     if let Some(v) = env_f32("JUMP_TORSO_SPEED") {
         cfg.jump_torso_speed = v;
     }
+    // Free-leg leap decoration: forward reach, lift, and ease time.
+    if let Some(v) = env_f32("JUMP_SWING_FWD") {
+        cfg.jump_swing_forward = v;
+    }
+    if let Some(v) = env_f32("JUMP_SWING_LIFT") {
+        cfg.jump_swing_lift = v;
+    }
+    if let Some(v) = env_f32("JUMP_SWING_TS") {
+        cfg.jump_swing_ts = v;
+    }
     // Mirror `LowerBodyConfig::kinematic` (set in apply_lower_env) so the FSM
     // keeps jump intent inside the kinematic gait.
     if let Some(v) = env_f32("KINEMATIC") {

@@ -28,6 +28,7 @@ use crate::observe::Fiction;
 
 use super::command::{Command, LocoMode};
 use super::config::ControlConfig;
+use super::math::smoothstep01;
 use super::output::ControlOut;
 use super::step::Step;
 
@@ -147,6 +148,13 @@ impl Step for SimpleJumpCtrl {
         let from = self.offset[self.stance_leg].y.clamp(20.0, self.reach);
         let depth = from + (self.reach - from) * ue;
 
+        // Decoration: the FREE (non-stance) leg eases into a forward "leap" —
+        // lift the foot toward the hip and swing it forward — as the stance leg
+        // extends. Timing is floored by `jump_swing_ts` so it stays smooth even
+        // when `walk_jump_extend_ts` is very short.
+        let leap = smoothstep01(self.t / cfg.jump_swing_ts.max(1e-3));
+        let fwd = if facing < 0.0 { -1.0 } else { 1.0 };
+
         let mut feet = [Vec2::ZERO; 2];
         let mut stance = [false; 2];
         for i in 0..2 {
@@ -155,8 +163,10 @@ impl Step for SimpleJumpCtrl {
                 feet[i] = fiction.hip + Vec2::new(self.offset[i].x, depth);
                 stance[i] = true;
             } else {
-                // The other leg is FREE: hip-relative, no stance authority.
-                feet[i] = fiction.hip + self.offset[i];
+                // Free leg: leap forward and up relative to the hip.
+                let dx = self.offset[i].x + fwd * cfg.jump_swing_forward * leap;
+                let dy = (self.offset[i].y - cfg.jump_swing_lift * leap).max(10.0);
+                feet[i] = fiction.hip + Vec2::new(dx, dy);
                 stance[i] = false;
             }
         }
@@ -339,6 +349,42 @@ mod tests {
         );
         c.step(&Command::jump_vertical(120.0), &descending, &cfg, DT, 1.0);
         assert!(!c.guard_disabled(), "the guard restores after the apex");
+    }
+
+    #[test]
+    fn the_free_leg_leaps_forward_and_up_during_the_extension() {
+        let low = LowerBodyConfig::default();
+        let cfg = ControlConfig::default();
+        let mut c = SimpleJumpCtrl::new(&low);
+        let grounded = fiction(
+            Vec2::new(0.0, 220.0),
+            [Vec2::new(-3.0, 311.0), Vec2::new(5.0, 311.0)],
+            [true, true],
+            0.0,
+            Vec2::new(120.0, 0.0),
+        );
+        // Run the extension / leap window.
+        let mut out = c.step(&Command::jump_vertical(120.0), &grounded, &cfg, DT, 1.0);
+        for _ in 0..12 {
+            out = c.step(&Command::jump_vertical(120.0), &grounded, &cfg, DT, 1.0);
+        }
+        let hip = out.pose.hip;
+        let free = if c.stance_leg() == 0 {
+            out.pose.right_foot.pos
+        } else {
+            out.pose.left_foot.pos
+        };
+        let dx = free.x - hip.x;
+        let dy = free.y - hip.y;
+        // Initial free offset was (5, 91); after the leap it is forward and lifted.
+        assert!(dx > 10.0, "free foot must swing forward, dx={dx}");
+        assert!(dy < 80.0, "free foot must lift toward the hip, dy={dy}");
+        let stance = if c.stance_leg() == 0 {
+            out.pose.left_foot
+        } else {
+            out.pose.right_foot
+        };
+        assert!(stance.stance, "the stance leg remains the driven support");
     }
 
     #[test]
