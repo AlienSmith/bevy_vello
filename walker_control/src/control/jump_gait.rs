@@ -21,7 +21,7 @@
 //! alignment happens), so this controller never has to wait and can never dead-lock.
 
 use glam::Vec2;
-use walker_math::LowerBodyConfig;
+use walker_math::{apex_to_launch_speed, LowerBodyConfig};
 
 use crate::actuate::{FootPose, Pose};
 use crate::observe::Fiction;
@@ -49,6 +49,8 @@ const GUARD_MAX_OFF_TS: f32 = 0.6;
 pub struct SimpleJumpCtrl {
     /// Full leg reach (`thigh_len + calf_len`), px.
     reach: f32,
+    /// Target upward torso speed at launch, px/s (`sqrt(2·g·jump_apex)`).
+    launch_speed: f32,
     /// Set on the first tick to pick the stance leg and latch the offsets.
     seeded: bool,
     /// Stance leg (`0` = left, `1` = right).
@@ -70,6 +72,7 @@ impl SimpleJumpCtrl {
     pub fn new(cfg: &LowerBodyConfig) -> Self {
         Self {
             reach: (cfg.thigh_len + cfg.calf_len).max(1.0),
+            launch_speed: apex_to_launch_speed(cfg.jump_apex, cfg.gravity),
             seeded: false,
             stance_leg: 0,
             offset: [Vec2::ZERO; 2],
@@ -194,6 +197,21 @@ impl Step for SimpleJumpCtrl {
             self.guard_off = false;
         }
 
+        // --- Torso launch drive: pin the vertical launch SPEED ---
+        // A short velocity servo on the torso pair. `torso_accel` is applied as
+        // the SAME Δv to P2 and P3 (a pure translation), so the upright couple
+        // sees no error and does not eat it. This makes the launch speed
+        // independent of the gait-phase spin / arm wobble / foot contact that
+        // otherwise made repeated jumps differ in height.
+        let target_vy = -self.launch_speed;
+        let in_window = self.t <= cfg.jump_torso_ts.max(0.0);
+        let alpha_y = if in_window && cfg.jump_torso_kp > 0.0 && self.launch_speed > 0.0 {
+            (cfg.jump_torso_kp * (target_vy - fiction.v_hip.y))
+                .clamp(-cfg.jump_torso_accel_max, cfg.jump_torso_accel_max)
+        } else {
+            0.0
+        };
+
         ControlOut {
             pose: Pose {
                 hip: fiction.hip,
@@ -209,10 +227,10 @@ impl Step for SimpleJumpCtrl {
                 upper_angle: 0.0,
                 stance_split: true,
             },
-            // No gait authority during the jump.
+            // Horizontal gait authority off; only the vertical launch drive.
             hip_vel: Vec2::ZERO,
             jump_impulse: 0.0,
-            torso_accel: Vec2::ZERO,
+            torso_accel: Vec2::new(0.0, alpha_y),
             plan: feet,
             mode: LocoMode::SimpleJump,
             debug: None,
@@ -313,6 +331,36 @@ mod tests {
         );
         c.step(&Command::jump_vertical(120.0), &descending, &cfg, DT, 1.0);
         assert!(!c.guard_disabled(), "the guard restores after the apex");
+    }
+
+    #[test]
+    fn drives_the_torso_upward_at_launch_then_stops_after_the_window() {
+        // The vertical torso servo pins the launch speed; it must be active at
+        // the start of the extension and stop after its short window.
+        let low = LowerBodyConfig::default();
+        let cfg = ControlConfig::default();
+        let mut c = SimpleJumpCtrl::new(&low);
+        let grounded = fiction(
+            Vec2::new(0.0, 220.0),
+            [Vec2::new(-3.0, 311.0), Vec2::new(5.0, 311.0)],
+            [true, true],
+            0.0,
+            Vec2::new(120.0, 0.0),
+        );
+        let first = c.step(&Command::jump_vertical(120.0), &grounded, &cfg, DT, 1.0);
+        assert!(
+            first.torso_accel.y < 0.0,
+            "the torso must be driven upward at launch, got {}",
+            first.torso_accel.y
+        );
+        let mut last = first;
+        for _ in 0..20 {
+            last = c.step(&Command::jump_vertical(120.0), &grounded, &cfg, DT, 1.0);
+        }
+        assert_eq!(
+            last.torso_accel.y, 0.0,
+            "the launch drive stops after jump_torso_ts"
+        );
     }
 
     #[test]

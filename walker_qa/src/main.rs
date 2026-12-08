@@ -272,6 +272,16 @@ fn apply_control_env(cfg: &mut walker_control::control::ControlConfig) {
     if let Some(v) = env_f32("JUMP_EXTEND_TS") {
         cfg.walk_jump_extend_ts = v;
     }
+    // Vertical torso velocity servo at launch (pins the launch speed).
+    if let Some(v) = env_f32("JUMP_TORSO_KP") {
+        cfg.jump_torso_kp = v;
+    }
+    if let Some(v) = env_f32("JUMP_TORSO_ACCEL") {
+        cfg.jump_torso_accel_max = v;
+    }
+    if let Some(v) = env_f32("JUMP_TORSO_TS") {
+        cfg.jump_torso_ts = v;
+    }
     // Mirror `LowerBodyConfig::kinematic` (set in apply_lower_env) so the FSM
     // keeps jump intent inside the kinematic gait.
     if let Some(v) = env_f32("KINEMATIC") {

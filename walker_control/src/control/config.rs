@@ -250,6 +250,25 @@ pub struct ControlConfig {
     /// after this window plus a fixed `0.2 s` margin. Exposed as `JUMP_EXTEND_TS`
     /// for sweeps.
     pub walk_jump_extend_ts: f32,
+    /// Jump launch: vertical **torso velocity servo** P gain, 1/s. During the
+    /// first [`Self::jump_torso_ts`] seconds from the extension start the
+    /// controller drives the torso pair (`P2`+`P3`) vertically toward
+    /// `-v_launch` (`v_launch = sqrt(2·gravity·jump_apex)`) with
+    /// `α_y = clamp(kp·(v_target_y − v_hip.y), ±jump_torso_accel_max)`.
+    ///
+    /// `actuate_stage` applies this as the SAME `Δv` to both torso particles, so
+    /// it is a pure translation: the upright couple sees no error and does not
+    /// eat it. This pins the launch **speed** independent of the gait phase /
+    /// arm wobble / foot contact that made repeated jumps differ in height.
+    /// `<= 0` disables the drive (pure leg-extension launch).
+    pub jump_torso_kp: f32,
+    /// Jump torso-drive saturation, px/s² (`JUMP_TORSO_ACCEL`). Must exceed
+    /// gravity to actually lift the torso.
+    pub jump_torso_accel_max: f32,
+    /// Jump torso-drive window, seconds from the extension start
+    /// (`JUMP_TORSO_TS`). After it the drive stops and the body flies
+    /// ballistically.
+    pub jump_torso_ts: f32,
     /// Route move commands through [`LocoMode::Learned`] instead of the authored
     /// [`Walking`](LocoMode::Walking) gait (`plans/ppo-learned-walker.md`).
     /// Off by default so every existing scene/test keeps the DCM pipeline; the
@@ -333,6 +352,11 @@ impl Default for ControlConfig {
             walk_stop_speed: 12.0,
             // A short linear stance-leg extension for the jump probe.
             walk_jump_extend_ts: 0.10,
+            // Short vertical torso velocity servo at launch: pins the launch
+            // speed so repeated jumps do not differ with gait phase / arm swing.
+            jump_torso_kp: 20.0,
+            jump_torso_accel_max: 12000.0,
+            jump_torso_ts: 0.15,
             // The authored gait is the default; the learned path is opted into
             // by the training app / `POLICY=` deploy.
             use_learned: false,
