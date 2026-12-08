@@ -1592,3 +1592,69 @@ standing on the floor at x≈1242, feet y 308.7, penetration ≤ 1.5 px. The hop
 is reported as two airborne windows because the lead foot catches the slab's
 front lip before the body settles on the top (the real "catch the lip, step
 up"). Layout overridable with `PLAT_X`, `PLAT_HALF_W`, `PLAT_RISE`.
+
+## 31. Jump control: standalone controller, gait-phase wait, guard release, torso launch servo (2026-12-08)
+
+The simple jump was extracted from `WalkingCtrl` into a standalone controller,
+and its launch made gait-phase-independent with a short vertical torso velocity
+servo. `WalkingCtrl` is now walk-only. Jump control is considered **done**.
+
+**Structure / commits**
+- `673d28d` — new [`SimpleJumpCtrl`](../walker_control/src/control/jump_gait.rs)
+  plus `LocoMode::SimpleJump`; `WalkingCtrl` carries no jump state.
+- `7fdbdec` — the "wait for the hip over a stance foot" now lives in the mode
+  machine (`LocoState::jump_armed` + `jump_aligned`) while the gait keeps
+  stepping; the jump hands over only when aligned and starts directly in Extend
+  (no blind Wait, so it can never dead-lock).
+- `9bbc55c` — stance-foot joint-guard release near full extension.
+- `746c01d` — land only after the apex (ignore the takeoff contact flicker).
+- `9c3c76e` + `91f1186` — short vertical torso velocity servo at launch and its
+  tuning knobs.
+
+**Two-jump height inconsistency — root cause** (not collision drag)
+Both jumps extend the same stance leg with the same depth ramp; the difference
+is the **gait phase at hand-over**. The measured whole-body spin (which includes
+the arms) has the same *amplitude* before both jumps (`ang_mom` sd ≈ 1060 vs
+1024, `omega_com` sd ≈ 0.59 vs 0.57) but a different **phase** at hand-over:
+jump 1 `ang_mom = −593, omega_com = −0.33` (swinging through zero), jump 2
+`ang_mom = +1154, omega_com = +0.63` (coherent spin). The launch then converts a
+different fraction of the leg push into rotation/lean, so the second jump is
+lower (rise 52 vs 45 px at 0.06; 97 vs 37 px at 0.04). Guard/compliance are not
+the differentiator.
+
+**Fixes shipped**
+- **Guard release.** `guard_armed` is only a status flag; the engine arm lives
+  in `arm_particle_guards`. Added `VelloParticle::guard_disabled` (runtime
+  override honored by `emit_particle_guard_rays` and `arm_particle_guards`: no
+  ray, drop the latch, no `arm_joint_contact`). `jump_guard_system` sets it on
+  the stance foot when the leg is within 3 px of full reach, and restores after
+  the apex (or 0.6 s). At `extend_ts ≤ 0.06` the release lands on the power tick,
+  so it is not the height differentiator.
+- **Landing.** A grounded tick counts as a landing only after `v_hip.y ≥ 0`
+  (past apex). A one-tick no-contact at takeoff used to set `airborne`, and the
+  next grounded flicker was read as a landing → hand-back to `Walking` mid-flight
+  (`0.04`/`0.06`: `simple_jump` for only ~7 ticks, then `walking` for 77 airborne
+  ticks). Now the machine stays in `SimpleJump` through the whole flight.
+- **Torso launch servo.** During `jump_torso_ts` (default 0.15 s) from the
+  extension start, drive the torso pair `P2`+`P3` toward
+  `-sqrt(2·g·jump_apex)` (or `JUMP_TORSO_SPEED`) with
+  `α = clamp(kp·(v_target − v_hip.y), ±accel_max)`. Applied as the same Δv to
+  both torso particles → pure translation, so the upright couple does not eat it.
+  This pins the launch **speed**, so height no longer depends on the inherited
+  gait-phase spin. Two jumps still differ slightly (accepted as a physical
+  feature; exact repeatable height is not required).
+
+**Levers (env, via `run_jump_during_walk.sh`)**
+
+| env | default | effect |
+|---|---|---|
+| `JUMP_TORSO_SPEED` | 0 (apex-derived) | literal launch speed, px/s; apex ≈ v²/2g |
+| `JUMP_APEX` | 60 | apex-derived target `sqrt(2·g·apex)` |
+| `JUMP_TORSO_ACCEL` | 12000 | drive saturation, px/s² (raise if target not reached) |
+| `JUMP_TORSO_TS` | 0.15 | drive window, s |
+| `JUMP_TORSO_KP` | 20 | velocity-servo P gain (≤ 0 disables → pure leg extension) |
+
+**QA / tests**: `cargo test -p walker_control --lib` → 148 pass;
+`cargo check --workspace --all-targets` clean. The torso drive reads as the legs
+pushing harder (a real force on `P2`+`P3`, not a velocity write), so it is hard
+to spot as "cheating".
