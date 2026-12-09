@@ -295,6 +295,7 @@ mod tests {
             grounded: touching[0] || touching[1],
             body_contact,
             feet_guarded: [false; 2],
+            ..Fiction::default()
         }
     }
 

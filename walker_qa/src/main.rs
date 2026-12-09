@@ -200,10 +200,89 @@ fn main() {
                 flush_telemetry,
                 script_exit,
                 camera_follow,
+                draw_terrain_grid,
             ),
         )
         .add_systems(OnEnter(WalkerState::Game), spawn_character)
         .run();
+}
+
+/// `TERRAIN_DEBUG=0` silences the terrain-grid overlay.
+fn terrain_debug_enabled() -> bool {
+    std::env::var("TERRAIN_DEBUG")
+        .map(|v| v.trim() != "0")
+        .unwrap_or(true)
+}
+
+/// Draw the terrain grid in world space (gizmos, y-up like the colliders):
+///
+/// - a **green cross** at every traced column's surface point — the "collision
+///   point" of that column's downward line trace,
+/// - a **dim blue bar** across every flat cell (a tread),
+/// - an **orange vertical tick** where the cell's two columns disagree (a riser),
+/// - a **red dash** for a column that was traced and hit nothing.
+///
+/// A column with no mark has not been traced yet: the sampler is demand-driven
+/// (`TerrainGrid::next_probe` returns `None` while the window is fresh), so the
+/// window fills in a burst as the hip walks into new ground.
+fn draw_terrain_grid(walkers: Query<&Walker>, mut gizmos: Gizmos) {
+    use walker_control::terrain_grid::{CellState, TerrainGrid, GRID_TRACES};
+
+    if !terrain_debug_enabled() {
+        return;
+    }
+    let solid = Color::srgb(0.20, 1.00, 0.45);
+    let tread = Color::srgb(0.20, 0.45, 0.60);
+    let riser = Color::srgb(1.00, 0.55, 0.10);
+    let miss = Color::srgb(0.85, 0.15, 0.20);
+    const FLAT_EPS: f32 = 1.5;
+
+    for walker in walkers.iter() {
+        let fiction = walker.fiction();
+        let grid = &fiction.terrain;
+        let hip = fiction.hip;
+
+        // Cells first, so the column crosses draw over them.
+        for cell in grid.cells() {
+            match (cell.lo.surface(), cell.hi.surface()) {
+                (Some(a), Some(b)) if (a - b).abs() <= FLAT_EPS => {
+                    let y = 0.5 * (a + b);
+                    gizmos.line_2d(
+                        Vec2::new(cell.x_lo(), -y),
+                        Vec2::new(cell.x_hi(), -y),
+                        tread,
+                    );
+                }
+                (Some(a), Some(b)) => {
+                    // The step lives at the cell's left edge (Vello y-down ⇒ bevy y = -y).
+                    gizmos.line_2d(
+                        Vec2::new(cell.x_lo(), -a),
+                        Vec2::new(cell.x_lo(), -b),
+                        riser,
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        for i in 0..GRID_TRACES {
+            let x = TerrainGrid::column_x(grid.trace_index(i));
+            let t = grid.traces[i];
+            match t.surface() {
+                Some(y) => {
+                    let p = Vec2::new(x, -y);
+                    gizmos.line_2d(p - Vec2::X * 3.0, p + Vec2::X * 3.0, solid);
+                    gizmos.line_2d(p - Vec2::Y * 3.0, p + Vec2::Y * 3.0, solid);
+                }
+                None if t.state == CellState::Miss => {
+                    // Traced, nothing under it: mark the column at hip height.
+                    let p = Vec2::new(x, -hip.y);
+                    gizmos.line_2d(p - Vec2::X * 2.0, p + Vec2::X * 2.0, miss);
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// Tune the boost shape from env so a lean sweep can test how much stored

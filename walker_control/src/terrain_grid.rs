@@ -1,0 +1,671 @@
+//! **World-aligned terrain height grid** — the measurement the terrain gait will
+//! be planned on ([`plans/terrain-walk-foot-plan.md`](../../plans/terrain-walk-foot-plan.md)).
+//!
+//! # Why world-aligned
+//!
+//! Columns sit at fixed world x's, `k · `[`GRID_SPACING`], never at "5 px ahead of
+//! wherever the hip happens to be". Two consequences, both load-bearing:
+//!
+//! - a stair's tread edge lives in **one** column for the whole approach, so the
+//!   same edge cannot be re-sampled at a slightly different x every tick and
+//!   flip between "tread" and "riser";
+//! - the data is a *world* fact, like the plants it will be compared against
+//!   (`pin_x` is a world latch too — `control::walk`), so a column's y is
+//!   directly usable as a foot target without a frame conversion.
+//!
+//! # Cells and traces — 13 cells, 14 traces
+//!
+//! A downward line trace samples a *column* (`x = k·5`). The scored unit is the
+//! **cell** *between* two columns, because that is what a foot stands in, and
+//! because a cell's two bounding samples are what tell a tread from a riser:
+//!
+//! ```text
+//!  trace:   k−6    k−5    …    k−1     k      k+1    …    k+7      (14 columns)
+//!  cell:        └──[k−6]──┴─ … ─┴─[k−1]─┴─[k]─┴─[k+1]─ … ─┘         (13 cells)
+//!                                        ▲
+//!                                      hip cell
+//! ```
+//!
+//! So [`GRID_CELLS`] `= 13` scored intervals need [`GRID_TRACES`] `= 14`
+//! maintained samples. Cell `c` spans `[c·SPACING, (c+1)·SPACING)`; a *flat*
+//! cell is one whose two traces agree within [`Cell::is_flat`]'s `eps`, a
+//! *riser* is one where they disagree.
+//!
+//! # Window
+//!
+//! [`GRID_BEHIND`] cells behind the hip's cell, the hip's cell, and
+//! [`GRID_AHEAD`] cells ahead: 6 + 1 + 6. 30 px of lookahead covers the whole
+//! plant range that matters — the plant is `½·travelled` ahead of the *current*
+//! hip (≈17 px at 120 px/s, ≈28 px at 200 px/s, measured every tick by
+//! `WalkingCtrl::step`), and the aim is re-scored every tick against the current
+//! hip, so no landing position has to be predicted. Raise [`GRID_AHEAD`] if the
+//! cruise ever exceeds ~200 px/s.
+//!
+//! As the hip crosses a column the view slides one cell; the world data stays
+//! put (unless the slide pushed a column out of the window).
+//!
+//! # What it cannot see
+//!
+//! This is a 1-D heightfield: it sees treads, floors, ramps and the tops of
+//! boxes. It cannot see an overhang or a ceiling above a column's surface, and a
+//! vertical trace can graze a riser's face and report a point between the two
+//! treads — which is exactly why the *cell* (two traces) is the scoring unit and
+//! a single trace is never used alone.
+//!
+//! # Ownership
+//!
+//! This module is **pure**: no ECS, no rays. The adapter fills it, one column per
+//! tick: the probe stage asks [`TerrainGrid::next_probe`] for the one x worth
+//! tracing and casts the ray, and the observe stage stamps the answer with
+//! [`TerrainGrid::sample`] (Law 2: observe measures, control decides).
+
+// ---------------------------------------------------------------------------
+// Grid geometry
+// ---------------------------------------------------------------------------
+
+/// World spacing of the columns, px. The plan's "no feature smaller than 10 px"
+/// means every tread and every riser spans at least two cells, so a run/step is
+/// unambiguous even with a trace that lands on an edge.
+pub const GRID_SPACING: f32 = 5.0;
+
+/// Cells kept behind the hip's cell. The stance foot sits behind the hip, so
+/// this half is the ground the body is actually standing on.
+pub const GRID_BEHIND: usize = 6;
+
+/// Cells kept ahead of the hip's cell. See the module docs for the speed range
+/// this covers.
+pub const GRID_AHEAD: usize = 6;
+
+/// Scored intervals in the window, the hip's cell included: **13**.
+pub const GRID_CELLS: usize = GRID_BEHIND + 1 + GRID_AHEAD;
+
+/// Maintained line traces: one more than the cells, since each cell is bounded
+/// by two columns: **14**.
+pub const GRID_TRACES: usize = GRID_CELLS + 1;
+
+/// Ticks a sample stays usable (90 Hz: 45 ≈ 0.5 s). Older traces fall back to
+/// [`CellState::Unknown`], i.e. they become **missing** again and the sampler
+/// re-traces them. This retirement is the only refresh mechanism: a trace is
+/// cast when a column is missing, never on a timer.
+pub const GRID_HOLD_TICKS: u8 = 45;
+
+/// Probe span above the hip, as a fraction of the leg reach
+/// (`thigh_len + calf_len`). A step-up must be seen *before* the foot arrives,
+/// so the ray starts well above the hip.
+pub const PROBE_RISE_FRAC: f32 = 0.5;
+
+/// Probe span below the hip, as a fraction of the leg reach. Covers a step down
+/// of up to one leg length.
+pub const PROBE_DROP_FRAC: f32 = 1.0;
+
+// ---------------------------------------------------------------------------
+// One trace
+// ---------------------------------------------------------------------------
+
+/// What the last trace through a column found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CellState {
+    /// Never sampled, or the sample aged out ([`GRID_HOLD_TICKS`]).
+    #[default]
+    Unknown,
+    /// A surface was hit; [`TerrainCell::y`] is its height.
+    Solid,
+    /// The trace hit nothing (a pit, or geometry the self-filter removed).
+    Miss,
+}
+
+impl CellState {
+    /// True when `y` is a real surface height.
+    #[inline]
+    pub fn is_solid(self) -> bool {
+        matches!(self, CellState::Solid)
+    }
+}
+
+/// One column's most recent measurement.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct TerrainCell {
+    /// Surface y (Vello y-down: **larger = lower**). Meaningful only when
+    /// `state == Solid`.
+    pub y: f32,
+    /// Ticks since the sample was taken (`0` = the tick it arrived).
+    pub age: u8,
+    /// What the sample was.
+    pub state: CellState,
+}
+
+impl TerrainCell {
+    /// A fresh solid sample.
+    #[inline]
+    pub fn solid(y: f32) -> Self {
+        Self {
+            y,
+            age: 0,
+            state: CellState::Solid,
+        }
+    }
+
+    /// A fresh miss.
+    #[inline]
+    pub fn miss() -> Self {
+        Self {
+            y: 0.0,
+            age: 0,
+            state: CellState::Miss,
+        }
+    }
+
+    /// The surface, if this column has a usable one.
+    #[inline]
+    pub fn surface(self) -> Option<f32> {
+        self.state.is_solid().then_some(self.y)
+    }
+
+    /// True when this column needs a trace: it has never been sampled, or its
+    /// sample aged out ([`GRID_HOLD_TICKS`]). A fresh sample never re-probes.
+    #[inline]
+    pub fn wants_probe(self) -> bool {
+        self.state == CellState::Unknown
+    }
+}
+
+// ---------------------------------------------------------------------------
+// One scored cell (two traces)
+// ---------------------------------------------------------------------------
+
+/// One scored interval `[k·SPACING, (k+1)·SPACING)` and the two traces that
+/// bound it. The scoring pass will rank these; this type only answers "what
+/// ground does this interval offer".
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Cell {
+    /// World cell index.
+    pub k: i32,
+    /// Trace at the cell's left edge.
+    pub lo: TerrainCell,
+    /// Trace at the cell's right edge.
+    pub hi: TerrainCell,
+}
+
+impl Cell {
+    /// World x of the cell's left edge.
+    #[inline]
+    pub fn x_lo(&self) -> f32 {
+        TerrainGrid::column_x(self.k)
+    }
+
+    /// World x of the cell's right edge.
+    #[inline]
+    pub fn x_hi(&self) -> f32 {
+        TerrainGrid::column_x(self.k + 1)
+    }
+
+    /// World x of the cell centre — the natural foot-aim x for this cell.
+    #[inline]
+    pub fn x_mid(&self) -> f32 {
+        0.5 * (self.x_lo() + self.x_hi())
+    }
+
+    /// Mean surface of the two bounding traces, if both are solid.
+    #[inline]
+    pub fn surface(&self) -> Option<f32> {
+        match (self.lo.surface(), self.hi.surface()) {
+            (Some(a), Some(b)) => Some(0.5 * (a + b)),
+            _ => None,
+        }
+    }
+
+    /// Signed slope across the cell, px (Vello y-down): `0` on a flat tread,
+    /// `+` when the right edge is **lower**, `−` when the right edge is
+    /// **higher** (a step up in the travel direction).
+    #[inline]
+    pub fn slope(&self) -> Option<f32> {
+        match (self.lo.surface(), self.hi.surface()) {
+            (Some(a), Some(b)) => Some(b - a),
+            _ => None,
+        }
+    }
+
+    /// True when both traces are solid and agree within `eps` px — a tread.
+    #[inline]
+    pub fn is_flat(&self, eps: f32) -> bool {
+        matches!(self.slope(), Some(s) if s.abs() <= eps)
+    }
+
+    /// The usable surface of a flat cell; `None` for a riser, a miss, or an
+    /// unknown edge.
+    #[inline]
+    pub fn ground(&self, eps: f32) -> Option<f32> {
+        if self.is_flat(eps) {
+            self.surface()
+        } else {
+            None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The window
+// ---------------------------------------------------------------------------
+
+/// A world-aligned height grid viewed through a [`GRID_CELLS`]-cell window on
+/// the hip, sampled by [`GRID_TRACES`] traces.
+///
+/// `Copy` by design: it is meant to ride in `observe::Fiction` as measured
+/// input, so the controller never has to reach for a resource (Law 2), and
+/// telemetry can snapshot it for free.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TerrainGrid {
+    /// Grid index of the cell containing the hip: `floor(hip_x / SPACING)`.
+    pub anchor: i32,
+    /// The window's traces, `traces[i]` is the column at
+    /// `(anchor − GRID_BEHIND + i) · SPACING`.
+    pub traces: [TerrainCell; GRID_TRACES],
+}
+
+impl Default for TerrainGrid {
+    fn default() -> Self {
+        Self {
+            anchor: 0,
+            traces: [TerrainCell::default(); GRID_TRACES],
+        }
+    }
+}
+
+impl TerrainGrid {
+    /// A grid centred on `hip_x`, every trace unknown.
+    pub fn new(hip_x: f32) -> Self {
+        Self {
+            anchor: Self::anchor_of(hip_x),
+            traces: [TerrainCell::default(); GRID_TRACES],
+        }
+    }
+
+    // ---- index arithmetic -------------------------------------------------
+
+    /// The world cell containing `x` (`floor`: cells are half-open intervals,
+    /// so a boundary belongs to the cell on its right).
+    #[inline]
+    pub fn anchor_of(x: f32) -> i32 {
+        (x / GRID_SPACING).floor() as i32
+    }
+
+    /// World x of the trace column for grid index `k`.
+    #[inline]
+    pub fn column_x(k: i32) -> f32 {
+        k as f32 * GRID_SPACING
+    }
+
+    /// Grid index of the trace held in window slot `i`.
+    #[inline]
+    pub fn trace_index(&self, i: usize) -> i32 {
+        self.anchor - GRID_BEHIND as i32 + i as i32
+    }
+
+    /// Window slot holding the trace at grid index `k`, if inside the window.
+    #[inline]
+    pub fn slot_of(&self, k: i32) -> Option<usize> {
+        let i = k - self.trace_index(0);
+        (0..GRID_TRACES as i32).contains(&i).then_some(i as usize)
+    }
+
+    /// Window slot holding the left trace of cell `c`, if the cell is inside the
+    /// window. The cell's right trace is the next slot.
+    #[inline]
+    pub fn cell_slot(&self, c: i32) -> Option<usize> {
+        let i = c - self.trace_index(0);
+        (0..GRID_CELLS as i32).contains(&i).then_some(i as usize)
+    }
+
+    /// Window slot of the hip's cell (always present).
+    #[inline]
+    pub fn hip_cell_slot(&self) -> usize {
+        GRID_BEHIND
+    }
+
+    // ---- reads ------------------------------------------------------------
+
+    /// The trace at grid index `k`.
+    #[inline]
+    pub fn trace(&self, k: i32) -> Option<TerrainCell> {
+        self.slot_of(k).map(|i| self.traces[i])
+    }
+
+    /// The surface at grid index `k`, if that column is solid.
+    #[inline]
+    pub fn surface(&self, k: i32) -> Option<f32> {
+        self.trace(k).and_then(TerrainCell::surface)
+    }
+
+    /// The surface of the column nearest to `x` — the natural "ground at this
+    /// aim" query. Snapping (rather than interpolating) keeps a riser a riser:
+    /// a query between two different heights resolves to the nearer one.
+    pub fn surface_near(&self, x: f32) -> Option<f32> {
+        let k = (x / GRID_SPACING).round() as i32;
+        self.surface(k)
+    }
+
+    /// The scored cell at grid index `c`, with both bounding traces.
+    pub fn cell(&self, c: i32) -> Option<Cell> {
+        let i = self.cell_slot(c)?;
+        Some(Cell {
+            k: c,
+            lo: self.traces[i],
+            hi: self.traces[i + 1],
+        })
+    }
+
+    /// The cell containing `x`.
+    pub fn cell_at(&self, x: f32) -> Option<Cell> {
+        self.cell(Self::anchor_of(x))
+    }
+
+    /// Every cell in the window, left to right — the scoring pass's input:
+    /// `GRID_CELLS` items from the farthest-behind to the farthest-ahead.
+    pub fn cells(&self) -> impl Iterator<Item = Cell> + '_ {
+        (0..GRID_CELLS).map(move |i| {
+            self.cell(self.trace_index(0) + i as i32)
+                .expect("in window")
+        })
+    }
+
+    /// The highest (smallest y) surface among solid traces in `[lo_x, hi_x]` —
+    /// the clearance reference for a swing arc.
+    pub fn max_ground_between(&self, lo_x: f32, hi_x: f32) -> Option<f32> {
+        let (lo_x, hi_x) = if lo_x <= hi_x {
+            (lo_x, hi_x)
+        } else {
+            (hi_x, lo_x)
+        };
+        let mut best: Option<f32> = None;
+        for i in 0..GRID_TRACES {
+            let Some(y) = self.traces[i].surface() else {
+                continue;
+            };
+            let x = Self::column_x(self.trace_index(i));
+            if x >= lo_x && x <= hi_x && best.map_or(true, |b| y < b) {
+                best = Some(y);
+            }
+        }
+        best
+    }
+
+    /// True when every trace in the window has a sample (of any kind).
+    pub fn is_complete(&self) -> bool {
+        self.traces.iter().all(|t| t.state != CellState::Unknown)
+    }
+
+    // ---- writes -----------------------------------------------------------
+
+    /// Stamp one trace result. `x` is the column the ray was cast at; it snaps
+    /// to the nearest column, and a sample whose column is outside the window
+    /// (the hip moved between emit and read) is dropped.
+    ///
+    /// Returns whether the sample was stored.
+    pub fn sample(&mut self, x: f32, y: Option<f32>) -> bool {
+        let k = (x / GRID_SPACING).round() as i32;
+        let Some(i) = self.slot_of(k) else {
+            return false;
+        };
+        self.traces[i] = match y {
+            Some(y) if y.is_finite() => TerrainCell::solid(y),
+            _ => TerrainCell::miss(),
+        };
+        true
+    }
+
+    /// Slide the window onto `hip_x` and age every sample by one tick. Call
+    /// **once per fixed tick**, before [`Self::next_probe`].
+    ///
+    /// The slide is a world-preserving memmove: a column that stays inside the
+    /// window keeps its sample (and its world x, because the index is unchanged).
+    /// A jump larger than the whole window (a teleport) clears everything.
+    pub fn maintain(&mut self, hip_x: f32) {
+        let new_anchor = Self::anchor_of(hip_x);
+        let d = (new_anchor - self.anchor).clamp(-(GRID_TRACES as i32), GRID_TRACES as i32);
+        if d != 0 {
+            let n = d.unsigned_abs() as usize;
+            if n >= GRID_TRACES {
+                self.traces = [TerrainCell::default(); GRID_TRACES];
+            } else if d > 0 {
+                // Hip moved forward: the window gains columns at the front.
+                self.traces.copy_within(n..GRID_TRACES, 0);
+                for t in &mut self.traces[GRID_TRACES - n..] {
+                    *t = TerrainCell::default();
+                }
+            } else {
+                // Hip moved backward: the window gains columns at the back.
+                self.traces.copy_within(0..GRID_TRACES - n, n);
+                for t in &mut self.traces[..n] {
+                    *t = TerrainCell::default();
+                }
+            }
+            self.anchor = new_anchor;
+        }
+
+        for t in &mut self.traces {
+            if t.state == CellState::Unknown {
+                continue;
+            }
+            t.age = t.age.saturating_add(1);
+            if t.age >= GRID_HOLD_TICKS {
+                *t = TerrainCell::default();
+            }
+        }
+    }
+
+    /// The one x worth tracing this tick, or `None` when **nothing is missing**.
+    ///
+    /// A trace is cast only for a column whose sample is absent or retired
+    /// ([`TerrainCell::wants_probe`]); the nearest such column wins, with a
+    /// column ahead of the hip beating one behind it at equal distance. So the
+    /// sampler is demand-driven: a burst of ≤ 14 rays when the window is first
+    /// exposed (or after a teleport), silence while every sample is fresh, and
+    /// another burst when the oldest samples retire at [`GRID_HOLD_TICKS`].
+    pub fn next_probe(&self, hip_x: f32) -> Option<f32> {
+        let mut best: Option<(u8, f32, f32)> = None; // (behind-rank, dist, x)
+        for i in 0..GRID_TRACES {
+            if !self.traces[i].wants_probe() {
+                continue;
+            }
+            let x = Self::column_x(self.trace_index(i));
+            let behind = if x + 1e-3 < hip_x { 1u8 } else { 0u8 };
+            let dist = (x - hip_x).abs();
+            let better = match best {
+                None => true,
+                Some((rank, best_dist, _)) => behind < rank || (behind == rank && dist < best_dist),
+            };
+            if better {
+                best = Some((behind, dist, x));
+            }
+        }
+        best.map(|(_, _, x)| x)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Ground at `x`, for a synthetic flat world at `y`.
+    fn fill_flat(g: &mut TerrainGrid, y: f32) {
+        for i in 0..GRID_TRACES {
+            let x = TerrainGrid::column_x(g.trace_index(i));
+            g.sample(x, Some(y));
+        }
+    }
+
+    #[test]
+    fn the_window_is_13_cells_bounded_by_14_traces() {
+        assert_eq!(GRID_CELLS, 13);
+        assert_eq!(GRID_TRACES, 14);
+        assert_eq!(GRID_TRACES, GRID_CELLS + 1);
+    }
+
+    #[test]
+    fn cells_are_half_open_intervals_and_hold_the_hip() {
+        // x = 7.0 ⇒ anchor cell 1 ([5, 10)), trace window −5 … 8 (14 columns).
+        let g = TerrainGrid::new(7.0);
+        assert_eq!(g.anchor, 1);
+        assert_eq!(g.trace_index(0), 1 - GRID_BEHIND as i32);
+        assert_eq!(
+            TerrainGrid::column_x(g.trace_index(0)),
+            (1 - GRID_BEHIND as i32) as f32 * GRID_SPACING
+        );
+        let hip_cell = g.cell(g.anchor).expect("the hip's cell is in the window");
+        assert_eq!(hip_cell.x_lo(), 5.0);
+        assert_eq!(hip_cell.x_hi(), 10.0);
+        assert!((5.0..10.0).contains(&7.0));
+        // A boundary belongs to the cell on its right.
+        assert_eq!(TerrainGrid::anchor_of(10.0), 2);
+        assert_eq!(TerrainGrid::anchor_of(-2.0), -1);
+    }
+
+    #[test]
+    fn the_window_covers_six_cells_each_side_plus_the_hip_cell() {
+        let g = TerrainGrid::new(0.0);
+        let first = g.cells().next().unwrap();
+        let last = g.cells().last().unwrap();
+        assert_eq!(g.cells().count(), GRID_CELLS);
+        assert_eq!(first.k, g.anchor - GRID_BEHIND as i32);
+        assert_eq!(last.k, g.anchor + GRID_AHEAD as i32);
+    }
+
+    #[test]
+    fn a_sample_lands_on_the_column_it_was_cast_at() {
+        let mut g = TerrainGrid::new(0.0);
+        assert!(g.sample(5.0, Some(312.0)));
+        assert_eq!(g.surface(1), Some(312.0));
+        assert_eq!(g.surface_near(5.4), Some(312.0));
+        assert_eq!(
+            g.surface_near(7.6),
+            None,
+            "a query nearer column 2 (x = 10) does not read column 1"
+        );
+        // A miss is a fact, not an absence.
+        assert!(g.sample(-10.0, None));
+        assert_eq!(g.trace(-2).unwrap().state, CellState::Miss);
+    }
+
+    #[test]
+    fn a_sample_outside_the_window_is_dropped() {
+        let mut g = TerrainGrid::new(0.0);
+        assert!(!g.sample(500.0, Some(312.0)));
+    }
+
+    #[test]
+    fn sliding_the_window_preserves_world_data() {
+        let mut g = TerrainGrid::new(0.0);
+        fill_flat(&mut g, 312.0);
+        // Mark one column so the slide can be followed.
+        assert!(g.sample(10.0, Some(300.0)));
+        let k = 2;
+
+        g.maintain(5.0); // hip enters cell 1: the window slides one column
+        assert_eq!(g.anchor, 1);
+        assert_eq!(
+            g.surface(k),
+            Some(300.0),
+            "the column keeps its value and its world index"
+        );
+        assert_eq!(
+            g.surface_near(10.0),
+            Some(300.0),
+            "world alignment preserved"
+        );
+        // The newly exposed far-end column is unknown.
+        let far = g.trace_index(GRID_TRACES - 1);
+        assert_eq!(g.trace(far).unwrap().state, CellState::Unknown);
+    }
+
+    #[test]
+    fn ageing_retires_a_sample_only_after_the_hold() {
+        let mut g = TerrainGrid::new(0.0);
+        fill_flat(&mut g, 312.0);
+        for _ in 0..GRID_HOLD_TICKS - 1 {
+            g.maintain(0.0);
+        }
+        assert_eq!(g.trace(0).unwrap().surface(), Some(312.0));
+        assert!(
+            !g.trace(0).unwrap().wants_probe(),
+            "a fresh sample is not re-probed"
+        );
+        // The hold expires: the column is *missing* again, not refreshed on a timer.
+        g.maintain(0.0);
+        assert_eq!(g.trace(0).unwrap().state, CellState::Unknown);
+        assert!(g.trace(0).unwrap().wants_probe());
+    }
+
+    #[test]
+    fn a_teleport_clears_the_window() {
+        let mut g = TerrainGrid::new(0.0);
+        fill_flat(&mut g, 312.0);
+        g.maintain(1000.0);
+        assert_eq!(g.anchor, TerrainGrid::anchor_of(1000.0));
+        assert!(!g.traces.iter().any(|t| t.state != CellState::Unknown));
+    }
+
+    #[test]
+    fn probing_fills_the_window_then_refreshes_the_oldest() {
+        let mut g = TerrainGrid::new(0.0);
+        let mut seen = 0;
+        // 14 ticks of one-ray-per-tick fill the whole window.
+        for _ in 0..GRID_TRACES {
+            let Some(x) = g.next_probe(0.0) else { break };
+            assert!(g.sample(x, Some(312.0)));
+            seen += 1;
+        }
+        assert_eq!(seen, GRID_TRACES);
+        assert!(g.is_complete());
+        // Fresh columns are not re-probed.
+        assert_eq!(g.next_probe(0.0), None);
+        // Nothing is missing, so nothing is traced until the samples retire.
+        for _ in 0..GRID_HOLD_TICKS {
+            g.maintain(0.0);
+        }
+        assert!(
+            g.next_probe(0.0).is_some(),
+            "retired samples make columns missing again (demand-driven refresh)"
+        );
+    }
+
+    #[test]
+    fn probing_prefers_ahead_of_the_hip() {
+        let mut g = TerrainGrid::new(0.0);
+        // Sample only the column exactly at the hip: the next offer must be a
+        // column ahead (the behind side loses the distance tie on purpose).
+        assert!(g.sample(0.0, Some(312.0)));
+        let x = g.next_probe(0.0).expect("the window is not full yet");
+        assert_eq!(x, 5.0, "the nearest un-sampled column ahead is offered");
+    }
+
+    #[test]
+    fn a_cell_is_a_tread_only_when_its_two_traces_agree() {
+        let mut g = TerrainGrid::new(0.0);
+        // A 20 px step between column 1 (x = 5) and column 2 (x = 10):
+        // lower ground (y = 312) to the left, tread (y = 292) to the right.
+        for i in 0..GRID_TRACES {
+            let x = TerrainGrid::column_x(g.trace_index(i));
+            g.sample(x, Some(if x < 10.0 { 312.0 } else { 292.0 }));
+        }
+        let riser = g.cell(1).expect("cell [5,10) spans the step");
+        assert!(!riser.is_flat(1.0));
+        assert_eq!(riser.ground(1.0), None);
+        assert_eq!(riser.slope(), Some(-20.0), "right edge is higher");
+        let tread = g.cell(3).expect("cell [15,20) is on the upper tread");
+        assert!(tread.is_flat(1.0));
+        assert_eq!(tread.ground(1.0), Some(292.0));
+    }
+
+    #[test]
+    fn max_ground_between_returns_the_highest_surface_in_the_span() {
+        let mut g = TerrainGrid::new(0.0);
+        for i in 0..GRID_TRACES {
+            let x = TerrainGrid::column_x(g.trace_index(i));
+            // 292 on the far side of the step, 312 elsewhere.
+            g.sample(x, Some(if x > 15.0 { 292.0 } else { 312.0 }));
+        }
+        assert_eq!(g.max_ground_between(-10.0, 20.0), Some(292.0));
+        assert_eq!(g.max_ground_between(-10.0, 10.0), Some(312.0));
+        assert_eq!(g.max_ground_between(100.0, 120.0), None);
+    }
+}

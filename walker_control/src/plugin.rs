@@ -52,7 +52,9 @@ use crate::emit::LegHandles;
 use crate::observe::ObserveHandles;
 use crate::script::ScriptTrack;
 use crate::telemetry::legacy_header;
-use crate::walker::{actuate_stage, control_stage, observe_stage, Walker, WalkerConfig};
+use crate::walker::{
+    actuate_stage, control_stage, observe_stage, probe_stage, Walker, WalkerConfig,
+};
 
 /// Spawn-time payload for one character. Trigger it on the character root.
 ///
@@ -225,11 +227,14 @@ pub fn intent_system(
     }
 }
 
-/// Observe stage for every walker.
+/// Observe stage for every walker. Also folds last tick's terrain probe into the
+/// walker's grid (one tick of latency by construction — see
+/// `TerrainGrid::next_probe` / `probe_stage`).
 #[allow(clippy::too_many_arguments)]
 pub fn observe_system(
     time: Res<Time<Fixed>>,
     batch: Option<Res<CollisionEventBatch>>,
+    rays: Option<Res<bevy_vello::collision::RayTraceBatch>>,
     particles: Query<&VelloParticle>,
     colliders: Query<&VelloCollider>,
     mut walkers: Query<(Entity, &mut Walker, &WalkerRig)>,
@@ -243,6 +248,7 @@ pub fn observe_system(
             &particles,
             &colliders,
             batch.as_deref(),
+            rays.as_deref(),
             dt,
         );
     }
@@ -373,7 +379,13 @@ impl Plugin for WalkerControlPlugin {
                     )
                         .chain()
                         .in_set(WalkerControlSet::Input),
-                    observe_system.in_set(WalkerControlSet::Observe),
+                    // Observe folds last tick's probe answer into the grid;
+                    // `probe_stage` then asks the grid for the one column worth
+                    // tracing NOW and emits it, so the ray is collected and run
+                    // by this same fixed tick's `run_gpu_raytrace`.
+                    (observe_system, probe_stage)
+                        .chain()
+                        .in_set(WalkerControlSet::Observe),
                     control_system.in_set(WalkerControlSet::Control),
                     (actuate_system, jump_guard_system)
                         .chain()

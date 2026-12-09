@@ -34,6 +34,8 @@
 
 use glam::Vec2;
 
+use crate::terrain_grid::TerrainGrid;
+
 // ---------------------------------------------------------------------------
 // The fiction: what observe submits to control
 // ---------------------------------------------------------------------------
@@ -92,6 +94,11 @@ pub struct Fiction {
     /// "lift first, then move" gate reads this — a stroked armed foot drags the
     /// body backward (measured on the second hop).
     pub feet_guarded: [bool; 2],
+    /// World-aligned terrain height grid, centred on the hip
+    /// ([`crate::terrain_grid`]). Filled one traced column at a time by the
+    /// adapter; **all-unknown** until the first sample arrives, which is the
+    /// "no terrain information ⇒ today's flat-floor behaviour" state.
+    pub terrain: TerrainGrid,
 }
 
 impl Default for Fiction {
@@ -110,6 +117,7 @@ impl Default for Fiction {
             grounded: false,
             body_contact: false,
             feet_guarded: [false; 2],
+            terrain: TerrainGrid::default(),
         }
     }
 }
@@ -385,6 +393,11 @@ pub struct Observer {
     /// Pre-filter reads of the most recent tick, for the reality telemetry
     /// columns (plan §3b): the CSV must show what the filter smoothed.
     pub raw: RawReality,
+    /// The world-aligned terrain grid, maintained once per tick
+    /// ([`TerrainGrid::maintain`]) and stamped with whatever the adapter traced
+    /// ([`Self::sample_terrain`]). Lives here rather than only in the fiction
+    /// because it is *state across ticks* — the fiction is its snapshot.
+    pub terrain: TerrainGrid,
 }
 
 /// The unfiltered signal behind the current [`Fiction`]. Telemetry only;
@@ -415,6 +428,12 @@ impl Observer {
     /// sample so boot transients cannot smear into the fiction.
     pub fn observe(&mut self, s: &RealitySample, cfg: &ObserveConfig) -> Fiction {
         let alpha = ema_alpha(s.dt, cfg.tau);
+
+        // The terrain window rides the hip: slide it onto this tick's cell and
+        // age its samples. Done here (once per tick) so every consumer sees a
+        // grid that is aligned to the same hip position as the rest of the
+        // fiction.
+        self.terrain.maintain(s.hip.pos.x);
 
         // --- attitude: raw θ, finite-differenced + EMA'd rate ---
         let theta = attitude_pitch(s.hip.pos, s.hip.waist);
@@ -514,9 +533,24 @@ impl Observer {
             grounded,
             body_contact: s.body_contact,
             feet_guarded: [s.feet[0].guarded, s.feet[1].guarded],
+            terrain: self.terrain,
         };
         self.fiction = fiction;
         fiction
+    }
+
+    /// Stamp one traced column into the grid and re-expose it through the
+    /// current fiction snapshot. Called by the adapter with the answer to a
+    /// previous tick's probe (one tick of latency by construction).
+    pub fn sample_terrain(&mut self, x: f32, y: Option<f32>) -> bool {
+        let stored = self.terrain.sample(x, y);
+        self.fiction.terrain = self.terrain;
+        stored
+    }
+
+    /// The grid itself (state across ticks, not the snapshot).
+    pub fn terrain(&self) -> &TerrainGrid {
+        &self.terrain
     }
 
     /// Debounced per-foot support state (telemetry; the fiction exposes only
@@ -545,20 +579,52 @@ pub struct ObserveHandles {
     pub foot_colliders: [bevy::prelude::Entity; 2],
 }
 
-/// One observe tick end-to-end: gather from the ECS, filter, submit fiction.
+/// One observe tick end-to-end: gather from the ECS, filter, submit fiction,
+/// and stamp the answer to last tick's terrain probe.
+#[allow(clippy::too_many_arguments)]
 pub fn observe_tick(
     handles: &ObserveHandles,
     character: bevy::prelude::Entity,
     p_q: &bevy::prelude::Query<&bevy_vello::integrations::physics::VelloParticle>,
     colliders: &bevy::prelude::Query<&bevy_vello::VelloCollider>,
     batch: Option<&bevy_vello::collision::CollisionEventBatch>,
+    rays: Option<&bevy_vello::collision::RayTraceBatch>,
     observer: &mut Observer,
     cfg: &ObserveConfig,
     dt: f32,
 ) -> Fiction {
     let mut owned = sample(handles, character, p_q, colliders, batch);
     owned.dt = dt;
-    observer.observe(&owned.as_sample(), cfg)
+    // `observe` slides the terrain window onto this tick's hip cell and ages it.
+    observer.observe(&owned.as_sample(), cfg);
+    // The probe was cast last tick; stamp it AFTER the slide so it lands in the
+    // window the hip is in now (the sample is a world fact, the slot is not).
+    if let Some((x, y)) = rays.and_then(|b| probe_result(b, character)) {
+        observer.sample_terrain(x, y);
+    }
+    observer.fiction
+}
+
+/// The terrain probe this walker cast **last tick**: the column x it was cast
+/// at, and the surface the ray found (`None` = the ray hit nothing).
+/// `None` overall means no ray came back (a dropped/late batch entry).
+///
+/// Conversion: the raytrace works in **bevy space (y-up, scaled)**, so the hit
+/// point is un-scaled exactly as `redistribute_raytrace_results` does, then
+/// y-flipped back into the Vello frame the grid lives in.
+pub fn probe_result(
+    batch: &bevy_vello::collision::RayTraceBatch,
+    character: bevy::prelude::Entity,
+) -> Option<(f32, Option<f32>)> {
+    let entry = batch
+        .entries
+        .iter()
+        .find(|e| e.command.source_entity == character)?;
+    let x = entry.command.origin.x; // bevy x == vello x
+    let scale = 1.0 / bevy_vello::collision::VELLO_COLLISION_WORLD_RATIO;
+    // bevy hit y = -point_y·scale ⇒ vello y = +point_y·scale.
+    let y = entry.hit_entity.map(|_| entry.result.point_y * scale);
+    Some((x, y))
 }
 
 /// Gather one tick into the owned sample: read every character particle
@@ -807,6 +873,7 @@ mod tests {
             grounded: false,
             body_contact: false,
             feet_guarded: [false; 2],
+            ..Fiction::default()
         };
         // Ripple: alternating 400 / 200 → true average 300.
         for i in 0..90 {

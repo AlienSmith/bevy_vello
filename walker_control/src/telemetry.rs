@@ -547,6 +547,7 @@ mod tests {
             grounded,
             body_contact: false,
             feet_guarded: [false; 2],
+            ..Fiction::default()
         }
     }
 

@@ -17,4 +17,5 @@ pub mod observe;
 pub mod plugin;
 pub mod script;
 pub mod telemetry;
+pub mod terrain_grid;
 pub mod walker;

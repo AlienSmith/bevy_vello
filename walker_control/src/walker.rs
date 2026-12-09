@@ -26,8 +26,9 @@
 //! `game_lib → walker_control` a one-way dependency.
 
 use bevy::prelude::*;
+use bevy_vello::collision::VelloRayTraceCommand;
 use bevy_vello::integrations::physics::{
-    CharacterPivotImpulseEvent, VelloConstraintWorld, VelloParticle,
+    CharacterPivotImpulseEvent, VelloCharacterPhysicsRoot, VelloConstraintWorld, VelloParticle,
 };
 use walker_math::LowerBodyConfig;
 
@@ -160,6 +161,7 @@ pub fn set_command(w: &mut Walker, dir: Vec2, speed: f32, boost: bool) {
 /// physics world. It opens the tick first, clearing the blocks the other stages
 /// are about to fill — so a stalled stage reports zeros, never last tick's
 /// values.
+#[allow(clippy::too_many_arguments)]
 pub fn observe_stage(
     w: &mut Walker,
     handles: &crate::observe::ObserveHandles,
@@ -167,6 +169,7 @@ pub fn observe_stage(
     p_q: &Query<&VelloParticle>,
     colliders: &Query<&bevy_vello::VelloCollider>,
     batch: Option<&bevy_vello::collision::CollisionEventBatch>,
+    rays: Option<&bevy_vello::collision::RayTraceBatch>,
     dt: f32,
 ) {
     w.telemetry.begin_tick();
@@ -176,11 +179,56 @@ pub fn observe_stage(
         p_q,
         colliders,
         batch,
+        rays,
         &mut w.observer,
         &w.config.observe,
         dt,
     );
     w.telemetry.write_reality(&w.observer);
+}
+
+/// **Terrain probe stage** — cast the one line trace the grid is missing.
+///
+/// Runs right after [`observe_stage`] (which folded last tick's answer into the
+/// grid and slid the window onto this tick's hip cell) and *before*
+/// `collect_raytrace_commands`, so the ray is traced by this same fixed tick's
+/// `run_gpu_raytrace` and read back at the start of the next one.
+///
+/// Cost is **demand-driven**: [`TerrainGrid::next_probe`] returns `None` while
+/// every column in the window is fresh, so a walking character emits a burst of
+/// 14 rays as the window fills (and again each time the samples age out) and
+/// nothing at all in between — no ray per frame when there is nothing to learn.
+pub fn probe_stage(
+    mut rays: EventWriter<VelloRayTraceCommand>,
+    roots: Query<&VelloCharacterPhysicsRoot>,
+    walkers: Query<(Entity, &Walker)>,
+) {
+    for (entity, w) in walkers.iter() {
+        let hip = w.observer.fiction.hip;
+        let Some(x) = w.observer.terrain.next_probe(hip.x) else {
+            continue;
+        };
+        // Ray span from the leg's own reach: far enough above the hip to see a
+        // step-up before the foot arrives, far enough below to see a drop.
+        let reach = (w.config.lower.thigh_len + w.config.lower.calf_len).max(1.0);
+        let rise = reach * crate::terrain_grid::PROBE_RISE_FRAC;
+        let drop = reach * crate::terrain_grid::PROBE_DROP_FRAC;
+        // Bevy world space is y-up; the grid is Vello y-down. Same flip as the
+        // joint guard's rays (`origin: -y`, `direction: -y`).
+        let origin = Vec2::new(x, -(hip.y - rise));
+        let ignore = roots
+            .get(entity)
+            .ok()
+            .map(|r| r.collision_group)
+            .filter(|g| *g != 0);
+        rays.write(VelloRayTraceCommand {
+            source_entity: entity,
+            origin,
+            direction: Vec2::new(0.0, -1.0),
+            max_distance: rise + drop,
+            ignore_collision_group: ignore,
+        });
+    }
 }
 
 /// Control stage (runs after observe, before actuate): decide the mode, swap
@@ -456,6 +504,7 @@ mod tests {
             grounded: true,
             body_contact: false,
             feet_guarded: [false; 2],
+            ..Fiction::default()
         }
     }
 
