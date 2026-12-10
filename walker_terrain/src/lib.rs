@@ -18,10 +18,11 @@
 //! # The source trait
 //!
 //! The packer never knows how heights are made. It samples a
-//! [`HeightMapSource`] and applies a [`PackPolicy`]; FBM is just the first impl
-//! ([`FbmHeightMap`]). A flat source, an authored piecewise source, and a dense
-//! sampled source are the others, mostly so the audits can be tested without a
-//! noise seed.
+//! [`HeightMapSource`] and applies a [`PackPolicy`]; FBM is just one impl
+//! ([`FbmHeightMap`]). A flat source, an authored piecewise source
+//! ([`PieceHeightMap`]), and a single triangular ramp ([`RampHeightMap`]) are the
+//! others — the ramp is what the QA `MAP=ramp` level spawns through the same
+//! pipeline, so an authored surface and noise terrain cannot drift apart.
 //!
 //! # Frame
 //!
@@ -35,9 +36,11 @@ use serde::{Deserialize, Serialize};
 
 pub mod fbm;
 pub mod flat;
+pub mod ramp;
 
 pub use fbm::{FbmHeightMap, NoiseKind};
 pub use flat::{FlatHeightMap, PieceHeightMap};
+pub use ramp::RampHeightMap;
 
 /// Current blob-file version (`TerrainBlobs::version`).
 pub const BLOB_VERSION: u32 = 1;
@@ -121,9 +124,13 @@ impl TerrainBlob {
 
     /// The local-frame collider geometry derived from `top`.
     ///
-    /// Local frame matches the QA maps' convention: local `y` is bevy y-up
-    /// (`cy - y_physics`), the path is the closed band below `top`, and the
-    /// returned translation is `(cx, -cy)` for the entity transform.
+    /// The path is authored in **vello y-down** (`x - cx`, `y - cy`): that one
+    /// frame is what the collider/raytrace shape and the painted scene both use,
+    /// since `mat4_to_affine` negates only the translation `y`. With
+    /// `translation = (cx, -cy)` a local vertex lands at its physics coordinate.
+    /// The band winds **counter-clockwise as drawn** (positive shoelace with y
+    /// pointing down). [`BlobGeometry::bbox`] stays in the Bevy y-up frame
+    /// (`cy - y`), because the broad phase adds the entity translation to it.
     pub fn geometry(&self, half_t: f32) -> BlobGeometry {
         let half_t = half_t.max(0.0);
         let min_x = self.top.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
@@ -140,16 +147,16 @@ impl TerrainBlob {
             .fold(f32::NEG_INFINITY, f32::max);
         let cx = 0.5 * (min_x + max_x);
         let cy = 0.5 * (min_y + max_y);
-        let to_local = |p: [f32; 2]| Point::new((p[0] - cx) as f64, (cy - p[1]) as f64);
+        let to_local = |p: [f32; 2]| Point::new((p[0] - cx) as f64, (p[1] - cy) as f64);
 
         let top: Vec<Point> = self.top.iter().map(|p| to_local(*p)).collect();
         let mut path = BezPath::new();
         if top.len() >= 2 {
             let mid = |a: Point, b: Point| Point::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
-            let last = top[top.len() - 1];
             let first = top[0];
-            // The band is emitted **CCW in the y-up local frame**, and the flat
-            // bottom is at `max(top) + half_t` — two separate traps:
+            let last = top[top.len() - 1];
+            // The band is emitted **CCW in the y-down frame** and the flat bottom
+            // is at `max(top) + half_t` — two separate traps:
             //
             // 1. `path_to_ccw_quad_path` decides orientation from only its last
             //    two segments and reverses the path when their cross product is
@@ -157,20 +164,19 @@ impl TerrainBlob {
             //    negative cross, got reversed, and the reversal re-traced the
             //    wall — the collider the raytrace then saw had a flat top at the
             //    blob's *minimum* surface. Emitting CCW with a horizontal last
-            //    segment keeps that heuristic a no-op.
+            //    segment (the flat bottom) keeps that heuristic a no-op; the
+            //    closing wall back up to the first sample is vertical.
             // 2. The bottom must be flat: the surface can vary by more than
             //    `half_t` across a blob, so end-offset bottom points make a
             //    chord that crosses the wavy top (a self-intersecting path whose
             //    bottom chord the probes hit).
-            let bottom = (cy - max_y) as f64;
-            path.move_to(Point::new(first.x, bottom));
-            path.line_to(Point::new(last.x, bottom));
-            path.line_to(last);
-            path.line_to(mid(last, top[top.len() - 2]));
-            for i in (1..top.len() - 1).rev() {
-                path.quad_to(top[i], mid(top[i], top[i - 1]));
+            let bottom = (max_y - cy) as f64;
+            path.move_to(first);
+            for i in 1..top.len() - 1 {
+                path.quad_to(top[i], mid(top[i], top[i + 1]));
             }
-            path.line_to(first);
+            path.line_to(last);
+            path.line_to(Point::new(last.x, bottom));
             path.line_to(Point::new(first.x, bottom));
             path.close_path();
         }
@@ -192,9 +198,9 @@ impl TerrainBlob {
 /// Derived local geometry for one blob (see [`TerrainBlob::geometry`]).
 #[derive(Debug, Clone)]
 pub struct BlobGeometry {
-    /// Closed quad-Bezier band in the local frame.
+    /// Closed quad-Bezier band in vello's y-down local frame, CCW as drawn.
     pub path: BezPath,
-    /// Local bbox for the broad phase.
+    /// Local bbox for the broad phase, in the Bevy y-up frame.
     pub bbox: Rect,
     /// Entity translation `(x, y)` in bevy world space.
     pub translation: (f32, f32),
@@ -602,8 +608,8 @@ mod tests {
                     if lx >= x0 - 1e-9 && lx <= x1 + 1e-9 && (x1 - x0) > 1e-9 {
                         let t = (lx - x0) / (x1 - x0);
                         let ly = a.y + (b.y - a.y) * t;
-                        // World y = cy - ly, and translation.y = -cy.
-                        let wy = -(g.translation.1 as f64) - ly;
+                        // Local frame is vello y-down, translation.y = -cy.
+                        let wy = -(g.translation.1 as f64) + ly;
                         hit = Some(hit.map_or(wy as f32, |h: f32| h.min(wy as f32)));
                     }
                 }
@@ -855,9 +861,9 @@ mod tests {
 
         // The bbox covers the whole band, and the flat bottom is strictly
         // below every top sample (that is what keeps the polygon simple).
+        // `bbox` is the Bevy y-up box (`cy - y`) the broad phase consumes.
         let bottom = geo.bbox.y0;
         for p in &blob.top {
-            // Local frame is (x - cx, cy - y), and translation = (cx, -cy).
             let lx = (p[0] - geo.translation.0) as f64;
             let ly = -(geo.translation.1 + p[1]) as f64;
             assert!(lx >= geo.bbox.x0 - 1e-3 && lx <= geo.bbox.x1 + 1e-3);
@@ -867,5 +873,26 @@ mod tests {
                 "the bottom must sit below every top sample"
             );
         }
+
+        // The band winds counter-clockwise as drawn: positive shoelace area in
+        // the y-down path frame, which is what keeps `path_to_ccw_quad_path`
+        // from reversing (and re-tracing) the path.
+        let mut pts: Vec<Point> = Vec::new();
+        kurbo::flatten(&geo.path, 0.01, |el| {
+            if let PathEl::MoveTo(p) | PathEl::LineTo(p) = el {
+                pts.push(p);
+            }
+        });
+        let area: f64 = (0..pts.len())
+            .map(|i| {
+                let a = pts[i];
+                let b = pts[(i + 1) % pts.len()];
+                a.x * b.y - b.x * a.y
+            })
+            .sum();
+        assert!(
+            area > 0.0,
+            "band must be CCW in the y-down frame, got area {area}"
+        );
     }
 }

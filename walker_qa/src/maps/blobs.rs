@@ -1,0 +1,125 @@
+//! **Height map → collider blobs** spawn tool.
+//!
+//! One place that turns a [`HeightMapSource`] (the height map provider trait —
+//! flat, piecewise, FBM noise or a single triangular ramp) into spawned
+//! colliders, so every map that has a ground surface goes through the same
+//! packing and the same frame conventions.
+//!
+//! # Frame
+//!
+//! The packer stores each blob's `top` polyline in **world** y-down coordinates;
+//! [`TerrainBlob::geometry`] turns that into a closed band in vello's **y-down
+//! local frame**, wound counter-clockwise as drawn. That path is used twice:
+//!
+//! - as the collider / raytrace shape (via [`path_to_ccw_quad_path`]), which
+//!   `mat4_to_affine` places by negating only the translation `y`, and
+//! - as the fill of the same entity's scene, which
+//!   `visualize_colliders` repaints from the identical `shape`.
+//!
+//! So the picture and the physics band cannot disagree, and a step is never
+//! mirrored. Do not author a blob path by hand in a y-up frame.
+//!
+//! # Why blobs at all
+//!
+//! The collider pipeline allocates raytrace tiles over each path's full bbox, so
+//! one long path overruns the tile budget (see the `walker_terrain` docs). The
+//! packer cuts the profile into short horizontal spans instead.
+
+use bevy::prelude::*;
+use bevy_vello::{
+    collision::{path_to_ccw_quad_path, VELLO_COLLISION_COOL_DOWN_TIME},
+    prelude::*,
+    vello::{kurbo::Affine, peniko},
+    VelloCollider,
+};
+use walker_terrain::{pack, HeightMapSource, PackPolicy, TerrainBlob};
+
+/// Fill colour for the blob band (the collider debug fill paints over it once
+/// physics ticks, so this only matters on frame 0).
+fn body_color() -> peniko::Color {
+    peniko::Color::rgb(0.55, 0.6, 0.55)
+}
+
+/// Pack `source` under `policy` and spawn one collider per blob.
+///
+/// Returns how many blobs were spawned (0 when the pack audits fail — the
+/// failures are logged, one line each, and nothing is spawned so a broken
+/// profile cannot silently become a broken level).
+pub fn spawn_height_map(
+    commands: &mut Commands,
+    source: &dyn HeightMapSource,
+    policy: &PackPolicy,
+) -> usize {
+    let blobs = match pack(source, policy) {
+        Ok(blobs) => blobs,
+        Err(errs) => {
+            for e in errs {
+                error!("height map pack failed: {e}");
+            }
+            return 0;
+        }
+    };
+    info!(
+        "height map {}: {} blob(s), step {:.2}, half_t {:.1}",
+        blobs.source,
+        blobs.blobs.len(),
+        blobs.step,
+        blobs.half_t
+    );
+    for blob in &blobs.blobs {
+        spawn_blob(commands, blob, blobs.half_t);
+    }
+    blobs.blobs.len()
+}
+
+/// Spawn one blob as a scene + collider entity.
+///
+/// The band path is y-down CCW, so both the collider and the painted scene show
+/// the same surface the packer measured.
+fn spawn_blob(commands: &mut Commands, blob: &TerrainBlob, half_t: f32) {
+    let geo = blob.geometry(half_t);
+    let shape = path_to_ccw_quad_path(&geo.path);
+    let transform = Transform::from_xyz(geo.translation.0, geo.translation.1, 0.0);
+
+    let mut scene = VelloScene::default();
+    scene.fill(
+        peniko::Fill::NonZero,
+        Affine::IDENTITY,
+        body_color(),
+        None,
+        &geo.path,
+    );
+    commands.spawn((
+        VelloSceneBundle {
+            scene,
+            transform,
+            ..default()
+        },
+        VelloCollider::new(
+            &shape,
+            None,
+            &geo.bbox,
+            Vec2::ZERO,
+            peniko::Brush::Solid(peniko::Color::rgb(1.0, 0.0, 0.0)),
+            0.0,
+            false,
+            None,
+            None,
+            None,
+            0,
+            transform,
+            VELLO_COLLISION_COOL_DOWN_TIME,
+        ),
+    ));
+    debug!(
+        "blob x {:.0}..{:.0}: {} top samples at y {:.0}..{:.0}",
+        blob.x0,
+        blob.x1,
+        blob.top.len(),
+        blob.top.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min),
+        blob.top
+            .iter()
+            .map(|p| p[1])
+            .fold(f32::NEG_INFINITY, f32::max),
+    );
+}

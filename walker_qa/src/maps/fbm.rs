@@ -31,14 +31,9 @@
 //! | `FBM_MAX_QUADS` | per-blob path segment cap | 256 |
 
 use bevy::prelude::*;
-use bevy_vello::{
-    collision::{path_to_ccw_quad_path, VELLO_COLLISION_COOL_DOWN_TIME},
-    prelude::*,
-    vello::{kurbo::Affine, peniko},
-    VelloCollider,
-};
-use walker_terrain::{pack, FbmHeightMap, NoiseKind, PackPolicy};
+use walker_terrain::{FbmHeightMap, NoiseKind, PackPolicy};
 
+use super::spawn_height_map;
 use crate::env::env_f32;
 
 /// The QA map's parameters: the height source and the packing policy.
@@ -119,65 +114,18 @@ impl FbmTerrain {
     }
 
     /// Pack the height map and spawn one static collider per blob.
+    ///
+    /// All of the packing and the y-down CCW path construction lives in
+    /// [`spawn_height_map`]; this map only owns the env-driven parameters.
     pub fn spawn(&self, commands: &mut Commands) {
-        let blobs = match pack(&self.height, &self.policy) {
-            Ok(b) => b,
-            Err(errs) => {
-                for e in errs {
-                    error!("fbm terrain pack failed: {e}");
-                }
-                return;
-            }
-        };
-        info!(
-            "fbm terrain: {} blobs, step {:.2}, half_t {:.1}, source {}",
-            blobs.blobs.len(),
-            blobs.step,
-            blobs.half_t,
-            blobs.source
-        );
-
-        for blob in &blobs.blobs {
-            let geo = blob.geometry(blobs.half_t);
-            let shape = path_to_ccw_quad_path(&geo.path);
-            let transform = Transform::from_xyz(geo.translation.0, geo.translation.1, 0.0);
-            let mut scene = VelloScene::default();
-            scene.fill(
-                peniko::Fill::NonZero,
-                Affine::IDENTITY,
-                peniko::Color::rgb(0.55, 0.6, 0.55),
-                None,
-                &geo.path,
-            );
-            commands.spawn((
-                VelloSceneBundle {
-                    scene,
-                    transform,
-                    ..default()
-                },
-                VelloCollider::new(
-                    &shape,
-                    None,
-                    &geo.bbox,
-                    Vec2::ZERO,
-                    peniko::Brush::Solid(peniko::Color::rgb(1.0, 0.0, 0.0)),
-                    0.0,
-                    false,
-                    None,
-                    None,
-                    None,
-                    0,
-                    transform,
-                    VELLO_COLLISION_COOL_DOWN_TIME,
-                ),
-            ));
-        }
+        spawn_height_map(commands, &self.height, &self.policy);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use walker_terrain::pack;
 
     #[test]
     fn the_defaults_pack_into_many_short_blobs() {
