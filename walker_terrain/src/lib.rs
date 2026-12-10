@@ -124,6 +124,12 @@ impl TerrainBlob {
 
     /// The local-frame collider geometry derived from `top`.
     ///
+    /// `bottom_y` is the **world y of the band's flat bottom** — pass
+    /// [`TerrainBlobs::bottom_y`] so every blob in a terrain shares one flush
+    /// underside. Computing it per blob instead (`max(top of this blob) +
+    /// half_t`) makes each tile's skirt a different depth, which reads as
+    /// "missing" tile bottoms where the neighbour's deeper band hides it.
+    ///
     /// The path is authored in **vello y-down** (`x - cx`, `y - cy`): that one
     /// frame is what the collider/raytrace shape and the painted scene both use,
     /// since `mat4_to_affine` negates only the translation `y`. With
@@ -131,8 +137,7 @@ impl TerrainBlob {
     /// The band winds **counter-clockwise as drawn** (positive shoelace with y
     /// pointing down). [`BlobGeometry::bbox`] stays in the Bevy y-up frame
     /// (`cy - y`), because the broad phase adds the entity translation to it.
-    pub fn geometry(&self, half_t: f32) -> BlobGeometry {
-        let half_t = half_t.max(0.0);
+    pub fn geometry(&self, bottom_y: f32) -> BlobGeometry {
         let min_x = self.top.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
         let max_x = self
             .top
@@ -140,13 +145,8 @@ impl TerrainBlob {
             .map(|p| p[0])
             .fold(f32::NEG_INFINITY, f32::max);
         let min_y = self.top.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
-        let max_y = self
-            .top
-            .iter()
-            .map(|p| p[1] + half_t)
-            .fold(f32::NEG_INFINITY, f32::max);
         let cx = 0.5 * (min_x + max_x);
-        let cy = 0.5 * (min_y + max_y);
+        let cy = 0.5 * (min_y + bottom_y);
         let to_local = |p: [f32; 2]| Point::new((p[0] - cx) as f64, (p[1] - cy) as f64);
 
         let top: Vec<Point> = self.top.iter().map(|p| to_local(*p)).collect();
@@ -155,8 +155,8 @@ impl TerrainBlob {
             let mid = |a: Point, b: Point| Point::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
             let first = top[0];
             let last = top[top.len() - 1];
-            // The band is emitted **CCW in the y-down frame** and the flat bottom
-            // is at `max(top) + half_t` — two separate traps:
+            // The band is emitted **CCW in the y-down frame** with a flat bottom
+            // — two separate traps:
             //
             // 1. `path_to_ccw_quad_path` decides orientation from only its last
             //    two segments and reverses the path when their cross product is
@@ -170,7 +170,7 @@ impl TerrainBlob {
             //    `half_t` across a blob, so end-offset bottom points make a
             //    chord that crosses the wavy top (a self-intersecting path whose
             //    bottom chord the probes hit).
-            let bottom = (max_y - cy) as f64;
+            let bottom = (bottom_y - cy) as f64;
             path.move_to(first);
             for i in 1..top.len() - 1 {
                 path.quad_to(top[i], mid(top[i], top[i + 1]));
@@ -183,7 +183,7 @@ impl TerrainBlob {
 
         let bbox = Rect::new(
             (min_x - cx) as f64,
-            (cy - max_y) as f64,
+            (cy - bottom_y) as f64,
             (max_x - cx) as f64,
             (cy - min_y) as f64,
         );
@@ -207,6 +207,29 @@ pub struct BlobGeometry {
 }
 
 impl TerrainBlobs {
+    /// World y of the terrain's single flat bottom line: the lowest sampled
+    /// surface plus one band thickness.
+    ///
+    /// Every blob must be built with this value (see
+    /// [`TerrainBlob::geometry`]) so the undersides line up. A per-blob bottom
+    /// (`max(top of that blob) + half_t`) makes each tile's skirt a different
+    /// depth: the seams still match on top, but the bottom becomes a staircase,
+    /// and where a neighbour's deeper band draws over it a tile looks like it
+    /// has no bottom at all.
+    pub fn bottom_y(&self) -> f32 {
+        let lowest_surface = self
+            .blobs
+            .iter()
+            .flat_map(|b| b.top.iter())
+            .map(|p| p[1])
+            .fold(f32::NEG_INFINITY, f32::max);
+        if lowest_surface.is_finite() {
+            lowest_surface + self.half_t
+        } else {
+            self.half_t
+        }
+    }
+
     /// Pretty RON, the asset format.
     pub fn to_ron(&self) -> Result<String, ron::Error> {
         ron::ser::to_string_pretty(self, ron::ser::PrettyConfig::default())
@@ -573,11 +596,8 @@ mod tests {
         use kurbo::{flatten, PathEl, Point};
 
         let blobs = pack(&FbmHeightMap::default(), &PackPolicy::default()).expect("packs");
-        let geos: Vec<BlobGeometry> = blobs
-            .blobs
-            .iter()
-            .map(|b| b.geometry(blobs.half_t))
-            .collect();
+        let bottom_y = blobs.bottom_y();
+        let geos: Vec<BlobGeometry> = blobs.blobs.iter().map(|b| b.geometry(bottom_y)).collect();
 
         // The gait grid probes every 5 px. Compare what the *collider path*
         // says there against the sampled profile (linear interpolation between
@@ -821,7 +841,7 @@ mod tests {
 
         let blobs = pack(&flat(312.0), &PackPolicy::default()).expect("packs");
         let blob = &blobs.blobs[1];
-        let geo = blob.geometry(blobs.half_t);
+        let geo = blob.geometry(blobs.bottom_y());
         assert!(matches!(
             geo.path.elements().first(),
             Some(PathEl::MoveTo(_))
@@ -894,5 +914,41 @@ mod tests {
             area > 0.0,
             "band must be CCW in the y-down frame, got area {area}"
         );
+    }
+
+    /// Every tile's skirt must end on one shared line. A per-blob bottom makes
+    /// the undersides step, and where a neighbour's deeper band draws over it a
+    /// tile looks like its bottom rectangle is missing.
+    #[test]
+    fn every_blob_shares_one_flat_bottom() {
+        use kurbo::{flatten, PathEl};
+
+        let blobs = pack(&FbmHeightMap::default(), &PackPolicy::default()).expect("packs");
+        let bottom_y = blobs.bottom_y();
+        let lowest = blobs
+            .blobs
+            .iter()
+            .flat_map(|b| b.top.iter())
+            .map(|p| p[1])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!((bottom_y - (lowest + blobs.half_t)).abs() < 1e-6);
+
+        for blob in &blobs.blobs {
+            let geo = blob.geometry(bottom_y);
+            let mut deepest: f64 = f64::NEG_INFINITY;
+            flatten(&geo.path, 0.01, |el| {
+                if let PathEl::MoveTo(p) | PathEl::LineTo(p) = el {
+                    deepest = deepest.max(p.y);
+                }
+            });
+            // vello y = -translation.y + local y.
+            let world_bottom = -(geo.translation.1 as f64) + deepest;
+            assert!(
+                (world_bottom - bottom_y as f64).abs() < 1e-6,
+                "blob {:.0}..{:.0} bottom {world_bottom} != {bottom_y}",
+                blob.x0,
+                blob.x1
+            );
+        }
     }
 }

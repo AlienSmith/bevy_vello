@@ -145,7 +145,7 @@ mod tests {
         let ramp = Ramp::default();
         let source = ramp.height_map();
         let blobs = walker_terrain::pack(&source, &ramp.policy()).expect("the ramp packs");
-        let geo = blobs.blobs[0].geometry(blobs.half_t);
+        let geo = blobs.blobs[0].geometry(blobs.bottom_y());
 
         let mut pts: Vec<(f64, f64)> = Vec::new();
         flatten(&geo.path, 0.01, |el| {

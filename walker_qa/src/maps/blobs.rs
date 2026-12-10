@@ -93,15 +93,18 @@ pub fn spawn_height_map(
             return 0;
         }
     };
+    // One bottom line for the whole terrain: per-blob bottoms make each tile's
+    // skirt a different depth, so the undersides step instead of lining up.
+    let bottom_y = blobs.bottom_y();
     info!(
-        "height map {}: {} blob(s), step {:.2}, half_t {:.1}",
+        "height map {}: {} blob(s), step {:.2}, half_t {:.1}, bottom y {bottom_y:.1}",
         blobs.source,
         blobs.blobs.len(),
         blobs.step,
         blobs.half_t
     );
     for blob in &blobs.blobs {
-        spawn_blob(commands, blob, blobs.half_t);
+        spawn_blob(commands, blob, bottom_y);
     }
     blobs.blobs.len()
 }
@@ -109,9 +112,10 @@ pub fn spawn_height_map(
 /// Spawn one blob as a scene + collider entity.
 ///
 /// The band path is y-down CCW, so both the collider and the painted scene show
-/// the same surface the packer measured.
-fn spawn_blob(commands: &mut Commands, blob: &TerrainBlob, half_t: f32) {
-    let geo = blob.geometry(half_t);
+/// the same surface the packer measured. `bottom_y` is the terrain-wide flat
+/// bottom line — every blob shares it, otherwise the tile undersides step.
+fn spawn_blob(commands: &mut Commands, blob: &TerrainBlob, bottom_y: f32) {
+    let geo = blob.geometry(bottom_y);
     let shape = path_to_ccw_quad_path(&geo.path);
     let transform = Transform::from_xyz(geo.translation.0, geo.translation.1, 0.0);
 
@@ -146,7 +150,7 @@ fn spawn_blob(commands: &mut Commands, blob: &TerrainBlob, half_t: f32) {
         ),
     ));
     debug!(
-        "blob x {:.0}..{:.0}: {} top samples at y {:.0}..{:.0}",
+        "blob x {:.0}..{:.0}: {} top samples at y {:.0}..{:.0}, bottom {bottom_y:.0}",
         blob.x0,
         blob.x1,
         blob.top.len(),
