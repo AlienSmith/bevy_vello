@@ -56,6 +56,12 @@ pub const BLOB_VERSION: u32 = 1;
 /// Implementations are pure and deterministic: the packer may query any `x`
 /// inside [`domain`](Self::domain) any number of times, and the same inputs must
 /// give the same heights. The frame is **y-down** (smaller = higher).
+///
+/// A source either samples (the packer queries [`height`](Self::height) on a
+/// uniform grid) or is **authored**: if [`profile`](Self::profile) returns
+/// points, those are used verbatim. Authored is the only way to a vertical
+/// edge — a function has one `y` per `x`, so a stair riser sampled from
+/// `height()` always comes out slanted over one sample step.
 pub trait HeightMapSource {
     /// World x range covered, `(min, max)`, with `max > min`.
     fn domain(&self) -> (f32, f32);
@@ -65,12 +71,24 @@ pub trait HeightMapSource {
 
     /// The spacing this source wants to be sampled at, px. The packer uses at
     /// most this step, never more, so a source never exposes detail it does not
-    /// have.
+    /// have. Ignored when [`profile`](Self::profile) is `Some`.
     fn sample_step(&self) -> f32;
 
     /// Short stable provenance string for the blob manifest, used to detect a
     /// stale asset (`"fbm(seed=1337,amp=18.000000,...)"`).
     fn describe(&self) -> String;
+
+    /// An **authored** top polyline (world y-down), or `None` to sample
+    /// [`height`](Self::height).
+    ///
+    /// Points run left to right. `x` must never decrease; two consecutive points
+    /// **may share an `x`**, which is a vertical edge — that is how a 40×40 stair
+    /// keeps a true riser instead of a 40/step slant. An authored profile is used
+    /// verbatim: no resampling and no [`PackPolicy::max_slope`] clamp (a clamp
+    /// cannot express a vertical edge anyway).
+    fn profile(&self) -> Option<Vec<[f32; 2]>> {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -289,7 +307,9 @@ impl TerrainBlobs {
                     max: policy.max_quads,
                 });
             }
-            if b.top.windows(2).any(|w| w[1][0] <= w[0][0]) {
+            // `x` must never decrease. Equal x is allowed: that is a vertical
+            // edge in an authored profile (a stair riser).
+            if b.top.windows(2).any(|w| w[1][0] < w[0][0] - 1e-6) {
                 errs.push(PackError::NonMonotoneTop { blob: i });
             }
             if let Some(next) = self.blobs.get(i + 1) {
@@ -516,6 +536,30 @@ fn sample_profile(
         errs.push(PackError::EmptyDomain { x0, x1 });
         return None;
     }
+
+    // An authored profile is used verbatim: no sampling, no slope clamp. It is
+    // already the exact polyline, and it may contain vertical edges (two points
+    // sharing an x), which no sampled function can express.
+    if let Some(points) = source.profile() {
+        if points.len() < 2 {
+            errs.push(PackError::TooFewSamples { blob: 0 });
+            return None;
+        }
+        if let Some((i, p)) = points
+            .iter()
+            .enumerate()
+            .find(|(_, p)| !p[0].is_finite() || !p[1].is_finite())
+        {
+            errs.push(PackError::NonFiniteSample { index: i, x: p[0] });
+            return None;
+        }
+        if points.windows(2).any(|w| w[1][0] < w[0][0] - 1e-6) {
+            errs.push(PackError::NonMonotoneTop { blob: 0 });
+            return None;
+        }
+        return Some(Profile { step: 0.0, points });
+    }
+
     let step = if policy.step > 0.0 {
         policy.step
     } else {
@@ -583,6 +627,12 @@ fn split(points: &[[f32; 2]], blob_w: f32, _seam_overlap: usize) -> Vec<(usize, 
     while start + 1 < points.len() {
         let mut end = start + 1;
         while end + 1 < points.len() && points[end + 1][0] - points[start][0] <= blob_w + 1e-6 {
+            end += 1;
+        }
+        // Never cut between two points that share an x: that would split a
+        // vertical edge (a stair riser) across two colliders, and the seam audit
+        // would then compare the two ends of the riser.
+        while end + 1 < points.len() && points[end + 1][0] <= points[end][0] {
             end += 1;
         }
         spans.push((start, end));

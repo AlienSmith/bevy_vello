@@ -128,12 +128,12 @@ impl TerrainProvider for Stairs {
         StairsHeightMap::new(self.x0, FOOT_SURFACE_Y, self.tread_w, self.rise, self.count)
     }
 
-    /// One band over the whole flight, with the risers **not** clamped.
+    /// One band over the whole flight, taken from the source's authored profile.
     ///
-    /// `max_slope` is infinite on purpose: the default 0.55 would smear each
-    /// 40 px riser into an 11 px-per-sample ramp, i.e. delete the staircase.
-    /// `step: 0.0` uses the source's half-tread spacing, which is what keeps a
-    /// flat run before every riser.
+    /// The risers are never sampled or clamped: [`StairsHeightMap::profile`]
+    /// hands the packer the exact polyline, vertical edges included, so each
+    /// step is a true `tread_w × rise` square. A height function sampled on a
+    /// grid would slant the riser and shorten the tread.
     fn policy(&self) -> PackPolicy {
         PackPolicy {
             step: 0.0,
@@ -190,5 +190,50 @@ mod tests {
             .map(|p| p[1])
             .fold(f32::NEG_INFINITY, f32::max);
         assert!((blobs.bottom_y() - (lowest + blobs.half_t)).abs() < 1e-3);
+    }
+
+    /// Frame regression: placed the way the collider/raytrace affine places it,
+    /// the band is a real staircase in physics coordinates — `tread_w` flat runs
+    /// joined by `rise`-tall **vertical** risers, not a slant.
+    #[test]
+    fn the_band_lands_as_square_steps() {
+        use bevy_vello::prelude::vello::kurbo::{flatten, PathEl};
+
+        let stairs = Stairs::default();
+        let blobs = walker_terrain::pack(&stairs.height_map(), &stairs.policy()).expect("packs");
+        let geo = blobs.blobs[0].geometry(blobs.bottom_y(), stairs.policy().top_style);
+
+        let mut pts: Vec<(f64, f64)> = Vec::new();
+        flatten(&geo.path, 0.01, |el| {
+            if let PathEl::MoveTo(p) | PathEl::LineTo(p) = el {
+                pts.push((
+                    geo.translation.0 as f64 + p.x,
+                    -(geo.translation.1 as f64) + p.y,
+                ));
+            }
+        });
+
+        // Every tread corner is at its physics coordinate.
+        for k in 0..stairs.count {
+            let y = (FOOT_SURFACE_Y - stairs.rise * k as f32) as f64;
+            let x0 = (stairs.x0 + stairs.tread_w * k as f32) as f64;
+            let x1 = x0 + stairs.tread_w as f64;
+            for x in [x0, x1] {
+                assert!(
+                    pts.iter()
+                        .any(|&(px, py)| (px - x).abs() < 1e-6 && (py - y).abs() < 1e-6),
+                    "step {k} corner ({x}, {y}) missing"
+                );
+            }
+        }
+
+        // Each riser is a vertical segment exactly `rise` tall. (The band's two
+        // end walls are vertical too, but they are much taller.)
+        let risers = pts
+            .windows(2)
+            .filter(|w| (w[1].0 - w[0].0).abs() < 1e-6)
+            .filter(|w| ((w[1].1 - w[0].1).abs() - stairs.rise as f64).abs() < 1e-6)
+            .count();
+        assert_eq!(risers, stairs.count as usize - 1);
     }
 }
