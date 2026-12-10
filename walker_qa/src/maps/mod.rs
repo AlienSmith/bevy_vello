@@ -65,7 +65,7 @@ pub enum Map {
     Flat(FlatGround),
     /// A floor plus one low platform.
     Platform(OnePlatform),
-    /// A platform with a tilted (triangular wedge) top surface.
+    /// One large triangular ramp rising straight off the floor.
     Ramp(Ramp),
     /// A procedural FBM heightfield spawned as quad-Bezier bands.
     Fbm(FbmTerrain),
@@ -112,10 +112,26 @@ impl Map {
     }
 }
 
-/// Spawn a static convex polygon from **physics-space** vertices. The collider
-/// and the scene are authored in a local frame centred on the polygon's
-/// bounding box and placed by the transform (Bevy y-up, so the local y is
-/// flipped — the same convention as [`spawn_slab`]'s rect).
+/// Spawn a static convex polygon from **physics-space** vertices.
+///
+/// The polygon is authored in vello's **y-down local frame** centred on its
+/// physics bounding box (`y - cy`) and placed by `Transform::from_xyz(cx, -cy)`.
+/// That single path drives both physics and pixels:
+///
+/// - `mat4_to_affine` negates only the translation y, so the collider and the
+///   raytrace see a local `(lx, ly)` at vello `(cx + lx, cy + ly)`, i.e. at
+///   `y = y_physics` — the y-down space the rays are cast in;
+/// - `visualize_colliders` (`src/integrations/physics/systems.rs`) repaints the
+///   scene from that same `shape` with an identity affine, so the drawn polygon
+///   is exactly the collider.
+///
+/// `points` must wind **counter-clockwise in that y-down frame** (positive
+/// shoelace area with y pointing down), which is the winding
+/// `path_to_ccw_quad_path` keeps — it reverses a path whose last two segments
+/// give a negative cross product.
+///
+/// The `aabb` stays in the Bevy y-up frame (`cy - y`): the broad phase adds the
+/// entity translation to it to build a Bevy-world box.
 fn spawn_polygon(commands: &mut Commands, points: &[(f32, f32)]) {
     let min_x = points.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
     let max_x = points.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max);
@@ -124,9 +140,11 @@ fn spawn_polygon(commands: &mut Commands, points: &[(f32, f32)]) {
     let cx = 0.5 * (min_x + max_x);
     let cy = 0.5 * (min_y + max_y);
 
+    // Local y-down (vello) path: physics, raytrace and the repainted scene all
+    // use this one frame.
     let mut path = BezPath::new();
     for (i, (x, y)) in points.iter().enumerate() {
-        let local = Point::new((x - cx) as f64, (cy - y) as f64);
+        let local = Point::new((x - cx) as f64, (y - cy) as f64);
         if i == 0 {
             path.move_to(local);
         } else {
@@ -143,6 +161,9 @@ fn spawn_polygon(commands: &mut Commands, points: &[(f32, f32)]) {
     );
     let transform = Transform::from_xyz(cx, -cy, 0.0);
 
+    // Fill the same path that becomes the collider, so the picture and the
+    // physics shape cannot drift apart. `visualize_colliders` repaints it from
+    // `shape` every physics tick anyway; this fill only covers frame 0.
     let mut scene = VelloScene::default();
     scene.fill(
         peniko::Fill::NonZero,
