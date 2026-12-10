@@ -44,6 +44,7 @@ use walker_control::{
         AttachWalker, ScriptResource, WalkerControlPlugin, WalkerIntent, WalkerTelemetryBuffer,
     },
     script::ScriptTrack,
+    terrain_telemetry::TerrainTelemetryBuffer,
     walker::{Walker, WalkerConfig},
 };
 use walker_nn::PolicyBundle;
@@ -90,6 +91,10 @@ const BOOST_SPEED: f32 = 120.0;
 /// repo's QA tools read e.g. `python3 tools/physics-qa/plot_p3.py
 /// tmp/walker_qa/walk.csv out.png`).
 const CSV_PATH: &str = "tmp/walker_qa/walk.csv";
+/// Terrain-grid **discovery** stream, kept in its own file: one row per world
+/// column the sampler newly resolves (or whose surface changes), never a
+/// per-tick window dump and never a re-discovery of an already-seen position.
+const TERRAIN_CSV_PATH: &str = "tmp/walker_qa/terrain.csv";
 /// Flush cadence: rewrite the whole buffer every ~1 s of ticks (90 Hz). The
 /// app has no clean teardown hook in a windowed run, so up to the last flush
 /// interval of rows may be dropped at close — acceptable for QA, and the
@@ -198,6 +203,7 @@ fn main() {
                 install_script,
                 keyboard_intent,
                 flush_telemetry,
+                flush_terrain,
                 script_exit,
                 camera_follow,
                 draw_terrain_grid,
@@ -785,12 +791,24 @@ fn flush_telemetry(buf: Res<WalkerTelemetryBuffer>, mut last: Local<usize>) {
     }
 }
 
+/// Write the terrain-discovery CSV. Unlike the per-tick walk stream, this one
+/// only grows when a *new* world column is discovered or changed, so flush on
+/// any growth — the rewrites are cheap and rare, and a windowed run never loses
+/// discoveries at close.
+fn flush_terrain(buf: Res<TerrainTelemetryBuffer>, mut last: Local<usize>) {
+    if buf.rows.len() > *last {
+        flush_rows(TERRAIN_CSV_PATH, &buf.header, &buf.rows);
+        *last = buf.rows.len();
+    }
+}
+
 /// The scripted run ends when the command track runs out: flush every row,
 /// then close the app. Without a script this system never fires (the keyboard
 /// run is interactive until the window closes).
 fn script_exit(
     script: Option<Res<ScriptResource>>,
     buf: Res<WalkerTelemetryBuffer>,
+    terrain: Res<TerrainTelemetryBuffer>,
     mut exit: EventWriter<AppExit>,
     mut done: Local<bool>,
 ) {
@@ -801,6 +819,7 @@ fn script_exit(
     if script.0.done() {
         *done = true;
         flush_rows(CSV_PATH, &buf.header, &buf.rows);
+        flush_rows(TERRAIN_CSV_PATH, &terrain.header, &terrain.rows);
         info!("walker_qa: script finished — exiting");
         exit.write(AppExit::Success);
     }

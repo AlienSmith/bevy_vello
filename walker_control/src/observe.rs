@@ -597,34 +597,54 @@ pub fn observe_tick(
     owned.dt = dt;
     // `observe` slides the terrain window onto this tick's hip cell and ages it.
     observer.observe(&owned.as_sample(), cfg);
-    // The probe was cast last tick; stamp it AFTER the slide so it lands in the
-    // window the hip is in now (the sample is a world fact, the slot is not).
-    if let Some((x, y)) = rays.and_then(|b| probe_result(b, character)) {
-        observer.sample_terrain(x, y);
+    // The probes were cast last tick; stamp every answer AFTER the slide so each
+    // lands in the window the hip is in now (the sample is a world fact, the slot
+    // is not). Several columns can be pending at once — the window refills all
+    // the columns a fast hip just exposed — so this must be a loop, not a single
+    // `find`, or all but the first would be silently dropped and stay Unknown.
+    if let Some(batch) = rays {
+        for (x, y) in probe_results(batch, character) {
+            observer.sample_terrain(x, y);
+        }
     }
     observer.fiction
 }
 
-/// The terrain probe this walker cast **last tick**: the column x it was cast
-/// at, and the surface the ray found (`None` = the ray hit nothing).
-/// `None` overall means no ray came back (a dropped/late batch entry).
-///
-/// Conversion: the raytrace works in **bevy space (y-up, scaled)**, so the hit
-/// point is un-scaled exactly as `redistribute_raytrace_results` does, then
-/// y-flipped back into the Vello frame the grid lives in.
+/// The first terrain probe this walker cast **last tick** — convenience over
+/// [`probe_results`] when only one is of interest.
 pub fn probe_result(
     batch: &bevy_vello::collision::RayTraceBatch,
     character: bevy::prelude::Entity,
 ) -> Option<(f32, Option<f32>)> {
-    let entry = batch
+    probe_results(batch, character).next()
+}
+
+/// **Every** terrain probe this walker cast last tick: for each, the column x it
+/// was cast at and the surface the ray found (`None` = the ray hit nothing).
+///
+/// The adapter emits one ray per missing grid column per tick, so several can be
+/// pending; folding only the first would drop the rest and leave those columns
+/// `Unknown`. A single entry only means no ray came back (a dropped/late batch
+/// entry).
+///
+/// Conversion: the raytrace works in **bevy space (y-up, scaled)**, so each hit
+/// point is un-scaled exactly as `redistribute_raytrace_results` does, then
+/// y-flipped back into the Vello frame the grid lives in.
+pub fn probe_results<'a>(
+    batch: &'a bevy_vello::collision::RayTraceBatch,
+    character: bevy::prelude::Entity,
+) -> impl Iterator<Item = (f32, Option<f32>)> + 'a {
+    let scale = 1.0 / bevy_vello::collision::VELLO_COLLISION_WORLD_RATIO;
+    batch
         .entries
         .iter()
-        .find(|e| e.command.source_entity == character)?;
-    let x = entry.command.origin.x; // bevy x == vello x
-    let scale = 1.0 / bevy_vello::collision::VELLO_COLLISION_WORLD_RATIO;
-    // bevy hit y = -point_y·scale ⇒ vello y = +point_y·scale.
-    let y = entry.hit_entity.map(|_| entry.result.point_y * scale);
-    Some((x, y))
+        .filter(move |e| e.command.source_entity == character)
+        .map(move |e| {
+            let x = e.command.origin.x; // bevy x == vello x
+                                        // bevy hit y = -point_y·scale ⇒ vello y = +point_y·scale.
+            let y = e.hit_entity.map(|_| e.result.point_y * scale);
+            (x, y)
+        })
 }
 
 /// Gather one tick into the owned sample: read every character particle

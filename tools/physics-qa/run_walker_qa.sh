@@ -30,7 +30,10 @@
 #
 # Artifacts:
 #   tmp/walker_qa/<TAG>.csv            telemetry (legacy header: scalars + P-channels)
-#   tmp/walker_qa/<TAG>.hips_feet.png  plot_p3.py output (hip + feet, gait bands)
+#   tmp/walker_qa/<TAG>.terrain.csv    terrain-grid DISCOVERY events (t,char,k,x,state,y)
+#   tmp/walker_qa/<TAG>.hips_feet.png  plot_p3.py output (hip + feet, gait bands) +
+#                                      a spatial terrain-profile panel reconstructed
+#                                      from the discovery events (continuous ground)
 #   tmp/walker_qa/<TAG>.log            app stdout/stderr
 #   stdout summary                     grounded fraction + hip/feet settle table
 set -euo pipefail
@@ -53,6 +56,7 @@ done
 OUTDIR=$REPO/tmp/walker_qa
 mkdir -p "$OUTDIR"
 CSV=$OUTDIR/$TAG.csv
+TERRAIN=$OUTDIR/$TAG.terrain.csv
 PNG=$OUTDIR/$TAG.hips_feet.png
 
 BIN=$REPO/target/debug/walker_qa
@@ -60,9 +64,11 @@ echo "== build walker_qa"
 cargo build -p walker_qa 2>&1 | tail -1
 
 echo "== run: $TAG (${ENVARGS[*]:-<defaults>}) — backstop ${RUN_SECS}s"
-# walker_qa writes its telemetry to tmp/walker_qa/walk.csv; move it to the tag.
+# walker_qa writes its telemetry to tmp/walker_qa/walk.csv and its terrain
+# discovery stream to tmp/walker_qa/terrain.csv; move each to the tag.
 RAW_CSV=$OUTDIR/walk.csv
-rm -f "$RAW_CSV"
+RAW_TERRAIN=$OUTDIR/terrain.csv
+rm -f "$RAW_CSV" "$RAW_TERRAIN"
 # Pin the rig explicitly: the binary resolves it as CharacterAssetPaths
 # (defaults are identical), but an explicit CHARACTER_JSON makes the resolved
 # path visible in the log and guards against the fallback ever drifting from
@@ -81,10 +87,21 @@ fi
 # TAG=walk names the tag file onto the raw one: mv would be "same file" and
 # die non-zero under set -e. Skip the move when source and dest are the same.
 [ "$RAW_CSV" -ef "$CSV" ] || mv "$RAW_CSV" "$CSV"
+# Terrain discovery stream is optional (absent if the grid saw nothing this run).
+if [ -f "$RAW_TERRAIN" ]; then
+  [ "$RAW_TERRAIN" -ef "$TERRAIN" ] || mv "$RAW_TERRAIN" "$TERRAIN"
+fi
 grep -E 'character assets|attached|floor|wrote' "$OUTDIR/$TAG.log" | tail -4
 
 echo "== plot"
-python3 tools/physics-qa/plot_p3.py "$CSV" "$PNG"
+# Feed the terrain discovery events so plot_p3.py can reconstruct the
+# continuous ground profile (sorted by world x) in a spatial panel. The panel
+# is omitted automatically when the file is missing.
+if [ -f "$TERRAIN" ]; then
+  python3 tools/physics-qa/plot_p3.py "$CSV" "$PNG" --terrain "$TERRAIN"
+else
+  python3 tools/physics-qa/plot_p3.py "$CSV" "$PNG"
+fi
 
 echo "== standing + penetration summary"
 python3 - "$CSV" <<'EOF'
@@ -108,4 +125,4 @@ print(f"foot penetration below floor (y>312): max {max(d):.1f} px, "
       f">2px in {100*len(over)//max(1,len(d))}% of samples")
 EOF
 
-echo "== artifacts: $CSV  $PNG"
+echo "== artifacts: $CSV  $TERRAIN  $PNG"

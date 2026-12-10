@@ -187,17 +187,21 @@ pub fn observe_stage(
     w.telemetry.write_reality(&w.observer);
 }
 
-/// **Terrain probe stage** — cast the one line trace the grid is missing.
+/// **Terrain probe stage** — cast a line trace for every grid column the window
+/// is missing.
 ///
-/// Runs right after [`observe_stage`] (which folded last tick's answer into the
+/// Runs right after [`observe_stage`] (which folded last tick's answers into the
 /// grid and slid the window onto this tick's hip cell) and *before*
-/// `collect_raytrace_commands`, so the ray is traced by this same fixed tick's
+/// `collect_raytrace_commands`, so the rays are traced by this same fixed tick's
 /// `run_gpu_raytrace` and read back at the start of the next one.
 ///
-/// Cost is **demand-driven**: [`TerrainGrid::next_probe`] returns `None` while
-/// every column in the window is fresh, so a walking character emits a burst of
-/// 14 rays as the window fills (and again each time the samples age out) and
-/// nothing at all in between — no ray per frame when there is nothing to learn.
+/// One ray is cast per missing column ([`TerrainGrid::probes`]), **not** one per
+/// tick: when the hip crosses several cells at once — fast travel, a boost push,
+/// or a teleport — `maintain` blanks every newly-exposed column, and all of them
+/// must be refilled this tick or the window falls permanently behind. Cost is
+/// still demand-driven: silence while every sample is fresh, a burst of up to
+/// [`crate::terrain_grid::GRID_TRACES`] rays as the window fills (and again as
+/// the oldest samples retire) and nothing in between.
 pub fn probe_stage(
     mut rays: EventWriter<VelloRayTraceCommand>,
     roots: Query<&VelloCharacterPhysicsRoot>,
@@ -205,29 +209,29 @@ pub fn probe_stage(
 ) {
     for (entity, w) in walkers.iter() {
         let hip = w.observer.fiction.hip;
-        let Some(x) = w.observer.terrain.next_probe(hip.x) else {
-            continue;
-        };
-        // Ray span from the leg's own reach: far enough above the hip to see a
-        // step-up before the foot arrives, far enough below to see a drop.
+        // Ray span: cast from *about hip height* (a small margin above, so a hip
+        // at/below its own standing surface still starts above the floor) and a
+        // full leg-reach downward to catch a step down. The ground is always
+        // below the hip, so the trace only ever looks down.
         let reach = (w.config.lower.thigh_len + w.config.lower.calf_len).max(1.0);
-        let rise = reach * crate::terrain_grid::PROBE_RISE_FRAC;
+        let rise = crate::terrain_grid::PROBE_RISE_ABOVE_HIP;
         let drop = reach * crate::terrain_grid::PROBE_DROP_FRAC;
-        // Bevy world space is y-up; the grid is Vello y-down. Same flip as the
-        // joint guard's rays (`origin: -y`, `direction: -y`).
-        let origin = Vec2::new(x, -(hip.y - rise));
         let ignore = roots
             .get(entity)
             .ok()
             .map(|r| r.collision_group)
             .filter(|g| *g != 0);
-        rays.write(VelloRayTraceCommand {
-            source_entity: entity,
-            origin,
-            direction: Vec2::new(0.0, -1.0),
-            max_distance: rise + drop,
-            ignore_collision_group: ignore,
-        });
+        // Bevy world space is y-up; the grid is Vello y-down. Same flip as the
+        // joint guard's rays (`origin: -y`, `direction: -y`).
+        for x in w.observer.terrain.probes(hip.x) {
+            rays.write(VelloRayTraceCommand {
+                source_entity: entity,
+                origin: Vec2::new(x, -(hip.y - rise)),
+                direction: Vec2::new(0.0, -1.0),
+                max_distance: rise + drop,
+                ignore_collision_group: ignore,
+            });
+        }
     }
 }
 

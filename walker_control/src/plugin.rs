@@ -52,6 +52,7 @@ use crate::emit::LegHandles;
 use crate::observe::ObserveHandles;
 use crate::script::ScriptTrack;
 use crate::telemetry::legacy_header;
+use crate::terrain_telemetry::{terrain_telemetry_system, TerrainTelemetryBuffer};
 use crate::walker::{
     actuate_stage, control_stage, observe_stage, probe_stage, Walker, WalkerConfig,
 };
@@ -337,6 +338,9 @@ pub struct WalkerControlPlugin;
 impl Plugin for WalkerControlPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<WalkerTelemetryBuffer>()
+            // Separate stream: terrain-grid discoveries, deduped by world column
+            // so a re-trace of an already-seen position is not re-recorded.
+            .init_resource::<TerrainTelemetryBuffer>()
             .add_observer(on_attach_walker)
             .configure_sets(
                 FixedUpdate,
@@ -390,7 +394,11 @@ impl Plugin for WalkerControlPlugin {
                     (actuate_system, jump_guard_system)
                         .chain()
                         .in_set(WalkerControlSet::Actuate),
-                    assemble_system.in_set(WalkerControlSet::Assemble),
+                    // The walk row stream, then the separate terrain-discovery
+                    // stream (only appends when a world column is new/changed).
+                    (assemble_system, terrain_telemetry_system)
+                        .chain()
+                        .in_set(WalkerControlSet::Assemble),
                 ),
             );
     }

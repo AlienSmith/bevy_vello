@@ -2,12 +2,20 @@
 """Plot the hip (P3) and both feet (PLLL/PRLL) position vs time from a
 headless walk CSV.
 
-Two panels: x and y (flipped so up = positive), with gait-phase shading
-(pink = left swing, blue = right swing). Hip is black, left foot is a
-darker pink, right foot a darker blue, so foot/phase colors pair up.
+Four time panels: x and y (flipped so up = positive), hip vx, and foot
+penetration, with gait-phase shading (pink = left swing, blue = right swing).
+Hip is black, left foot a darker pink, right foot a darker blue, so
+foot/phase colors pair up.
+
+Optionally pass `--terrain <terrain.csv>` (the walker's discovery-event
+stream: `t,char,k,x,state,y`) to add a fifth, spatial panel: the terrain
+surface as a continuous height profile against world x (DISTANCE), with the
+hip and feet paths overlaid. The events are per-column samples, so they are
+sorted by x and drawn as a step line to reconstruct the continuous ground.
 Usage:
 
-    python3 tools/physics-qa/plot_p3.py tmp/headless/viz/walk.csv [out.png]
+    python3 tools/physics-qa/plot_p3.py tmp/headless/viz/walk.csv [out.png] \
+        [--terrain tmp/walker_qa/terrain.csv]
 """
 
 import csv
@@ -72,17 +80,47 @@ def load(path, targets):
     )
 
 
+def load_terrain(path):
+    """Turn the sparse terrain discovery events into a continuous profile.
+
+    The CSV is `t,char,k,x,state,y` — one row per world column the sampler
+    newly resolved (deduped by the Rust side). The terrain is a heightfield, a
+    function of world x, NOT of time, so we key by x: keep the last sample per
+    column (`solid` ⇒ surface y, `miss` ⇒ NaN), sort by x, and return
+    `(x, y_up)` with y flipped up-positive to match the figure frame. Plotting
+    the result with `steps-post` stitches the per-column samples into one
+    continuous ground line.
+    """
+    prof = {}
+    with open(path) as f:
+        for row in csv.DictReader(f):
+            x = float(row["x"])
+            st = (row.get("state") or "").strip()
+            if st == "solid":
+                prof[x] = -float(row["y"])  # Vello y-down ⇒ up positive
+            elif st == "miss":
+                prof[x] = float("nan")  # a hole: break the line
+            # `unknown` is never emitted by the Rust side; ignore defensively.
+    if not prof:
+        return None
+    xs = np.array(sorted(prof.keys()))
+    ys = np.array([prof[x] for x in xs])
+    return xs, ys
+
+
 def parse_args(argv):
-    """`--targets`, `--plan`, `--range T0 T1` (seconds, inclusive), PATH [OUT.png].
+    """`--targets`, `--plan`, `--terrain PATH`, `--range T0 T1`, PATH [OUT.png].
 
     `--targets` draws the profile command (`tPLLLx/y`, the old 5-curve panel);
-    `--plan` additionally draws the placement law's own aim (`planLx/y`). They are
-    separate switches so each panel can keep the legacy line count when that is
-    what the reader expects.
+    `--plan` additionally draws the placement law's own aim (`planLx/y`);
+    `--terrain` adds the spatial terrain-profile panel. They are separate
+    switches so each panel can keep the legacy line count when that is what the
+    reader expects.
     """
     targets = False
     show_plan = False
     t_range = None
+    terrain_path = None
     rest = []
     i = 0
     while i < len(argv):
@@ -93,6 +131,11 @@ def parse_args(argv):
         elif a == "--plan":
             show_plan = True
             i += 1
+        elif a == "--terrain":
+            if i + 1 >= len(argv):
+                sys.exit("--terrain needs a path: --terrain terrain.csv")
+            terrain_path = argv[i + 1]
+            i += 2
         elif a == "--range":
             if i + 2 >= len(argv):
                 sys.exit("--range needs two numbers: --range T0 T1")
@@ -101,15 +144,16 @@ def parse_args(argv):
         else:
             rest.append(a)
             i += 1
-    return rest, targets, show_plan, t_range
+    return rest, targets, show_plan, t_range, terrain_path
 
 
 def main():
-    args, targets, show_plan, t_range = parse_args(sys.argv[1:])
+    args, targets, show_plan, t_range, terrain_path = parse_args(sys.argv[1:])
     if len(args) < 1:
         sys.exit(__doc__)
     path = args[0]
     out = args[1] if len(args) > 1 else path.rsplit(".", 1)[0] + ".p3.png"
+    terrain = load_terrain(terrain_path) if terrain_path else None
     (
         t,
         hip,
@@ -145,7 +189,16 @@ def main():
         plan_l, plan_r = win(plan_l), win(plan_r)
         vx, vcmd, v_filt, v_des = win(vx), win(vcmd), win(v_filt), win(v_des)
 
-    fig, (ax1, ax2, ax3, ax4) = plt.subplots(4, 1, figsize=(14, 13), sharex=True)
+    # Four time-domain panels share the time axis; the optional terrain-profile
+    # panel is spatial (world x, not time), so it gets its own, independent axis.
+    nrows = 5 if terrain is not None else 4
+    fig = plt.figure(figsize=(14, 15.5 if terrain is not None else 13))
+    gs = fig.add_gridspec(nrows, 1)
+    ax1 = fig.add_subplot(gs[0])
+    ax2 = fig.add_subplot(gs[1], sharex=ax1)
+    ax3 = fig.add_subplot(gs[2], sharex=ax1)
+    ax4 = fig.add_subplot(gs[3], sharex=ax1)
+    ax5 = fig.add_subplot(gs[4]) if terrain is not None else None
 
     def shade(ax):
         for sig, c in ((gl, "#ffc2d1"), (gr, "#bfd4ff")):
@@ -236,6 +289,25 @@ def main():
         f"foot max depth below floor: L {dL.max():.1f} px, R {dR.max():.1f} px"
         f" (>2 px in {int(100 * (dL > 2).mean()):02d}% / {int(100 * (dR > 2).mean()):02d}%)"
     )
+    # Terrain profile against DISTANCE (world x), not time: the discovery events
+    # are per-column (x, surface-y) samples, so sort-by-x + step line reconstructs
+    # the continuous ground. The hip and feet paths are overlaid in the same x-y
+    # spatial frame — a side view of the walk over the terrain it measured.
+    if terrain is not None and ax5 is not None:
+        tx, ty = terrain
+        ax5.plot(
+            tx, ty, drawstyle="steps-post", color="#2b8a3e", lw=1.8,
+            label="terrain surface (discovered)",
+        )
+        ax5.plot(hip[:, 0], hip[:, 1], color="k", lw=1.1, alpha=0.9, label="hip path")
+        ax5.plot(lft[:, 0], lft[:, 1], color="#d6336c", lw=0.8, alpha=0.8, label="L foot path")
+        ax5.plot(rft[:, 0], rft[:, 1], color="#1971c2", lw=0.8, alpha=0.8, label="R foot path")
+        ax5.grid(alpha=0.3)
+        ax5.legend(loc="upper left", ncol=4)
+        ax5.set_xlabel("world x (px, distance)")
+        ax5.set_ylabel("y (px, up +)")
+        ax5.set_title("Terrain profile vs distance (world x) + body paths")
+
     if t_range is not None:
         ax1.set_xlim(t_range)
         ax1.set_title(

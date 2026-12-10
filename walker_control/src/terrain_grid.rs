@@ -54,10 +54,14 @@
 //!
 //! # Ownership
 //!
-//! This module is **pure**: no ECS, no rays. The adapter fills it, one column per
-//! tick: the probe stage asks [`TerrainGrid::next_probe`] for the one x worth
-//! tracing and casts the ray, and the observe stage stamps the answer with
-//! [`TerrainGrid::sample`] (Law 2: observe measures, control decides).
+//! This module is **pure**: no ECS, no rays. The adapter fills it: the probe
+//! stage asks [`TerrainGrid::probes`] for **every** missing column and casts one
+//! ray per column, and the observe stage stamps each answer with
+//! [`TerrainGrid::sample`] (Law 2: observe measures, control decides). Filling
+//! *all* missing columns in a single tick — rather than one per tick — is what
+//! lets the window keep up when the hip crosses several cells at once (fast
+//! travel, a boost, or a teleport); a one-per-tick sampler would be outrun and
+//! the ahead columns the gait plans on would never be sampled.
 
 // ---------------------------------------------------------------------------
 // Grid geometry
@@ -89,13 +93,18 @@ pub const GRID_TRACES: usize = GRID_CELLS + 1;
 /// cast when a column is missing, never on a timer.
 pub const GRID_HOLD_TICKS: u8 = 45;
 
-/// Probe span above the hip, as a fraction of the leg reach
-/// (`thigh_len + calf_len`). A step-up must be seen *before* the foot arrives,
-/// so the ray starts well above the hip.
-pub const PROBE_RISE_FRAC: f32 = 0.5;
+/// How far **above the hip** the probe ray starts, px. Kept small — the ray is
+/// cast from *about hip height* — because the gait stands on ground that is
+/// always *below* the hip, so the trace only ever has to look down. A small
+/// margin keeps the cast above the floor even when the hip has dipped to (or
+/// just through) the surface it stands on (deep crouch, solver penetration), and
+/// keeps the ray from grazing the hip's own neighbourhood at `t≈0`. Obstacles
+/// taller than the hip (walls, overhangs) are out of V1 scope — a heightfield
+/// cannot represent them anyway (`plans/terrain-walk-foot-plan.md` §7.4).
+pub const PROBE_RISE_ABOVE_HIP: f32 = 12.0;
 
 /// Probe span below the hip, as a fraction of the leg reach. Covers a step down
-/// of up to one leg length.
+/// of up to one leg length — the deepest the foot can be expected to reach.
 pub const PROBE_DROP_FRAC: f32 = 1.0;
 
 // ---------------------------------------------------------------------------
@@ -453,16 +462,30 @@ impl TerrainGrid {
         }
     }
 
-    /// The one x worth tracing this tick, or `None` when **nothing is missing**.
+    /// Every column that needs a trace this tick, most urgent first, or an empty
+    /// iterator when **nothing is missing**.
     ///
     /// A trace is cast only for a column whose sample is absent or retired
-    /// ([`TerrainCell::wants_probe`]); the nearest such column wins, with a
-    /// column ahead of the hip beating one behind it at equal distance. So the
-    /// sampler is demand-driven: a burst of ≤ 14 rays when the window is first
-    /// exposed (or after a teleport), silence while every sample is fresh, and
-    /// another burst when the oldest samples retire at [`GRID_HOLD_TICKS`].
-    pub fn next_probe(&self, hip_x: f32) -> Option<f32> {
-        let mut best: Option<(u8, f32, f32)> = None; // (behind-rank, dist, x)
+    /// ([`TerrainCell::wants_probe`]). The order is the nearest column first,
+    /// with a column ahead of the hip beating one behind it at equal distance
+    /// (the ahead half is what the next plant is chosen from).
+    ///
+    /// Returning **every** missing column — not just the nearest — is what keeps
+    /// the window correct when the hip crosses several cells in one tick. Fast
+    /// travel, a boost push, or a teleport make [`Self::maintain`] slide the
+    /// window by `n` cells and blank `n` columns; a one-ray-per-tick sampler that
+    /// only ever offered the nearest would be outrun whenever the hip moves
+    /// faster than one column per tick, leaving the ahead columns (the ones the
+    /// gait plans on) permanently [`CellState::Unknown`]. The adapter therefore
+    /// casts one ray per item here, refilling the whole exposed front in a single
+    /// tick.
+    ///
+    /// So the sampler is still demand-driven: silence while every sample is
+    /// fresh, a burst of up to [`GRID_TRACES`] when the window is first exposed
+    /// (or after a jump), and a few more as the oldest samples retire at
+    /// [`GRID_HOLD_TICKS`].
+    pub fn probes(&self, hip_x: f32) -> impl Iterator<Item = f32> + '_ {
+        let mut wants: Vec<(u8, f32, f32)> = Vec::new(); // (behind-rank, dist, x)
         for i in 0..GRID_TRACES {
             if !self.traces[i].wants_probe() {
                 continue;
@@ -470,15 +493,20 @@ impl TerrainGrid {
             let x = Self::column_x(self.trace_index(i));
             let behind = if x + 1e-3 < hip_x { 1u8 } else { 0u8 };
             let dist = (x - hip_x).abs();
-            let better = match best {
-                None => true,
-                Some((rank, best_dist, _)) => behind < rank || (behind == rank && dist < best_dist),
-            };
-            if better {
-                best = Some((behind, dist, x));
-            }
+            wants.push((behind, dist, x));
         }
-        best.map(|(_, _, x)| x)
+        wants.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then(a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        wants.into_iter().map(|(_, _, x)| x)
+    }
+
+    /// The single most urgent column to trace this tick, or `None` when nothing
+    /// is missing. Convenience over [`Self::probes`]; the adapter casts a ray for
+    /// **each** missing column, not only this one.
+    pub fn next_probe(&self, hip_x: f32) -> Option<f32> {
+        self.probes(hip_x).next()
     }
 }
 
@@ -636,6 +664,34 @@ mod tests {
         assert!(g.sample(0.0, Some(312.0)));
         let x = g.next_probe(0.0).expect("the window is not full yet");
         assert_eq!(x, 5.0, "the nearest un-sampled column ahead is offered");
+        // The plural API agrees with the singular one.
+        assert_eq!(g.probes(0.0).next(), Some(5.0));
+    }
+
+    #[test]
+    fn probes_returns_every_missing_column_after_a_multi_cell_jump() {
+        // A fast hip crosses several grid cells in one tick. `maintain` slides
+        // the window by `n` cells and blanks `n` columns; `probes` must offer
+        // **all** of them so the adapter can refill the front in a single tick.
+        let mut g = TerrainGrid::new(0.0);
+        fill_flat(&mut g, 312.0);
+        assert_eq!(g.probes(0.0).count(), 0, "nothing missing while fresh");
+
+        // Cross 3 cells (15 px) in one tick.
+        g.maintain(15.0);
+        let missing: Vec<f32> = g.probes(15.0).collect();
+        assert_eq!(missing.len(), 3, "three newly-exposed columns: {missing:?}");
+        // They are the window's leading (farthest-ahead) columns.
+        let front = TerrainGrid::column_x(g.trace_index(GRID_TRACES - 1));
+        assert!(missing.contains(&front), "the front column must be offered");
+
+        // Filling every offered column completes the window in ONE pass; a
+        // one-ray-per-tick sampler would still be three ticks behind.
+        for x in missing {
+            assert!(g.sample(x, Some(312.0)));
+        }
+        assert!(g.is_complete());
+        assert_eq!(g.probes(15.0).count(), 0, "window refilled in one tick");
     }
 
     #[test]

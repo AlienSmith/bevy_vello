@@ -55,6 +55,12 @@ pub fn run_gpu_raytrace(
 ) {
     let commands = std::mem::take(&mut queue.commands);
     if commands.is_empty() {
+        // No rays this tick ⇒ no results this tick. Clear LAST tick's entries so
+        // a consumer that folds "the previous tick's batch" (the walker's terrain
+        // grid) does not re-stamp stale hits — re-stamping would reset those
+        // columns' sample age every tick and keep retired samples forever fresh,
+        // defeating the demand-driven refresh (GRID_HOLD_TICKS).
+        batch.entries.clear();
         return;
     }
 
@@ -153,8 +159,8 @@ pub fn run_gpu_raytrace(
                 Some((best_t, _, _, _)) => result.t < *best_t,
             };
             if replace {
-                best_per_ray[ray_idx] = pair_entities[pair_idx]
-                    .map(|e| (result.t, e, *result, pair_base[pair_idx]));
+                best_per_ray[ray_idx] =
+                    pair_entities[pair_idx].map(|e| (result.t, e, *result, pair_base[pair_idx]));
             }
         }
     }
