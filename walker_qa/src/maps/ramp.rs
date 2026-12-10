@@ -11,7 +11,9 @@
 use bevy::prelude::*;
 
 use super::one_platform::{OnePlatform, Platform};
-use super::{spawn_polygon, spawn_slab, FLOOR_HALF_LEN, FOOT_SURFACE_Y, SLAB_HALF_THICKNESS};
+use super::{
+    spawn_floor, spawn_polygon, spawn_slab, FLOOR_HALF_LEN, FOOT_SURFACE_Y, SLAB_HALF_THICKNESS,
+};
 use crate::env::env_f32;
 
 /// Default wedge rise above the platform top, px.
@@ -57,9 +59,8 @@ impl Ramp {
     }
 
     pub fn spawn(&self, commands: &mut Commands) {
-        spawn_slab(
+        spawn_floor(
             commands,
-            0.0,
             FLOOR_HALF_LEN,
             FOOT_SURFACE_Y,
             SLAB_HALF_THICKNESS,

@@ -37,8 +37,24 @@ use crate::env::env_flag;
 pub const FOOT_SURFACE_Y: f32 = 312.0;
 /// Every static slab is 40 px thick (the same floor slab every harness uses).
 pub const SLAB_HALF_THICKNESS: f32 = 20.0;
-/// Half-length of the full-width floor slab (4800 px total).
+/// Half-length of the level's floor (4800 px total).
 pub const FLOOR_HALF_LEN: f32 = 2400.0;
+/// Half-length of one floor chunk. The floor is laid as a row of flush slabs of
+/// `2·FLOOR_CHUNK_HALF_LEN` px instead of a single 4800 px slab.
+///
+/// The raytrace pipeline allocates tiles over each encoded path's **full**
+/// device-space bbox (`VELLO_COLLISION_WORLD_RATIO` = ×4: a 4800 px floor is
+/// 19200 px ≈ 1200×11 = ~13 k tiles *per ray*). A probe burst (or guard rays)
+/// then overruns the raytrace tile budget; the overflow paths come back as
+/// **unwritten result slots** (`t=0, point=(0,0)`), which the terrain grid reads
+/// as "the ground is at the probe origin" — the early-launch bug. `RAYTRACE_DEBUG=1`
+/// in `run_gpu_raytrace` shows the zero slots. Chunking keeps each path's tile
+/// span small; the BVH still culls a vertical probe to the one chunk under it.
+///
+/// 600 px chunks: a probe path is ~75×11 ≈ 830 tiles, so a full probe burst
+/// stays ~20 k tiles, and the scripted walk (hip x ≈ 173..450) stays inside the
+/// middle chunk without touching a seam.
+pub const FLOOR_CHUNK_HALF_LEN: f32 = 300.0;
 
 /// Which level the scene spawns.
 #[derive(Debug, Clone, Copy, Resource)]
@@ -204,4 +220,25 @@ fn spawn_slab(
         ),
     ));
     info!("slab: x={center_x:.0}±{half_w:.0}, top y={top_surface_y:.0}");
+}
+
+/// Spawn the level floor covering `±half_len` as a row of flush
+/// [`FLOOR_CHUNK_HALF_LEN`] slabs (see that constant for why the floor is not a
+/// single slab). Every chunk shares the same top surface, so the walkable
+/// surface is unchanged; only the raytrace per-path tile bbox shrinks.
+pub fn spawn_floor(commands: &mut Commands, half_len: f32, top_surface_y: f32, half_t: f32) {
+    let chunk_w = 2.0 * FLOOR_CHUNK_HALF_LEN;
+    let mut left = -half_len;
+    while left < half_len - 1e-3 {
+        // The final chunk is clipped so the row ends exactly at +half_len.
+        let right = (left + chunk_w).min(half_len);
+        spawn_slab(
+            commands,
+            0.5 * (left + right),
+            0.5 * (right - left),
+            top_surface_y,
+            half_t,
+        );
+        left = right;
+    }
 }
