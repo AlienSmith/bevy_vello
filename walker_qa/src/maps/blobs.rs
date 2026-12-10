@@ -32,7 +32,7 @@ use bevy_vello::{
     vello::{kurbo::Affine, peniko},
     VelloCollider,
 };
-use walker_terrain::{pack, HeightMapSource, PackPolicy, TerrainBlob};
+use walker_terrain::{pack, HeightMapSource, PackPolicy, TerrainBlob, TopStyle};
 
 /// Fill colour for the blob band (the collider debug fill paints over it once
 /// physics ticks, so this only matters on frame 0).
@@ -104,7 +104,7 @@ pub fn spawn_height_map(
         blobs.half_t
     );
     for blob in &blobs.blobs {
-        spawn_blob(commands, blob, bottom_y);
+        spawn_blob(commands, blob, bottom_y, policy.top_style);
     }
     blobs.blobs.len()
 }
@@ -114,8 +114,10 @@ pub fn spawn_height_map(
 /// The band path is y-down CCW, so both the collider and the painted scene show
 /// the same surface the packer measured. `bottom_y` is the terrain-wide flat
 /// bottom line — every blob shares it, otherwise the tile undersides step.
-fn spawn_blob(commands: &mut Commands, blob: &TerrainBlob, bottom_y: f32) {
-    let geo = blob.geometry(bottom_y);
+/// `top_style` picks smooth quads (sampled curves) or straight lines (authored
+/// steps), so stairs keep square corners.
+fn spawn_blob(commands: &mut Commands, blob: &TerrainBlob, bottom_y: f32, top_style: TopStyle) {
+    let geo = blob.geometry(bottom_y, top_style);
     let shape = path_to_ccw_quad_path(&geo.path);
     let transform = Transform::from_xyz(geo.translation.0, geo.translation.1, 0.0);
 

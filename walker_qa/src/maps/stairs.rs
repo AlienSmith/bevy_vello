@@ -142,6 +142,9 @@ impl TerrainProvider for Stairs {
             half_t: SLAB_HALF_THICKNESS,
             max_slope: f32::INFINITY,
             max_quads: STAIRS_MAX_QUADS,
+            // Square corners: a rounded riser is not a stair, and a foot plan
+            // scored against a tread must see the tread's height.
+            top_style: walker_terrain::TopStyle::Sharp,
         }
     }
 }

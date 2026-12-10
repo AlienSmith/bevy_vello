@@ -147,6 +147,7 @@ mod tests {
             // Steps are the point: never clamp them into a ramp.
             max_slope: f32::INFINITY,
             max_quads: 256,
+            top_style: crate::TopStyle::Sharp,
         };
         let blobs = pack(&s, &policy).expect("the staircase packs");
         assert_eq!(blobs.blobs.len(), 1);
@@ -179,6 +180,7 @@ mod tests {
             half_t: 20.0,
             max_slope: f32::INFINITY,
             max_quads: 256,
+            top_style: crate::TopStyle::Sharp,
         };
         let blobs = pack(&s, &policy).expect("packs");
         let top = &blobs.blobs[0].top;
@@ -190,5 +192,51 @@ mod tests {
             .filter(|w| (w[1][1] - w[0][1]).abs() < 1e-3)
             .count();
         assert_eq!(flat, 1);
+    }
+
+    /// `TopStyle::Sharp` must give a true polyline: a quad-rounded riser would
+    /// put the surface at a height the tread does not have.
+    #[test]
+    fn sharp_style_keeps_square_corners() {
+        use crate::TopStyle;
+        use kurbo::PathEl;
+
+        let s = stairs();
+        let policy = PackPolicy {
+            step: 0.0,
+            blob_w: 2_000.0,
+            seam_overlap: 0,
+            half_t: 20.0,
+            max_slope: f32::INFINITY,
+            max_quads: 256,
+            top_style: TopStyle::Sharp,
+        };
+        let blobs = pack(&s, &policy).expect("packs");
+        let geo = blobs.blobs[0].geometry(blobs.bottom_y(), TopStyle::Sharp);
+
+        assert!(
+            !geo.path
+                .elements()
+                .iter()
+                .any(|e| matches!(e, PathEl::QuadTo(..))),
+            "sharp style must not emit any quad"
+        );
+
+        // Every sample is an exact vertex of the path.
+        let mut pts: Vec<(f64, f64)> = Vec::new();
+        kurbo::flatten(&geo.path, 0.01, |el| {
+            if let PathEl::MoveTo(p) | PathEl::LineTo(p) = el {
+                pts.push((p.x, p.y));
+            }
+        });
+        for p in &blobs.blobs[0].top {
+            let lx = (p[0] as f64) - geo.translation.0 as f64;
+            let ly = (p[1] as f64) + geo.translation.1 as f64;
+            assert!(
+                pts.iter()
+                    .any(|&(x, y)| (x - lx).abs() < 1e-6 && (y - ly).abs() < 1e-6),
+                "sample {p:?} is not a path vertex"
+            );
+        }
     }
 }

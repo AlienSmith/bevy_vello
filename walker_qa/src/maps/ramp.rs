@@ -110,6 +110,8 @@ impl TerrainProvider for Ramp {
             half_t: SLAB_HALF_THICKNESS,
             max_slope: f32::INFINITY,
             max_quads: RAMP_MAX_QUADS,
+            // Straight, not rounded: the hypotenuse is a straight line.
+            top_style: walker_terrain::TopStyle::Sharp,
         }
     }
 }
@@ -145,7 +147,7 @@ mod tests {
         let ramp = Ramp::default();
         let source = ramp.height_map();
         let blobs = walker_terrain::pack(&source, &ramp.policy()).expect("the ramp packs");
-        let geo = blobs.blobs[0].geometry(blobs.bottom_y());
+        let geo = blobs.blobs[0].geometry(blobs.bottom_y(), ramp.policy().top_style);
 
         let mut pts: Vec<(f64, f64)> = Vec::new();
         flatten(&geo.path, 0.01, |el| {

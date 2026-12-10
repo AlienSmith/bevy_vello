@@ -139,7 +139,7 @@ impl TerrainBlob {
     /// The band winds **counter-clockwise as drawn** (positive shoelace with y
     /// pointing down). [`BlobGeometry::bbox`] stays in the Bevy y-up frame
     /// (`cy - y`), because the broad phase adds the entity translation to it.
-    pub fn geometry(&self, bottom_y: f32) -> BlobGeometry {
+    pub fn geometry(&self, bottom_y: f32, top_style: TopStyle) -> BlobGeometry {
         let min_x = self.top.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
         let max_x = self
             .top
@@ -157,6 +157,11 @@ impl TerrainBlob {
             let mid = |a: Point, b: Point| Point::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
             let first = top[0];
             let last = top[top.len() - 1];
+            // The top edge is either a smooth C1 quad chain (noise terrain:
+            // samples are a sampled curve, so rounding between them is the
+            // signal) or straight lines (authored stairs/boxes: a rounded
+            // corner is a wrong surface, and the gait would aim at a height the
+            // flat tread does not have).
             // The band is emitted **CCW in the y-down frame** with a flat bottom
             // — two separate traps:
             //
@@ -174,10 +179,19 @@ impl TerrainBlob {
             //    bottom chord the probes hit).
             let bottom = (bottom_y - cy) as f64;
             path.move_to(first);
-            for i in 1..top.len() - 1 {
-                path.quad_to(top[i], mid(top[i], top[i + 1]));
+            match top_style {
+                TopStyle::Smooth => {
+                    for i in 1..top.len() - 1 {
+                        path.quad_to(top[i], mid(top[i], top[i + 1]));
+                    }
+                    path.line_to(last);
+                }
+                TopStyle::Sharp => {
+                    for p in &top[1..] {
+                        path.line_to(*p);
+                    }
+                }
             }
-            path.line_to(last);
             path.line_to(Point::new(last.x, bottom));
             path.line_to(Point::new(first.x, bottom));
             path.close_path();
@@ -297,6 +311,23 @@ impl TerrainBlobs {
 // Policy + packer
 // ---------------------------------------------------------------------------
 
+/// How a blob's top polyline becomes path segments.
+///
+/// The two modes exist because a sampled noise surface and an authored one want
+/// opposite corners:
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TopStyle {
+    /// Quadratic chain through segment midpoints (C1, no corners). Right for a
+    /// sampled curve: the samples are a smooth function, so rounding between
+    /// them is signal.
+    #[default]
+    Smooth,
+    /// Straight lines between samples. Right for authored geometry (stairs,
+    /// boxes): a rounded corner is a different surface, and a foot plan scored
+    /// against a tread would aim at a height that tread does not have.
+    Sharp,
+}
+
 /// How a profile becomes blobs. Defaults are the agreed V1 numbers.
 #[derive(Debug, Clone, Copy)]
 pub struct PackPolicy {
@@ -313,6 +344,8 @@ pub struct PackPolicy {
     pub max_slope: f32,
     /// Hard cap on path segments per blob (surface quads + 3 closing edges).
     pub max_quads: usize,
+    /// Smooth quads (sampled curves) or straight lines (authored steps).
+    pub top_style: TopStyle,
 }
 
 impl Default for PackPolicy {
@@ -329,6 +362,7 @@ impl Default for PackPolicy {
             // steeper profile is terrain the score will refuse.
             max_slope: 0.55,
             max_quads: 256,
+            top_style: TopStyle::Smooth,
         }
     }
 }
@@ -599,7 +633,11 @@ mod tests {
 
         let blobs = pack(&FbmHeightMap::default(), &PackPolicy::default()).expect("packs");
         let bottom_y = blobs.bottom_y();
-        let geos: Vec<BlobGeometry> = blobs.blobs.iter().map(|b| b.geometry(bottom_y)).collect();
+        let geos: Vec<BlobGeometry> = blobs
+            .blobs
+            .iter()
+            .map(|b| b.geometry(bottom_y, TopStyle::Smooth))
+            .collect();
 
         // The gait grid probes every 5 px. Compare what the *collider path*
         // says there against the sampled profile (linear interpolation between
@@ -843,7 +881,7 @@ mod tests {
 
         let blobs = pack(&flat(312.0), &PackPolicy::default()).expect("packs");
         let blob = &blobs.blobs[1];
-        let geo = blob.geometry(blobs.bottom_y());
+        let geo = blob.geometry(blobs.bottom_y(), TopStyle::Smooth);
         assert!(matches!(
             geo.path.elements().first(),
             Some(PathEl::MoveTo(_))
@@ -936,7 +974,7 @@ mod tests {
         assert!((bottom_y - (lowest + blobs.half_t)).abs() < 1e-6);
 
         for blob in &blobs.blobs {
-            let geo = blob.geometry(bottom_y);
+            let geo = blob.geometry(bottom_y, TopStyle::Smooth);
             let mut deepest: f64 = f64::NEG_INFINITY;
             flatten(&geo.path, 0.01, |el| {
                 if let PathEl::MoveTo(p) | PathEl::LineTo(p) = el {

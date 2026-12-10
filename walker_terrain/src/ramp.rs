@@ -117,6 +117,7 @@ mod tests {
             // The ramp is authored on purpose; do not flatten it.
             max_slope: f32::INFINITY,
             max_quads: 64,
+            top_style: crate::TopStyle::Sharp,
         };
         let blobs = pack(&r, &policy).expect("the triangle packs");
         assert_eq!(blobs.blobs.len(), 1);
