@@ -15,6 +15,7 @@ pub mod kinematic;
 pub mod learned;
 pub mod observe;
 pub mod plugin;
+pub mod pose_score;
 pub mod script;
 pub mod telemetry;
 pub mod terrain_grid;

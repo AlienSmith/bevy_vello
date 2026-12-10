@@ -3,6 +3,18 @@
 use glam::Vec2;
 
 use crate::observe::{Fiction, FootState};
+use crate::terrain_grid::{TerrainGrid, GRID_TRACES};
+
+/// A fully-measured flat floor at `y`, windowed on `hip_x` — what the observer
+/// hands the gait once the probe stage has filled all 14 columns.
+pub(crate) fn flat_terrain(hip_x: f32, y: f32) -> TerrainGrid {
+    let mut g = TerrainGrid::new(hip_x);
+    for i in 0..GRID_TRACES {
+        let x = TerrainGrid::column_x(g.trace_index(i));
+        g.sample(x, Some(y));
+    }
+    g
+}
 
 pub(crate) fn fiction(
     hip: Vec2,
@@ -36,8 +48,10 @@ pub(crate) fn fiction(
         grounded: touching[0] || touching[1],
         body_contact: false,
         feet_guarded: [false; 2],
-        // No terrain information in fixtures: the all-unknown grid, which the
-        // gait reads as "today's flat-floor behaviour".
+        // A measured flat floor. The gait no longer has a fallback law: with
+        // no traced columns it holds in double support, so a fixture that
+        // expects it to walk must hand it the floor the observer would have.
+        terrain: flat_terrain(hip.x, feet[0].y),
         ..Fiction::default()
     }
 }

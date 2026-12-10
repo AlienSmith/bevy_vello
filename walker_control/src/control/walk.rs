@@ -3,6 +3,7 @@ use walker_math::LowerBodyConfig;
 
 use crate::actuate::{FootPose, Pose};
 use crate::observe::Fiction;
+use crate::pose_score::{self, ScoreInput};
 
 use super::command::{Command, LocoMode};
 use super::config::ControlConfig;
@@ -85,12 +86,10 @@ pub struct WalkingCtrl {
     /// a few px ahead of the commanded pin, so starting from the pin would
     /// command a backward first tick).
     swing_from_dx: f32,
-    /// Hip x latched at swing lift-off. The plant goes to
-    /// `hip + ½·(hip_now − hip_lift)`: the neutral point for the body's ACTUAL
-    /// travel during this swing. The stance then sweeps the foot symmetrically
-    /// around the hip at any speed, and the plan needs only a position — no
-    /// velocity sample, no stride-to-stride filter.
-    swing_hip_x: f32,
+    /// World x of the plant the 14-pose score chose, re-read every swing tick
+    /// ([`pose_score::choose`]). Latched only as the fallback for a tick whose
+    /// columns are all unmeasured, so the arc never loses its target.
+    swing_aim_x: f32,
     /// Completed swings; the first lift-off also waits out the squat ramp.
     steps: u32,
 }
@@ -109,7 +108,7 @@ impl WalkingCtrl {
             swing_leg: 0,
             pin_x: [0.0; 2],
             swing_from_dx: 0.0,
-            swing_hip_x: 0.0,
+            swing_aim_x: 0.0,
             steps: 0,
         }
     }
@@ -146,7 +145,7 @@ impl WalkingCtrl {
         let behind = |i: usize| (fiction.feet[i].pos.x - fiction.hip.x) * s;
         self.swing_leg = if behind(0) <= behind(1) { 0 } else { 1 };
         self.swing_from_dx = 0.0;
-        self.swing_hip_x = 0.0;
+        self.swing_aim_x = fiction.feet[self.swing_leg].pos.x;
     }
 }
 
@@ -188,27 +187,32 @@ impl Step for WalkingCtrl {
                     cfg.walk_double_ts.max(0.0)
                 };
                 if self.timer >= wait {
-                    // The feet are decorative horizontally: the torso drive is
-                    // the only horizontal authority, so the swing only relocates
-                    // the support point. Keep the plan purely geometric and
-                    // hip-relative:
-                    //
-                    // - start at the foot's MEASURED offset (the stance pin
-                    //   trails the real foot by the actuator's steady-state
-                    //   offset, so starting from the pin commands a backward
-                    //   first tick), and
-                    // - latch the hip x so the arc can plant at the NEUTRAL
-                    //   point for this swing's actual hip travel:
-                    //   `hip + ½·travel`. The stance then sweeps the foot
-                    //   ±½·travel around the hip, so the gait is neutral at
-                    //   whatever speed the torso drive produces. Using the
-                    //   command speed here instead is a brake whenever the
-                    //   body is slower than commanded (measured: 71 → 34
-                    //   px/s over the same script).
-                    self.swing_from_dx = fiction.feet[self.swing_leg].pos.x - fiction.hip.x;
-                    self.swing_hip_x = fiction.hip.x;
-                    self.phase = WalkPhase::Swing;
-                    self.timer = 0.0;
+                    // Ask the 14-pose score where the swing foot should land.
+                    // Only the traced columns are candidates, so a window that
+                    // has not been measured yet yields no plant and the gait
+                    // holds in double support instead of inventing an x. There
+                    // is no fallback law: an unmeasured plant is precisely the
+                    // failure the grid exists to prevent.
+                    let aim = pose_score::choose(
+                        &fiction.terrain,
+                        &ScoreInput {
+                            pin_x: self.pin_x[1 - self.swing_leg],
+                            hip_x: fiction.hip.x,
+                            v_hip_x: fiction.v_hip.x,
+                            t_remaining: self.swing_ts,
+                            max_dx,
+                            travel_sign: s,
+                        },
+                    );
+                    if let Some(aim) = aim {
+                        // Start at the foot's MEASURED offset: the actuator
+                        // holds the real foot a few px off the stance pin, so
+                        // starting from the pin commands a backward first tick.
+                        self.swing_from_dx = fiction.feet[self.swing_leg].pos.x - fiction.hip.x;
+                        self.swing_aim_x = aim.x;
+                        self.phase = WalkPhase::Swing;
+                        self.timer = 0.0;
+                    }
                 }
             }
             WalkPhase::Swing => {
@@ -230,13 +234,34 @@ impl Step for WalkingCtrl {
             }
         }
 
-        // ---- Foot targets (plain gait) ----
+        // ---- Foot targets (scored gait) ----
         let swing = self.phase == WalkPhase::Swing;
         let u = if swing {
             (self.timer / self.swing_ts.max(1e-3)).clamp(0.0, 1.0)
         } else {
             0.0
         };
+        // Re-score the plant EVERY swing tick — never freeze it. The required
+        // hip is the midpoint of the two feet; `h_ach = hip + v·T_remaining` is
+        // where the hip is predicted to be when the swing time runs out, so
+        // under constant velocity the chosen target is stationary, and under
+        // acceleration or braking it follows the body. The last tick is special
+        // only because `T = 0` makes the prediction the measurement itself.
+        if swing {
+            if let Some(aim) = pose_score::choose(
+                &fiction.terrain,
+                &ScoreInput {
+                    pin_x: self.pin_x[1 - self.swing_leg],
+                    hip_x: fiction.hip.x,
+                    v_hip_x: fiction.v_hip.x,
+                    t_remaining: (self.swing_ts - self.timer).max(0.0),
+                    max_dx,
+                    travel_sign: s,
+                },
+            ) {
+                self.swing_aim_x = aim.x;
+            }
+        }
         let mut feet = [Vec2::ZERO; 2];
         let mut stance = [true; 2];
         for i in 0..2 {
@@ -245,14 +270,10 @@ impl Step for WalkingCtrl {
                 // AND zero acceleration at both ends, so the foot does not jerk
                 // sideways at lift-off or plant.
                 let e = smootherstep01(u);
-                // Neutral plant: the foot lands at half the hip's ACTUAL travel
-                // over this swing, so the stance sweeps it ±½·travel around the
-                // hip at any speed. A displacement over the swing is already a
-                // swing-length average, so it cannot alias the gait-frequency
-                // velocity ripple the way a single `v_hip` sample did. `max_dx`
-                // is a real over-speed/reach guard only.
-                let travelled = ((fiction.hip.x - self.swing_hip_x) * s).clamp(0.0, 2.0 * max_dx);
-                let plant_dx = s * 0.5 * travelled;
+                // The scored plant, expressed hip-relative so the existing ease
+                // and the measured-offset start still apply: the foot travels
+                // from where it actually lifted off to the chosen traced column.
+                let plant_dx = self.swing_aim_x - fiction.hip.x;
                 let dx = self.swing_from_dx + (plant_dx - self.swing_from_dx) * e;
                 // `sin²` bell for the lift: zero slope at u=0 and u=1, unlike
                 // `sin`, which leaves/arrives with `π·step_height` of vertical
@@ -368,10 +389,9 @@ mod tests {
     }
 
     #[test]
-    fn the_swing_plants_at_the_neutral_offset_for_the_measured_advance() {
-        // The plan is geometric: the swing starts at the measured foot and
-        // plants at `hip + ½·(hip_now − hip_lift)`, so the stance sweeps the
-        // foot ±½·travel around the hip at whatever speed the body has.
+    fn the_swing_plants_on_a_traced_column_ahead_of_the_stance_foot() {
+        // The plant is now scored: it is one of the 14 traced columns, ahead of
+        // the pin in the travel direction and inside the leg's half-stride.
         let low = LowerBodyConfig::default();
         let cfg = ControlConfig::default();
         let a = 0.5 * 120.0 * low.swing_duration_ts;
@@ -400,7 +420,6 @@ mod tests {
             }
         }
         let leg = c.swing_leg;
-        let hip_lift = out.pose.hip.x;
         // u = 0: the arc starts exactly at the measured foot.
         assert!(
             (foot_pos(&out, leg).x - (-a)).abs() < 1e-3,
@@ -409,7 +428,7 @@ mod tests {
             -a
         );
 
-        // Last swing tick: the target sits at half the swing's hip travel.
+        let pin = c.pin_x[1 - leg];
         let mut last = out;
         for _ in 0..400 {
             hip_x += 120.0 * DT;
@@ -425,24 +444,29 @@ mod tests {
             }
             last = next;
         }
-        let travel = last.pose.hip.x - hip_lift;
-        let offset = foot_pos(&last, leg).x - last.pose.hip.x;
+        let plant = foot_pos(&last, leg).x;
+        const G: f32 = crate::terrain_grid::GRID_SPACING;
         assert!(
-            (offset - 0.5 * travel).abs() < 1.5,
-            "neutral plant: offset {offset} vs half-travel {}",
-            0.5 * travel
+            (plant / G - (plant / G).round()).abs() < 0.05,
+            "the plant must be a traced column, got {plant}"
         );
+        assert!(plant > pin, "plant {plant} must be ahead of the pin {pin}");
+        let depth = cfg.walk_hip_height;
+        let reach = low.thigh_len + low.calf_len;
+        let max_dx = (reach * reach - depth * depth).max(1.0).sqrt() * 0.9;
         assert!(
-            travel > 10.0,
-            "the hip actually advanced in the test: {travel}"
+            0.5 * (plant - pin) <= max_dx + 1.5,
+            "half-stride {} exceeds the reach {max_dx}",
+            0.5 * (plant - pin)
         );
     }
 
     #[test]
-    fn the_swing_plan_reads_position_not_measured_velocity() {
-        // The plant is sized by the hip's displacement over the swing, never by
-        // the measured velocity sample. The gait-frequency velocity ripple must
-        // not change a single commanded foot x.
+    fn the_swing_plan_reads_the_measured_hip_velocity() {
+        // The pose score predicts the landing hip from v_hip, so a faster body
+        // must aim its plant further ahead. (The old neutral-travel law was
+        // deliberately velocity-independent; this law replaces it, and that is
+        // the whole point of the score.)
         let low = LowerBodyConfig::default();
         let cfg = ControlConfig::default();
         let a = 0.5 * 120.0 * low.swing_duration_ts;
@@ -490,11 +514,30 @@ mod tests {
             !foot_is_stance(&o_fast, leg),
             "the fast twin must be in the same swing"
         );
+        // Early in the swing the ease keeps both feet near the lift-off point;
+        // step on to mid-swing, where the aims have actually diverged.
+        for _ in 0..10 {
+            hip_x += 120.0 * DT;
+            o_slow = c_slow.step(
+                &Command::walk(120.0),
+                &moving_fic(hip_x, a, 0.0),
+                &cfg,
+                DT,
+                1.0,
+            );
+            o_fast = c_fast.step(
+                &Command::walk(120.0),
+                &moving_fic(hip_x, a, 400.0),
+                &cfg,
+                DT,
+                1.0,
+            );
+        }
+        let slow = foot_pos(&o_slow, leg).x;
+        let fast = foot_pos(&o_fast, leg).x;
         assert!(
-            (foot_pos(&o_slow, leg).x - foot_pos(&o_fast, leg).x).abs() < 1e-4,
-            "the foot target must not depend on the measured hip velocity: {} vs {}",
-            foot_pos(&o_slow, leg).x,
-            foot_pos(&o_fast, leg).x
+            fast > slow + 1.0,
+            "a faster hip must aim further ahead: fast {fast} vs slow {slow}"
         );
     }
 
