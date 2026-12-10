@@ -951,4 +951,50 @@ mod tests {
             );
         }
     }
+
+    /// A tall height map is **clamped**, never rejected: the policy's
+    /// `max_slope` rewrite bounds every sampled step, so packing still passes
+    /// its audits. What does grow is each blob's band height — the shared bottom
+    /// sits one `half_t` below the lowest point on the whole terrain, so the
+    /// per-path bbox grows with the peak-to-trough range, and with it the
+    /// raytrace tiles each blob needs.
+    #[test]
+    fn a_big_amplitude_is_clamped_instead_of_rejected() {
+        let mut height = FbmHeightMap::default();
+        height.amp = 120.0;
+        let policy = PackPolicy::default();
+        let blobs = pack(&height, &policy).expect("a tall map still packs");
+
+        for blob in &blobs.blobs {
+            for w in blob.top.windows(2) {
+                let dx = w[1][0] - w[0][0];
+                if dx > 1e-6 {
+                    let slope = ((w[1][1] - w[0][1]) / dx).abs();
+                    assert!(
+                        slope <= policy.max_slope + 1e-3,
+                        "slope {slope} at x={}",
+                        w[0][0]
+                    );
+                }
+            }
+        }
+
+        let lo = blobs
+            .blobs
+            .iter()
+            .flat_map(|b| b.top.iter())
+            .map(|p| p[1])
+            .fold(f32::INFINITY, f32::min);
+        let hi = blobs
+            .blobs
+            .iter()
+            .flat_map(|b| b.top.iter())
+            .map(|p| p[1])
+            .fold(f32::NEG_INFINITY, f32::max);
+        // The clamp bends the profile hard but keeps real relief (a 120 px
+        // amplitude ends up ~145 px peak-to-trough at the default 20 px step).
+        assert!(hi - lo > 100.0, "relief {:.0}", hi - lo);
+        // ...and every band is that tall, which is the tile cost of a big map.
+        assert!(blobs.bottom_y() - lo > (hi - lo) + blobs.half_t - 1e-3);
+    }
 }
