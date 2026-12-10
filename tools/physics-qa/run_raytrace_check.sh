@@ -27,8 +27,10 @@ CSV=tmp/walker_qa/$TAG.csv
 fail=0
 
 # (3) the comparison must actually have run.
-if ! grep -q "\[raytrace-cmp\].*pairs=" "$LOG"; then
-  echo "FAIL: no raytrace batches were compared (RAYTRACE_DEBUG not active?)"
+# The per-tick summary is only printed when something is off, so detect that
+# the comparison ran from its activation banner / one-shot scene dump instead.
+if ! grep -qE "\[raytrace-(cmp|scene)\]" "$LOG"; then
+  echo "FAIL: the CPU reference trace never ran (RAYTRACE_DEBUG not active?)"
   fail=1
 fi
 

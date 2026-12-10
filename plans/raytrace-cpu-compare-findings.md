@@ -55,6 +55,29 @@ comparison treats a point-agreeing index difference as benign (`idx_only`).
 If a path-element index is ever needed, `path_coarse_raytrace` can emit
 `(cubic.tag_byte >> 2) - path_info[path_ix].dash_start` instead.
 
+## Ray-based tile allocation (study_vello, implemented)
+
+`tile_alloc_raytrace.wgsl` no longer allocates the path's full bbox. The ray for
+that path (1:1 with the draw object) is intersected with the bbox via a slab
+test; tiles are allocated only around the entry→exit segment (expanded by one
+tile and clamped to the bbox). `render.rs` passes `ray_data` to the tile-alloc
+dispatch, and `path_coarse`/`raytrace_reduce` already derive their tile ranges
+from `path.bbox`, so the clipped rect flows through unchanged.
+
+Evidence, `cargo run -p raytrace --bin floor_scene_repro` (see
+[`../study_vello/examples/raytrace/README.md`]):
+
+- vertical probes on the original 19200 px floor: **all 14..32 paths pass**
+  (before: 5+ paths came back zeroed);
+- floor widths 1200..19200 px with 14 rays: all pass.
+
+Residual limitation, deliberately demonstrated by the horizontal sweep: a ray
+running ALONG a very long collider still spans the whole bbox, so allocation is
+O(ray length), not O(1). The repro's horizontal rays hit the top edge mid-floor
+and still overrun the budget from **10 paths** (later slots zeroed,
+`[oooooooo..]`). Chunking large colliders therefore remains necessary; the
+walker QA floor stays chunked at 600 px.
+
 ## Catching it early (cheap safety nets)
 
 We got lucky that a flat quad is easy to reason about; these make the failure
