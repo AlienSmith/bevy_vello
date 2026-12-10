@@ -1,0 +1,18 @@
+[package]
+name = "walker_terrain"
+description = "Pure terrain generation: a height-map source trait, the FBM source, and the packer that cuts a height profile into horizontal collider blobs."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+# The only noise dependency, and it is CPU-side: the GPU fog noise texture is a
+# different thing and cannot be sampled on the CPU at map build time.
+fastnoise-lite = "1.1"
+# The blob asset format is a reviewable text file; see plans/terrain-blobs-packer.md.
+serde = { version = "1", features = ["derive"] }
+ron = "0.8"
+# BezPath / Rect for the shared blob geometry builder. No bevy here by design.
+kurbo = "0.11"

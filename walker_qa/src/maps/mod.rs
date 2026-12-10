@@ -8,10 +8,12 @@
 //! larger y is lower, so a platform's top surface sits at
 //! `FOOT_SURFACE_Y − rise`.
 
+mod fbm;
 mod flat;
 mod one_platform;
 mod ramp;
 
+pub use fbm::FbmTerrain;
 pub use flat::FlatGround;
 pub use one_platform::OnePlatform;
 pub use ramp::Ramp;
@@ -65,6 +67,8 @@ pub enum Map {
     Platform(OnePlatform),
     /// A platform with a tilted (triangular wedge) top surface.
     Ramp(Ramp),
+    /// A procedural FBM heightfield spawned as quad-Bezier bands.
+    Fbm(FbmTerrain),
 }
 
 impl Map {
@@ -76,6 +80,7 @@ impl Map {
         match name.as_str() {
             "platforms" | "platform" | "one_platform" => Map::Platform(OnePlatform::from_env()),
             "ramp" | "tilt" | "slope" | "tilted_platform" => Map::Ramp(Ramp::from_env()),
+            "fbm" | "noise" | "terrain" | "hills" => Map::Fbm(FbmTerrain::from_env()),
             "flat" | "flat_ground" => Map::Flat(FlatGround::new()),
             "" if env_flag("PLATFORMS") => Map::Platform(OnePlatform::from_env()),
             "" => Map::Flat(FlatGround::new()),
@@ -92,6 +97,7 @@ impl Map {
             Map::Flat(map) => map.name(),
             Map::Platform(map) => map.name(),
             Map::Ramp(map) => map.name(),
+            Map::Fbm(map) => map.name(),
         }
     }
 
@@ -101,6 +107,7 @@ impl Map {
             Map::Flat(map) => map.spawn(commands),
             Map::Platform(map) => map.spawn(commands),
             Map::Ramp(map) => map.spawn(commands),
+            Map::Fbm(map) => map.spawn(commands),
         }
     }
 }

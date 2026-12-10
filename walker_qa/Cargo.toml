@@ -23,3 +23,5 @@ walker_math = { path = "../walker_math" }
 # Deploy path: `POLICY=path.json` loads a trained `PolicyBundle` (walker_nn)
 # into a Deploy-mode `LearnedCtrl` behind the same `Step` seam (plan §7).
 walker_nn = { path = "../walker_nn" }
+# Procedural terrain: the height-map source trait and the blob packer.
+walker_terrain = { path = "../walker_terrain" }
