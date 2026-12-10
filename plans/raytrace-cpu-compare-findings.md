@@ -60,7 +60,10 @@ If a path-element index is ever needed, `path_coarse_raytrace` can emit
 `tile_alloc_raytrace.wgsl` no longer allocates the path's full bbox. The ray for
 that path (1:1 with the draw object) is intersected with the bbox via a slab
 test; tiles are allocated only around the entry→exit segment (expanded by one
-tile and clamped to the bbox). `render.rs` passes `ray_data` to the tile-alloc
+tile and clamped to the bbox). Edge cases: tile ranges are `floor(min)` /
+`floor(max)+1` — half-open and asymmetric — so the slab test is done against
+the bbox inflated by one tile on both sides, otherwise a ray lying exactly on
+the max edge/corner loses its tiles (observed and fixed via the QA check). `render.rs` passes `ray_data` to the tile-alloc
 dispatch, and `path_coarse`/`raytrace_reduce` already derive their tile ranges
 from `path.bbox`, so the clipped rect flows through unchanged.
 
