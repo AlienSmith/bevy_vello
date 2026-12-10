@@ -14,7 +14,7 @@ mod flat;
 mod one_platform;
 mod ramp;
 
-pub use blobs::spawn_height_map;
+pub use blobs::{spawn_terrain, TerrainProvider};
 pub use fbm::FbmTerrain;
 pub use flat::FlatGround;
 pub use one_platform::OnePlatform;

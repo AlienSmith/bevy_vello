@@ -40,6 +40,40 @@ fn body_color() -> peniko::Color {
     peniko::Color::rgb(0.55, 0.6, 0.55)
 }
 
+// ---------------------------------------------------------------------------
+// The provider trait every generated level implements
+// ---------------------------------------------------------------------------
+
+/// A level whose ground is **generated from a height map**.
+///
+/// This is the map-level contract on top of [`HeightMapSource`]: a provider
+/// hands back the surface to sample plus the [`PackPolicy`] that decides how it
+/// is cut into collider blobs. Implemented by the noise map ([`FbmTerrain`]) and
+/// by the authored ramp ([`Ramp`]), so both levels are "a provider plus
+/// [`spawn_terrain`]" and neither can drift from the packing rules.
+///
+/// [`FbmTerrain`]: super::FbmTerrain
+/// [`Ramp`]: super::Ramp
+pub trait TerrainProvider {
+    /// The height map this level is built from.
+    type Source: HeightMapSource;
+
+    /// The surface to sample, in world y-down coordinates.
+    fn height_map(&self) -> Self::Source;
+
+    /// How that surface becomes collider blobs.
+    fn policy(&self) -> PackPolicy;
+}
+
+/// Pack `provider`'s height map and spawn one collider per blob.
+///
+/// Thin wrapper over [`spawn_height_map`] so a map only has to name its
+/// provider, never its own packing or frame handling.
+pub fn spawn_terrain<P: TerrainProvider>(commands: &mut Commands, provider: &P) -> usize {
+    let source = provider.height_map();
+    spawn_height_map(commands, &source, &provider.policy())
+}
+
 /// Pack `source` under `policy` and spawn one collider per blob.
 ///
 /// Returns how many blobs were spawned (0 when the pack audits fail — the

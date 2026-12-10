@@ -17,7 +17,10 @@ use bevy::prelude::*;
 use walker_terrain::{PackPolicy, RampHeightMap};
 
 use super::one_platform::OnePlatform;
-use super::{spawn_floor, spawn_height_map, FLOOR_HALF_LEN, FOOT_SURFACE_Y, SLAB_HALF_THICKNESS};
+use super::{
+    spawn_floor, spawn_terrain, TerrainProvider, FLOOR_HALF_LEN, FOOT_SURFACE_Y,
+    SLAB_HALF_THICKNESS,
+};
 use crate::env::env_f32;
 
 /// Default apex height above the floor line, px.
@@ -62,28 +65,6 @@ impl Ramp {
         "ramp"
     }
 
-    /// The height map this map is generated from: a straight triangle edge.
-    pub fn height_map(&self) -> RampHeightMap {
-        RampHeightMap::new(self.x0, self.x1, FOOT_SURFACE_Y, self.rise)
-    }
-
-    /// Packing policy: one band, no slope clamp, thickness of a floor slab.
-    ///
-    /// `max_slope` is infinite on purpose — a slope clamp would flatten the
-    /// authored triangle into a staircase; slope gates belong to the gait, not
-    /// to a hand-authored ramp. `blob_w` covers the whole span so the ramp is a
-    /// single collider instead of a chain of steps.
-    pub fn policy(&self) -> PackPolicy {
-        PackPolicy {
-            step: 0.0,
-            blob_w: (self.x1 - self.x0).abs() + 1.0,
-            seam_overlap: 0,
-            half_t: SLAB_HALF_THICKNESS,
-            max_slope: f32::INFINITY,
-            max_quads: RAMP_MAX_QUADS,
-        }
-    }
-
     pub fn spawn(&self, commands: &mut Commands) {
         spawn_floor(
             commands,
@@ -101,8 +82,34 @@ impl Ramp {
             FOOT_SURFACE_Y,
             source.apex_y()
         );
-        if spawn_height_map(commands, &source, &self.policy()) == 0 {
+        if spawn_terrain(commands, self) == 0 {
             error!("ramp: the height map produced no blobs (see the pack errors above)");
+        }
+    }
+}
+
+impl TerrainProvider for Ramp {
+    type Source = RampHeightMap;
+
+    /// The ramp's surface: a straight triangle edge on the floor.
+    fn height_map(&self) -> RampHeightMap {
+        RampHeightMap::new(self.x0, self.x1, FOOT_SURFACE_Y, self.rise)
+    }
+
+    /// One band, no slope clamp, one floor slab thick.
+    ///
+    /// `max_slope` is infinite on purpose — a slope clamp would flatten the
+    /// authored triangle into a staircase; slope gates belong to the gait, not
+    /// to a hand-authored ramp. `blob_w` covers the whole span so the ramp is a
+    /// single collider instead of a chain of steps.
+    fn policy(&self) -> PackPolicy {
+        PackPolicy {
+            step: 0.0,
+            blob_w: (self.x1 - self.x0).abs() + 1.0,
+            seam_overlap: 0,
+            half_t: SLAB_HALF_THICKNESS,
+            max_slope: f32::INFINITY,
+            max_quads: RAMP_MAX_QUADS,
         }
     }
 }

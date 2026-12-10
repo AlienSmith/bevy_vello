@@ -33,7 +33,7 @@
 use bevy::prelude::*;
 use walker_terrain::{FbmHeightMap, NoiseKind, PackPolicy};
 
-use super::spawn_height_map;
+use super::{spawn_terrain, TerrainProvider};
 use crate::env::env_f32;
 
 /// The QA map's parameters: the height source and the packing policy.
@@ -116,9 +116,23 @@ impl FbmTerrain {
     /// Pack the height map and spawn one static collider per blob.
     ///
     /// All of the packing and the y-down CCW path construction lives in
-    /// [`spawn_height_map`]; this map only owns the env-driven parameters.
+    /// [`spawn_terrain`]; this map only owns the env-driven parameters.
     pub fn spawn(&self, commands: &mut Commands) {
-        spawn_height_map(commands, &self.height, &self.policy);
+        spawn_terrain(commands, self);
+    }
+}
+
+impl TerrainProvider for FbmTerrain {
+    type Source = FbmHeightMap;
+
+    /// The procedural noise surface.
+    fn height_map(&self) -> FbmHeightMap {
+        self.height
+    }
+
+    /// Blob width / seam overlap / slope clamp, as tuned from the `FBM_*` keys.
+    fn policy(&self) -> PackPolicy {
+        self.policy
     }
 }
 
