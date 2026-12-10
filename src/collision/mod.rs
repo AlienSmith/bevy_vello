@@ -268,6 +268,51 @@ use vello_physics::{Particle, FRAME_PARTICLES_COUNT};
 
 use crate::collision::broad_phase::BroadPhaseSimple;
 
+/// "Bright red alert": the GPU bump allocator signalled that a stage ran out
+/// of space (`failed != 0`), so that dispatch dropped primitives/paths and
+/// every result derived from it is incomplete. This is the direct signal —
+/// never infer pipeline failure from bad/missing results. Rate-limited to the
+/// first few occurrences and then roughly once a minute at 60 Hz.
+pub(crate) fn alert_bump_failed(pipeline: &str, bump: &vello::BumpAllocators) {
+    if bump.failed == 0 {
+        return;
+    }
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 5 && n % 3600 != 0 {
+        return;
+    }
+    const STAGES: [(u32, &str); 9] = [
+        (0x1, "binning"),
+        (0x2, "tile_alloc"),
+        (0x4, "path_coarse"),
+        (0x8, "coarse"),
+        (0x10, "pattern"),
+        (0x20, "fine_setup"),
+        (0x40, "shadow_lines"),
+        (0x80, "shadow_vertex"),
+        (0x100, "instance"),
+    ];
+    let failed: Vec<&str> = STAGES
+        .iter()
+        .filter(|(bit, _)| bump.failed & bit != 0)
+        .map(|(_, name)| *name)
+        .collect();
+    eprintln!(
+        "\n\x1b[41;97m!!! GPU {pipeline} PIPELINE OVERFLOW: bump.failed=0x{:x} [{}] !!!\x1b[0m\n  \
+         primitives/paths were DROPPED, results from this dispatch are incomplete. \
+         used: tiles={} segments={} cubics={} binning={} (stage bits: shader/shared/bump.wgsl). \
+         Chunk/reduce the offending colliders or raise the pipeline buffer sizes.\n",
+        bump.failed,
+        failed.join(","),
+        bump.tile,
+        bump.segments,
+        bump.cubics,
+        bump.binning,
+    );
+}
+
 /// Runs GPU collision detection synchronously from the main world.
 /// Shares the `vello::Renderer` with the rendering pipeline via `Arc<Mutex<>>`
 /// to avoid duplicating GPU buffer allocations.
@@ -293,11 +338,18 @@ impl GpuCollisionRunner {
 
     /// Run GPU collision detection synchronously.
     /// Blocks until the GPU results are available.
-    pub fn run_collision(&self, scene: &CollisionScene) -> Vec<CollisionResult> {
+    ///
+    /// Also returns the bump allocator state: `bump.failed != 0` means the GPU
+    /// dropped primitives and the result vector is incomplete. Callers should
+    /// pass it to [`alert_bump_failed`].
+    pub fn run_collision(
+        &self,
+        scene: &CollisionScene,
+    ) -> (Vec<CollisionResult>, vello::BumpAllocators) {
         let mut renderer = self.renderer.lock().unwrap();
         vello::util::block_on_wgpu(
             &self.device,
-            renderer.render_collision_async(&self.device, &self.queue, scene),
+            renderer.render_collision_with_diagnostics_async(&self.device, &self.queue, scene),
         )
         .unwrap()
         .unwrap_or_default()
@@ -480,12 +532,18 @@ impl GpuRayTraceRunner {
 
     /// Run GPU ray tracing synchronously on the given scene.
     /// Blocks until the GPU results are available.
-    /// Returns one [`vello::RayTraceResult`] per encoded (ray, shape) pair.
-    pub fn run_raytrace(&self, scene: &vello::RayTraceScene) -> Vec<vello::RayTraceResult> {
+    /// Returns one [`vello::RayTraceResult`] per encoded (ray, shape) pair, plus
+    /// the bump allocator state: `bump.failed != 0` means paths were dropped
+    /// (their result slots stay zeroed). Callers should pass it to
+    /// [`alert_bump_failed`].
+    pub fn run_raytrace(
+        &self,
+        scene: &vello::RayTraceScene,
+    ) -> (Vec<vello::RayTraceResult>, vello::BumpAllocators) {
         let mut renderer = self.renderer.lock().unwrap();
         vello::util::block_on_wgpu(
             &self.device,
-            renderer.render_raytrace_async(&self.device, &self.queue, scene.data()),
+            renderer.render_raytrace_with_diagnostics_async(&self.device, &self.queue, scene.data()),
         )
         .unwrap()
         .unwrap_or_default()

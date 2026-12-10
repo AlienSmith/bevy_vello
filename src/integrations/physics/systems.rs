@@ -3,9 +3,9 @@ use std::cmp::max;
 use crate::{
     affine_to_mat4,
     collision::{
-        CollisionEventBatch, CollisionEventEntry, CollisionOverride, GpuCollisionRunner,
-        RemovedColliders, VelloCollisionBroadPhase, VelloCollisionEvent, VelloCollisionWorld,
-        VELLO_COLLISION_WORLD_RATIO,
+        alert_bump_failed, CollisionEventBatch, CollisionEventEntry, CollisionOverride,
+        GpuCollisionRunner, RemovedColliders, VelloCollisionBroadPhase, VelloCollisionEvent,
+        VelloCollisionWorld, VELLO_COLLISION_WORLD_RATIO,
     },
     integrations::physics::{
         CharacterAngularConstraintEvent, CharacterDistanceConstraintEvent,
@@ -330,7 +330,10 @@ pub fn run_gpu_collision(
 
     // Step 4: Run GPU collision synchronously
     if !pairs.is_empty() {
-        let results = collision_runner.run_collision(&scene);
+        let (results, bump) = collision_runner.run_collision(&scene);
+        // Direct GPU failure signal: non-zero `failed` means primitives were
+        // dropped and these results are incomplete.
+        alert_bump_failed("collision", &bump);
         let scaling = 1.0 / VELLO_COLLISION_WORLD_RATIO;
         for ((entity_a, entity_b), result) in pairs.iter().zip(results.iter()) {
             if result.a_position_normal[2] != 0.0 || result.a_position_normal[3] != 0.0 {

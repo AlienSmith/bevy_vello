@@ -35,7 +35,7 @@ if ! grep -qE "\[raytrace-(cmp|scene)\]" "$LOG"; then
 fi
 
 # (2) any real GPU/CPU disagreement.
-PATTERN="ZERO-SLOT|ZERO-RESULT|gpu-hit/cpu-miss|gpu-miss/cpu-hit| T gpu=| POINT gpu="
+PATTERN="ZERO-SLOT|ZERO-RESULT|gpu-hit/cpu-miss|gpu-miss/cpu-hit| T gpu=| POINT gpu=|PIPELINE OVERFLOW"
 if grep -qE "$PATTERN" "$LOG"; then
   echo "FAIL: GPU/CPU raytrace disagreement:"
   grep -nE "$PATTERN" "$LOG" | head -12 || true

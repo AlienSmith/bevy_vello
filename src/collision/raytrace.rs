@@ -2,8 +2,8 @@ use bevy::prelude::*;
 
 use crate::{
     collision::{
-        GpuRayTraceRunner, RayTraceBatch, RayTraceBatchEntry, VelloCollisionBroadPhase,
-        VelloRayTraceCommand, VELLO_COLLISION_WORLD_RATIO,
+        alert_bump_failed, GpuRayTraceRunner, RayTraceBatch, RayTraceBatchEntry,
+        VelloCollisionBroadPhase, VelloRayTraceCommand, VELLO_COLLISION_WORLD_RATIO,
     },
     mat4_to_affine, VelloCollider,
 };
@@ -400,8 +400,10 @@ pub fn run_gpu_raytrace(
         );
     }
 
-    // GPU execution
-    let results = ray_runner.run_raytrace(&scene);
+    // GPU execution. `bump.failed != 0` is the pipeline's own "I dropped
+    // paths" signal — surface it loudly before trusting the results.
+    let (results, bump) = ray_runner.run_raytrace(&scene);
+    alert_bump_failed("raytrace", &bump);
 
     // ── CPU reference comparison (RAYTRACE_DEBUG=1) ───────────────────────
     // Trace every pair on the CPU against the exact same affine the encoder

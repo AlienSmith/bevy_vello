@@ -74,12 +74,35 @@ Evidence, `cargo run -p raytrace --bin floor_scene_repro` (see
   (before: 5+ paths came back zeroed);
 - floor widths 1200..19200 px with 14 rays: all pass.
 
-Residual limitation, deliberately demonstrated by the horizontal sweep: a ray
-running ALONG a very long collider still spans the whole bbox, so allocation is
-O(ray length), not O(1). The repro's horizontal rays hit the top edge mid-floor
-and still overrun the budget from **10 paths** (later slots zeroed,
-`[oooooooo..]`). Chunking large colliders therefore remains necessary; the
-walker QA floor stays chunked at 600 px.
+Residual limitation: a ray running ALONG a very long collider still spans the
+whole bbox, so allocation is O(ray length), not O(1). In the current repro 96
+horizontal rays (the most that fit inside the 19200 px floor) still fit the 2M
+tile budget. The earlier "zeroed from 10 horizontal paths" observation was the
+invalid-dispatch bug below, not the tile budget. Chunking large colliders
+therefore remains the complementary measure; the walker QA floor stays chunked
+at 600 px.
+
+## Direct GPU failure signal (`bump.failed`)
+
+The bump allocator state is now packed into the **tail of the results download
+buffer** with a GPU `Recording::copy_buf` (results at the head), so results and
+diagnostics share one buffer and **one host map** (`render_*_with_diagnostics_async`;
+`run_collision`/`run_raytrace` return `(results, BumpAllocators)`).
+[`alert_bump_failed`](src/collision/mod.rs) prints a bright-red
+`GPU <pipeline> PIPELINE OVERFLOW: bump.failed=0x… [stage…]` alert with the stage
+bits and used counters. Verified by temporarily shrinking the tile buffer: the
+walker logs `bump.failed=0x2 [tile_alloc] … tiles=462 segments=0`, and
+`run_raytrace_check.sh` now fails on that alert.
+
+Reading the signal immediately paid off: in a case that still returned zeroed
+results, `bump.failed` was **0**. That ruled out allocation failure and exposed
+the second bug — `fine_setup_collision` writes the raw *tile count* into the
+indirect dispatch, but `fine_raytrace` (256 threads per tile index) needs the
+**workgroup count** `ceil(tiles/256)`. Past 65535 tiles the dispatch exceeded
+`max_compute_workgroups_per_dimension` and was silently skipped, leaving all
+result slots zeroed with no allocation error. Fixed with a dedicated
+`fine_setup_raytrace.wgsl`; `fine_setup_collision` must keep the tile count for
+the 9x9 `fine_collision`, which indexes by `workgroup_id`.
 
 ## Catching it early (cheap safety nets)
 
