@@ -43,6 +43,47 @@ fn cubic_count(path: &vello::kurbo::BezPath) -> u32 {
         .count() as u32
 }
 
+/// An untouched raytrace result slot is all zeros, which every consumer reads
+/// as a hit at `t=0, point=(0,0)`. A genuine hit there is impossible in this
+/// pipeline (a t=0 hit carries the ray origin, never `(0,0)`), so this is the
+/// exact signature of the GPU dropping a path — e.g. the per-path tile budget
+/// overrunning on a huge collider (see
+/// `plans/raytrace-cpu-compare-findings.md`). Detecting it costs two compares
+/// and turns silent corruption into a miss plus a warning.
+#[inline]
+fn is_unwritten_slot(r: &vello::RayTraceResult) -> bool {
+    r.t == 0.0 && r.point_x == 0.0 && r.point_y == 0.0
+}
+
+/// Vello raytrace tiles are 16 device px square, allocated over each path's full
+/// device-space bbox. Emitted batches whose estimated tile footprint exceeds
+/// this are at risk of the pipeline silently dropping paths (observed around
+/// ~5e4); warn well before it.
+const RAYTRACE_TILE_PX: f64 = 16.0;
+const RAYTRACE_TILE_WARN: f64 = 40_000.0;
+
+/// Rate-limited warning for the "spot the bug without luck" safety nets. Logs
+/// the first few occurrences and then roughly once a minute at 60 Hz.
+fn warn_ratelimited(key: u8, msg: &str) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static COUNTS: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+    let n = COUNTS[key as usize].fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 5 || n % 3600 == 0 {
+        eprintln!("[raytrace] WARNING ({n}): {msg}");
+    }
+}
+
+/// Estimate the raytrace tile footprint of one encoded shape. The affine the
+/// encoder receives already includes the x[`VELLO_COLLISION_WORLD_RATIO`] scale,
+/// so its coefficients take local units straight to device pixels.
+fn estimated_tiles(shape: &vello::kurbo::BezPath, affine: vello::kurbo::Affine) -> f64 {
+    let bb = vello::kurbo::Shape::bounding_box(shape);
+    let c = affine.as_coeffs();
+    let w = bb.width() * (c[0].abs() + c[2].abs());
+    let h = bb.height() * (c[1].abs() + c[3].abs());
+    (w / RAYTRACE_TILE_PX).ceil().max(1.0) * (h / RAYTRACE_TILE_PX).ceil().max(1.0)
+}
+
 /// BVH candidates for one queued ray, sorted by AABB entry distance.
 struct RayCandidates {
     cmd: VelloRayTraceCommand,
@@ -256,6 +297,7 @@ pub fn run_gpu_raytrace(
     // with `results[pair_idx]`.
     let mut pair_cpu_hits: Vec<Option<(f64, u32)>> = Vec::new();
     let mut zero_segment_skips: usize = 0;
+    let mut est_tiles_total: f64 = 0.0;
     let mut base: u32 = 0;
 
     for (ray_idx, rc) in ray_candidates.iter().enumerate() {
@@ -300,6 +342,7 @@ pub fn run_gpu_raytrace(
                 pair_ray_indices.push(ray_idx);
                 pair_entities.push(Some(entity));
                 pair_base.push(base);
+                est_tiles_total += estimated_tiles(&collider.shape, affine);
                 if debug {
                     pair_cpu_hits.push(cpu_nearest_hit(
                         ray_origin_vello,
@@ -340,6 +383,23 @@ pub fn run_gpu_raytrace(
         }
     }
 
+    // Proactive budget warning: the GPU allocates tiles over each path's full
+    // device-space bbox and silently drops paths past its budget. Flag a batch
+    // whose estimated footprint is near that danger zone *before* the results
+    // come back wrong (see `plans/raytrace-cpu-compare-findings.md`).
+    if est_tiles_total > RAYTRACE_TILE_WARN && !pair_ray_indices.is_empty() {
+        warn_ratelimited(
+            1,
+            &format!(
+                "raytrace tile budget risk: {} paths x-estimate {:.0} tiles (> {:.0}); \
+                 wide colliders + many rays can drop paths (chunk large colliders)",
+                pair_ray_indices.len(),
+                est_tiles_total,
+                RAYTRACE_TILE_WARN
+            ),
+        );
+    }
+
     // GPU execution
     let results = ray_runner.run_raytrace(&scene);
 
@@ -367,6 +427,8 @@ pub fn run_gpu_raytrace(
     let num_rays = ray_candidates.len();
     let mut best_per_ray: Vec<Option<(f32, Entity, vello::RayTraceResult, u32)>> =
         vec![None; num_rays];
+    // Slots the GPU dropped (all-zero results); surfaced below.
+    let mut unwritten_slots = 0usize;
 
     for (pair_idx, result) in results.iter().enumerate() {
         if pair_idx >= pair_ray_indices.len() {
@@ -376,7 +438,12 @@ pub fn run_gpu_raytrace(
         if ray_idx >= num_rays {
             continue;
         }
-        // t >= 0 means a hit; take the smallest positive t
+        // t >= 0 means a hit; take the smallest positive t. A zeroed slot is
+        // never a real hit: a dropped GPU path, rejected with a warning below.
+        if is_unwritten_slot(result) {
+            unwritten_slots += 1;
+            continue;
+        }
         if result.t >= 0.0 {
             let replace = match &best_per_ray[ray_idx] {
                 None => true,
@@ -418,6 +485,19 @@ pub fn run_gpu_raytrace(
                 });
             }
         }
+    }
+
+    if unwritten_slots > 0 {
+        warn_ratelimited(
+            0,
+            &format!(
+                "{} of {} submitted GPU paths returned all-zero (unwritten) results and were \
+                 treated as misses. The raytrace pipeline dropped them (tile/segment budget?); \
+                 run with RAYTRACE_DEBUG=1 for the CPU reference comparison.",
+                unwritten_slots,
+                pair_ray_indices.len()
+            ),
+        );
     }
 }
 

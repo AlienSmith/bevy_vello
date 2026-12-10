@@ -54,3 +54,32 @@ resolves the segment by nearest distance to the hit **point**, which is why the
 comparison treats a point-agreeing index difference as benign (`idx_only`).
 If a path-element index is ever needed, `path_coarse_raytrace` can emit
 `(cubic.tag_byte >> 2) - path_info[path_ix].dash_start` instead.
+
+## Catching it early (cheap safety nets)
+
+We got lucky that a flat quad is easy to reason about; these make the failure
+loud instead of lucky:
+
+1. **Production, defensive**: an all-zero result is never a real hit, so
+   `run_gpu_raytrace` rejects it as a miss (`is_unwritten_slot`) and logs a
+   rate-limited warning. Verified by reverting the floor to one slab: the log
+   shows `14 of 14 submitted GPU paths returned all-zero (unwritten) results
+   and were treated as misses`, and the scripted 4.07 s jump still happens
+   instead of a spurious launch.
+2. **Pre-dispatch budget warning**: the batch's tile footprint is estimated up
+   front from each shape's bbox at the encoder's affine (`estimated_tiles`).
+   The same slab logs `raytrace tile budget risk: 14 paths x-estimate 168000
+   tiles (> 40000)` *before* the GPU runs, so the cause is named at the source.
+3. **`tools/physics-qa/run_raytrace_check.sh`**: runs the jump scenario with
+   `RAYTRACE_DEBUG=1` and fails on any GPU/CPU disagreement (`ZERO-SLOT`, `T`,
+   `POINT`, hit-vs-miss), on an empty comparison (so the check can never go
+   vacuous), on early flight (airborne before 3.5 s), or when no scripted jump
+   happened. Verified to fail on the single-slab regression and pass with the
+   chunked floor.
+4. **`cargo run -p raytrace --bin many_rays_repro`** is a hard canary: it exits
+   non-zero if any path returns a zeroed/wrong result.
+
+The general rule these encode: **a zeroed raytrace result is structurally
+impossible, so assert on it** — plus a scene-independence check (CPU reference /
+path-count sweep) that does not depend on the walker's controller or the
+particular map.
