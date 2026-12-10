@@ -13,12 +13,14 @@ mod fbm;
 mod flat;
 mod one_platform;
 mod ramp;
+mod stairs;
 
 pub use blobs::{spawn_terrain, TerrainProvider};
 pub use fbm::FbmTerrain;
 pub use flat::FlatGround;
 pub use one_platform::OnePlatform;
 pub use ramp::Ramp;
+pub use stairs::Stairs;
 
 use bevy::prelude::*;
 use bevy_vello::{
@@ -69,19 +71,22 @@ pub enum Map {
     Platform(OnePlatform),
     /// One large triangular ramp rising straight off the floor.
     Ramp(Ramp),
+    /// A flight of ~40×40 px steps for climb work.
+    Stairs(Stairs),
     /// A procedural FBM heightfield spawned as quad-Bezier bands.
     Fbm(FbmTerrain),
 }
 
 impl Map {
-    /// `MAP=flat|platform|ramp`; the older `PLATFORMS=1` shorthand also selects
-    /// the platform map, and the default is flat ground.
+    /// `MAP=flat|platform|ramp|stairs|fbm`; the older `PLATFORMS=1` shorthand
+    /// also selects the platform map, and the default is flat ground.
     pub fn from_env() -> Self {
         let name = std::env::var("MAP").unwrap_or_default();
         let name = name.trim().to_ascii_lowercase();
         match name.as_str() {
             "platforms" | "platform" | "one_platform" => Map::Platform(OnePlatform::from_env()),
             "ramp" | "tilt" | "slope" | "tilted_platform" => Map::Ramp(Ramp::from_env()),
+            "stairs" | "stair" | "steps" | "step" => Map::Stairs(Stairs::from_env()),
             "fbm" | "noise" | "terrain" | "hills" => Map::Fbm(FbmTerrain::from_env()),
             "flat" | "flat_ground" => Map::Flat(FlatGround::new()),
             "" if env_flag("PLATFORMS") => Map::Platform(OnePlatform::from_env()),
@@ -99,6 +104,7 @@ impl Map {
             Map::Flat(map) => map.name(),
             Map::Platform(map) => map.name(),
             Map::Ramp(map) => map.name(),
+            Map::Stairs(map) => map.name(),
             Map::Fbm(map) => map.name(),
         }
     }
@@ -109,6 +115,7 @@ impl Map {
             Map::Flat(map) => map.spawn(commands),
             Map::Platform(map) => map.spawn(commands),
             Map::Ramp(map) => map.spawn(commands),
+            Map::Stairs(map) => map.spawn(commands),
             Map::Fbm(map) => map.spawn(commands),
         }
     }

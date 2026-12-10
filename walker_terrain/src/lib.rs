@@ -37,10 +37,12 @@ use serde::{Deserialize, Serialize};
 pub mod fbm;
 pub mod flat;
 pub mod ramp;
+pub mod stairs;
 
 pub use fbm::{FbmHeightMap, NoiseKind};
 pub use flat::{FlatHeightMap, PieceHeightMap};
 pub use ramp::RampHeightMap;
+pub use stairs::StairsHeightMap;
 
 /// Current blob-file version (`TerrainBlobs::version`).
 pub const BLOB_VERSION: u32 = 1;

@@ -1,0 +1,194 @@
+//! A staircase as a height map source.
+//!
+//! [`StairsHeightMap`] is the climb test case: `count` square-ish steps of
+//! `tread_w` run and `rise` height, ascending along +x, on a flat ground line.
+//! The packer turns it into a band whose top is the staircase itself, so the
+//! scene, the collider and the gait's 5 px terrain grid all read the same edges.
+//!
+//! # Sampling
+//!
+//! [`sample_step`](HeightMapSource::sample_step) is **half a tread**. With one
+//! sample per tread the top polyline would be a straight diagonal (each sample
+//! sits on a different step). Two samples per tread give a flat run at the tread
+//! height and then a riser spanning the second half of the tread, which is what
+//! a staircase looks like to a heightfield. Sample at the tread pitch instead
+//! and you get a ramp — see the tests.
+//!
+//! Heights are **y-down** like every other source (smaller = higher ground).
+
+use crate::HeightMapSource;
+
+/// Default tread depth, px.
+pub const DEFAULT_TREAD_W: f32 = 40.0;
+/// Default riser height, px.
+pub const DEFAULT_RISE: f32 = 40.0;
+/// Default number of steps.
+pub const DEFAULT_COUNT: u32 = 8;
+
+/// A flight of steps rising along +x.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StairsHeightMap {
+    /// Leading edge of the first step (the toe), world x.
+    pub x0: f32,
+    /// Ground line the toe sits on (y-down).
+    pub base_y: f32,
+    /// Tread depth — the run of one step, px.
+    pub tread_w: f32,
+    /// Riser height of one step, px.
+    pub rise: f32,
+    /// Number of steps.
+    pub count: u32,
+}
+
+impl StairsHeightMap {
+    /// A flight with the given geometry.
+    pub fn new(x0: f32, base_y: f32, tread_w: f32, rise: f32, count: u32) -> Self {
+        Self {
+            x0,
+            base_y,
+            tread_w,
+            rise,
+            count,
+        }
+    }
+
+    /// Far edge of the top step, world x (the vertical drop after it).
+    pub fn x1(&self) -> f32 {
+        self.x0 + self.tread_w * self.count as f32
+    }
+
+    /// Surface y of the top tread (y-down; the highest point).
+    pub fn top_y(&self) -> f32 {
+        self.base_y - self.rise * self.count.saturating_sub(1) as f32
+    }
+
+    /// Step index under `x`, clamped to the flight.
+    fn step_at(&self, x: f32) -> f32 {
+        if self.tread_w.abs() <= f32::EPSILON {
+            return 0.0;
+        }
+        let i = ((x - self.x0) / self.tread_w).floor();
+        i.clamp(0.0, self.count.saturating_sub(1) as f32)
+    }
+}
+
+impl Default for StairsHeightMap {
+    fn default() -> Self {
+        Self::new(0.0, 312.0, DEFAULT_TREAD_W, DEFAULT_RISE, DEFAULT_COUNT)
+    }
+}
+
+impl HeightMapSource for StairsHeightMap {
+    fn domain(&self) -> (f32, f32) {
+        (self.x0, self.x1())
+    }
+
+    fn height(&self, x: f32) -> f32 {
+        self.base_y - self.rise * self.step_at(x)
+    }
+
+    fn sample_step(&self) -> f32 {
+        (self.tread_w.abs() * 0.5).max(1.0)
+    }
+
+    fn describe(&self) -> String {
+        format!(
+            "stairs(x={:.1}..{:.1},tread={:.1},rise={:.1},n={})",
+            self.x0,
+            self.x1(),
+            self.tread_w,
+            self.rise,
+            self.count
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{pack, PackPolicy};
+
+    fn stairs() -> StairsHeightMap {
+        StairsHeightMap::new(455.0, 312.0, 40.0, 40.0, 8)
+    }
+
+    #[test]
+    fn the_profile_is_a_staircase() {
+        let s = stairs();
+        assert_eq!(s.domain(), (455.0, 775.0));
+        // The 8th tread is one riser below `base_y` ... seven risers up.
+        assert_eq!(s.top_y(), 312.0 - 7.0 * 40.0);
+        // Each tread is flat, and the next tread is one riser higher.
+        assert_eq!(s.height(455.0), 312.0);
+        assert_eq!(s.height(494.9), 312.0);
+        assert_eq!(s.height(495.0), 272.0);
+        assert_eq!(s.height(534.9), 272.0);
+        assert_eq!(s.height(535.0), 232.0);
+        // Clamped outside the flight.
+        assert_eq!(s.height(0.0), 312.0);
+        assert_eq!(s.height(10_000.0), s.top_y());
+        assert_eq!(
+            s.describe(),
+            "stairs(x=455.0..775.0,tread=40.0,rise=40.0,n=8)"
+        );
+    }
+
+    #[test]
+    fn half_a_tread_per_sample_keeps_the_risers() {
+        let s = stairs();
+        // Two samples per tread, so a riser is one sample step tall and the
+        // tread between two samples is flat.
+        assert_eq!(s.sample_step(), 20.0);
+        let policy = PackPolicy {
+            step: 0.0,
+            blob_w: 2_000.0,
+            seam_overlap: 0,
+            half_t: 20.0,
+            // Steps are the point: never clamp them into a ramp.
+            max_slope: f32::INFINITY,
+            max_quads: 256,
+        };
+        let blobs = pack(&s, &policy).expect("the staircase packs");
+        assert_eq!(blobs.blobs.len(), 1);
+        let top = &blobs.blobs[0].top;
+        // 8 treads * 2 samples + the closing sample at x1.
+        assert_eq!(top.len(), 17);
+        let flat = top
+            .windows(2)
+            .filter(|w| (w[1][1] - w[0][1]).abs() < 1e-3)
+            .count();
+        let risers = top
+            .windows(2)
+            .filter(|w| (w[1][1] - w[0][1]).abs() >= 40.0 - 1e-3)
+            .count();
+        // One flat pair inside each of the first seven treads, two on the last
+        // (it owns the closing sample too), and one riser between treads.
+        assert_eq!(flat, 7 + 2);
+        assert_eq!(risers, 7);
+    }
+
+    #[test]
+    fn one_sample_per_tread_would_be_a_ramp() {
+        let s = stairs();
+        // The failure mode the half-tread step avoids: sampling at the tread
+        // pitch puts one sample on each step and the top becomes a diagonal.
+        let policy = PackPolicy {
+            step: 40.0,
+            blob_w: 2_000.0,
+            seam_overlap: 0,
+            half_t: 20.0,
+            max_slope: f32::INFINITY,
+            max_quads: 256,
+        };
+        let blobs = pack(&s, &policy).expect("packs");
+        let top = &blobs.blobs[0].top;
+        assert_eq!(top.len(), 9, "one sample per tread");
+        // Every pair but the clamped closing one is a full riser: no tread is
+        // ever flat, so the "staircase" degenerates into a diagonal.
+        let flat = top
+            .windows(2)
+            .filter(|w| (w[1][1] - w[0][1]).abs() < 1e-3)
+            .count();
+        assert_eq!(flat, 1);
+    }
+}
