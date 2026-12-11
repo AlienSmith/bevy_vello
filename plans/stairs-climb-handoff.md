@@ -280,3 +280,38 @@ impulses (mass-scaled, consumed) or a positional target whose implied velocity
 is bounded; if a velocity channel is kept it must be contact-aware (skip/clamp
 when in contact along the driven axis, never drive into a surface). Never stack
 `WALK_HIP_DRIVE` and `WALK_HIP_VEL`.
+
+## Impulse + speed-capped vector drive (2026-12-11, after `ed79fd9`)
+The plan now emits a **2-D velocity vector**, delivered as an impulse (both
+axes), with the strut reference lead on both axes:
+- `v_ref_x` = pose-midpoint ref when `swing_target_drive`, else `v_cmd`;
+- `v_ref_y` = climb ref toward `hip_target_y`;
+- `plan_v = (v_ref_x, v_ref_y)` **capped DOWN** to `|v_cmd|` (never scaled up);
+- `hip_vel = plan_v`; `pose.hip = fiction.hip + plan_v·dt·drive`.
+
+Runs (`SWING_TS=0.28`, `WALK_HIP_HEIGHT=88`):
+- **Flat** (`flat_vec2`, `pd=0`): stable **226–235 px/s**, hip 89 px. No
+  regression.
+- **Stairs** (`st_vec2`, `SWING_TARGET_DRIVE=1 WALK_HIP_DRIVE=1`): **clean
+  partial climb** — hip 90→294 over ~5 treads, max foot penetration 2.3 px, no
+  chopper — then it **stalls/oscillates around x≈600**: the hip keeps rising
+  while x stalls and reverses by t≈11 s.
+- **Forcing the magnitude UP to the full command** along the climb direction
+  (`spd_stairs`) **choppers**: hip 349→8955 px, `v→±3000`. So the cap is a
+  **ceiling, not a set-point**.
+
+### New diagnosis (user): stance-edge jam
+"if you don't let go of the edge of the stair and the force kept on pushing
+because it thinks it still has stance feet on the stairs, it could act crazy."
+Both feet stay stance/grounded on a riser edge (`grounded` stays 1.0 through the
+stall), the horizontal drive keeps pushing behind the pinned foot, so the body
+cannot advance; with the full-command version that same jam turns into the
+chopper. The drive is **not contact/stance-aware**.
+
+### Next fix direction
+- Gate the climb drive on **stance release**: do not push horizontally while the
+  stance foot is pinned on the riser edge (both feet stance); require/force the
+  swing foot to lift and clear the tread before advancing the hip.
+- Instrument **per-foot contact** in the CSV (the current `grounded` is the body
+  CoM contact) so the jam is measurable, not inferred.
+- Keep the speed cap a ceiling (never scale up to command on the climb).

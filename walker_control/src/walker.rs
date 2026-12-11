@@ -421,8 +421,12 @@ pub fn actuate_stage(
     // (the same J = Δv/inv_mass contract the jump launch uses). Constraints
     // project the position afterwards, so a planted foot absorbs its share
     // instead of being force-fed energy.
-    if w.config.control.walk_hip_vel && out.hip_vel.x != 0.0 {
-        let vx = out.hip_vel.x;
+    //
+    // `out.hip_vel` is a full 2-D plan vector (speed-controlled toward the picked
+    // pose target), so the same impulse drives BOTH axes: horizontal always, and
+    // vertical when the plan commands a climb (`v_plan.y != 0`).
+    if w.config.control.walk_hip_vel && out.hip_vel.length_squared() > 0.0 {
+        let v_plan = out.hip_vel;
         let mut seen: Vec<Entity> = Vec::with_capacity(8);
         for leg in [left, right] {
             // Body only — waist, hip, knee (`parts[0..3]`). The foot
@@ -439,12 +443,18 @@ pub fn actuate_stage(
                     if inv_mass <= 0.0 {
                         continue;
                     }
-                    let dv = vx - p.particle.velocity.x;
-                    if dv != 0.0 {
+                    // Match the plan on x always; on y only when the plan
+                    // commands a climb, so the flat gait's y stays with
+                    // gravity/contacts (bit-identical to the horizontal drive).
+                    let mut dv = Vec2::new(v_plan.x - p.particle.velocity.x, 0.0);
+                    if v_plan.y != 0.0 {
+                        dv.y = v_plan.y - p.particle.velocity.y;
+                    }
+                    if dv.length_squared() != 0.0 {
                         world.queue_character_external_force(&CharacterPivotImpulseEvent {
                             character_entity: character,
                             joint_entity: part,
-                            impulse: Vec2::new(dv, 0.0) / inv_mass,
+                            impulse: dv / inv_mass,
                         });
                     }
                 }

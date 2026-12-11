@@ -35,37 +35,58 @@ tools/physics-qa/run_jump_during_walk.sh jumpwalk WALK_HIP_HEIGHT=84
 
 Artifacts land in `tmp/walker_qa/<TAG>.{csv,hips_feet.png,log}`.
 
-### Regenerating the constant-240 flat walk plot (`w240_imp`)
+### Reproducing the flat walk (`flat_vec2`)
 
-This is the before/after evidence for the walk-speed fix on flat ground: the
-controller's planned hip velocity (`ControlOut::hip_vel`) is delivered to the
-body as a **mass-scaled impulse** (`WALK_HIP_VEL=1` → `CharacterPivotImpulseEvent`,
-`J = (v_plan − v_now)/inv_mass`) — the same consumed-once force primitive the jump
-launch uses — so the walk starts immediately and tracks the command instead of
-creeping. Regenerate with:
+The controller's planned hip velocity is a 2-D vector (`ControlOut::hip_vel`)
+delivered to the body as a **mass-scaled impulse** (`WALK_HIP_VEL=1` →
+`CharacterPivotImpulseEvent`, `J = (v_plan − v_now)/inv_mass`) — the same
+consumed-once force primitive the jump launch uses — so the walk starts
+immediately and tracks the command. On flat the vector is horizontal, so this is
+the plain command-speed walk. Regenerate with:
 
 ```bash
-RUN_SECS=45 tools/physics-qa/run_walker_qa.sh w240_imp \
+RUN_SECS=20 tools/physics-qa/run_walker_qa.sh flat_vec2 \
   SCRIPT=plans/walk240_script.json WALK_FORCE_KP=2000 WALK_HIP_HEIGHT=88 \
   SWING_TS=0.28 STEP_HEIGHT=60 JOINT_GUARD=1 KINEMATIC=0 \
-  SWING_TARGET_DRIVE=0 WALK_HIP_VEL=1
+  SWING_TARGET_DRIVE=0 WALK_HIP_DRIVE=0 WALK_HIP_VEL=1
 ```
 
-Output: `tmp/walker_qa/w240_imp.hips_feet.png` (hip + feet x/y, velocity, foot
-depth, terrain profile). Over t=2–9 s (before the walker reaches the 2400 px slab
-edge) expect settled `v_filt` ≈233 px/s and measured `P3vx` ≈235 px/s against the
-240 command, 90 % of command by ≈0.63 s, a flat hip ≈94 px above the floor, and
-foot penetration ≤~1.3 px. The hip-x trace is a straight line from t≈0.5 s — no
-slow start.
+Output: `tmp/walker_qa/flat_vec2.hips_feet.png`. Over t=2–9 s (before the walker
+reaches the 2400 px slab edge) expect settled `v_filt` ≈225–231 px/s and measured
+`P3vx` ≈226–235 px/s against the 240 command, a flat hip ≈89 px above the floor,
+and negligible penetration. The hip-x trace is a straight line from t≈0.5 s — no
+slow start. (The big dip at the end of the plot is walking off the slab, not
+instability.)
 
-**Do not** deliver `WALK_HIP_VEL` with `queue_connect_particle_velocity`. That
-absolute velocity overwrite bypasses the positional solve and pumps energy against
-a competing constraint (a moving strut target, or a stair riser): the "chopper"
-seen in the older `w240_hv2`, `w240_hd1_hv` and `stairs_hv` runs. Those are
-superseded; the impulse path above is the supported one.
+### Reproducing the stairs climb (`stairs_vec2`)
 
-For the pre-fix behaviour (feet run ahead of a stalled hip), run the same command
-with a different `TAG` and `WALK_HIP_VEL=0`.
+The same 2-D vector, but on a climb the target y is `hip_target_y` and the vector
+is **capped DOWN** (never up) to the command speed, so the horizontal component
+drops as the direction tilts up and it does not ram the riser. Regenerate with:
+
+```bash
+RUN_SECS=20 tools/physics-qa/run_walker_qa.sh stairs_vec2 \
+  MAP=stairs SCRIPT=plans/walk240_script.json WALK_FORCE_KP=2000 \
+  WALK_HIP_HEIGHT=88 SWING_TS=0.28 STEP_HEIGHT=60 JOINT_GUARD=1 KINEMATIC=0 \
+  SWING_TARGET_DRIVE=1 WALK_HIP_DRIVE=1 WALK_HIP_VEL=1
+```
+
+Output: `tmp/walker_qa/stairs_vec2.hips_feet.png`. Expect a **clean partial
+climb** (no chopper): hip rises 90→~290 px over ~5 treads, foot penetration
+≤~2.3 px, then it stalls/oscillates near x≈600 (the known stance-edge jam — see
+`plans/stairs-climb-handoff.md`).
+
+**Do NOT** scale the vector UP to the full command speed along the climb
+direction. That over-drives the riser and choppers (hip → ~9000 px, v → ±3000;
+the old `spd_stairs`). The command speed is a ceiling, not a set-point.
+
+**Do not** deliver `WALK_HIP_VEL` with `queue_connect_particle_velocity` either:
+that absolute velocity overwrite bypasses the positional solve and pumps energy
+against a competing constraint (the "chopper" of the older `w240_hv2`,
+`w240_hd1_hv`, `stairs_hv`). The impulse path above is the supported one.
+
+For the pre-`WALK_HIP_VEL` behaviour (feet run ahead of a stalled hip), run either
+command with a different `TAG` and `WALK_HIP_VEL=0`.
 
 ## Telemetry columns
 

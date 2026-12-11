@@ -428,34 +428,53 @@ impl Step for WalkingCtrl {
         // stride-neutral (~45 px/s against a 240 command was the measured
         // symptom). It used to be gated on `plant_y.is_some()` (terrain only),
         // which left flat using `v_cmd` alone.
+        // ---- The hip's planned velocity: a SPEED-CAPPED vector ----
+        // Horizontal reference: with `swing_target_drive` the drive is fed the
+        // committed TARGET POSE (`mid = ½(stance pin + swing aim.x)`), so
+        // `v_ref_x = (mid − hip.x)/T`; otherwise it is the speed command. The
+        // vertical reference is toward the chosen `hip_target_y` (the lower of
+        // the two candidate hip heights, so both feet stay within reach).
+        //
+        // Cap the vector at `|v_cmd|` when it is longer — but NEVER scale it UP.
+        // On a climb the direction tilts up so the drive points up the stairs and
+        // the horizontal component drops (it will not ram the riser); the pose
+        // reference is the stable magnitude. Forcing the full command speed along
+        // the climb direction pumps the riser (the `spd_stairs` chopper), so the
+        // cap is a ceiling, not a set-point. On flat the vector is horizontal at
+        // `v_cmd`, so this is the plain command-speed walk.
         let pose_drive = cfg.swing_target_drive && swing && self.swing_has_aim;
+        let t_eff = (swing_ts - self.timer).max(1e-3);
         let v_ref_x = if pose_drive {
             let mid = 0.5 * (self.pin_x[1 - self.swing_leg] + self.swing_aim_x);
-            let t_eff = (swing_ts - self.timer).max(1e-3);
             ((mid - fiction.hip.x) / t_eff).clamp(-cfg.swing_target_v_max, cfg.swing_target_v_max)
         } else {
             v_cmd
         };
+        let v_ref_y = match hip_target_y {
+            Some(target) if fiction.grounded => {
+                ((target - fiction.hip.y) / t_eff).clamp(-cfg.climb_v_max, cfg.climb_v_max)
+            }
+            _ => 0.0,
+        };
+        let raw_v = Vec2::new(v_ref_x, v_ref_y);
+        let cap = v_cmd.abs();
+        let plan_v = if cap > 1e-6 && raw_v.length() > cap {
+            raw_v * (cap / raw_v.length())
+        } else {
+            raw_v
+        };
+        // Grounded-gated horizontal servo (ground friction is the reaction),
+        // climb-gated vertical servo (ballistic in the air). Both read `plan_v`.
         let alpha_x = if cfg.walk_force_kp != 0.0 && fiction.grounded {
-            let err = v_ref_x - fiction.v_hip.x;
-            (cfg.walk_force_kp * err).clamp(-cfg.walk_force_accel_max, cfg.walk_force_accel_max)
+            (cfg.walk_force_kp * (plan_v.x - fiction.v_hip.x))
+                .clamp(-cfg.walk_force_accel_max, cfg.walk_force_accel_max)
                 * ramp
         } else {
             0.0
         };
-        // Vertical torso servo: only live when the climb path is (a traced tread
-        // differing from the expected stance line). It points from the measured
-        // hip toward the interpolated target, bounded by `climb_v_max` and
-        // `climb_accel_max`. On flat `hip_target_y == None`, so this is exactly
-        // zero and the gait is unchanged.
         let alpha_y = match hip_target_y {
-            Some(target) if fiction.grounded => {
-                let t_eff = (swing_ts - self.timer).max(1e-3);
-                let v_y_target =
-                    ((target - fiction.hip.y) / t_eff).clamp(-cfg.climb_v_max, cfg.climb_v_max);
-                (cfg.climb_kp * (v_y_target - fiction.v_hip.y))
-                    .clamp(-cfg.climb_accel_max, cfg.climb_accel_max)
-            }
+            Some(_) if fiction.grounded => (cfg.climb_kp * (plan_v.y - fiction.v_hip.y))
+                .clamp(-cfg.climb_accel_max, cfg.climb_accel_max),
             _ => 0.0,
         };
 
@@ -474,8 +493,13 @@ impl Step for WalkingCtrl {
         // Command the hip joints UPRIGHT (world), NOT the measured lean: the
         // hip servos are ~10,000x stiffer than the attitude couple, so
         // following a pitch drove the hip BACKWARD.
+        // The reference is the PLANNED pose hip: one tick of the planned velocity
+        // ahead of the measured hip, in BOTH axes. On flat `plan_v.y == 0`, so
+        // this is exactly the old horizontal offset; on a climb the vertical lead
+        // lets the stance strut EXTEND toward the higher tread instead of holding
+        // the hip down against the horizontal push.
         let hip_ref = if cfg.walk_hip_drive != 0.0 {
-            fiction.hip + Vec2::new(v_ref_x * dt * cfg.walk_hip_drive, 0.0)
+            fiction.hip + plan_v * dt * cfg.walk_hip_drive
         } else {
             fiction.hip
         };
@@ -494,7 +518,11 @@ impl Step for WalkingCtrl {
                 upper_angle: 0.0,
                 stance_split: true,
             },
-            hip_vel: Vec2::new(v_cmd, 0.0),
+            // The full planned root velocity (speed-controlled toward the picked
+            // pose target). y is 0 on flat, so the flat plan is unchanged; on a
+            // climb the vector points up the stairs instead of straight into the
+            // riser.
+            hip_vel: plan_v,
             jump_impulse: 0.0,
             torso_accel: Vec2::new(alpha_x, alpha_y),
             plan,
