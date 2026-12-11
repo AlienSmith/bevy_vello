@@ -1,4 +1,4 @@
-# Walk speed / slow-start — RESOLVED (hip_vel was never applied)
+# Walk speed / slow-start — RESOLVED (plan hip velocity, delivered as an impulse)
 
 Working dir: `/home/ubuntu/bender/bevy_vello`. Area: `walker_control` simple
 force-driven walk + 26-trace terrain grid.
@@ -27,22 +27,32 @@ Consequence chain:
 
 ## THE FIX (implemented, flag-gated)
 `ControlConfig::walk_hip_vel` (`WALK_HIP_VEL=1`): in `walker.rs::actuate_stage`,
-write the planned `out.hip_vel.x` onto the body particles with
-`queue_connect_particle_velocity` (the same proven primitive as the boost),
-keeping each particle's vertical velocity, and skip the feet (`parts[3]`) so the
-planted foot still anchors and the leg rotates around it. This replaces the torso
-impulse for the tick.
+deliver the planned `out.hip_vel.x` as a **mass-scaled impulse** on every body
+particle — `CharacterPivotImpulseEvent` with `J = (v_plan − v_now)/inv_mass`
+(the same consumed-once primitive the jump launch uses). The feet (`parts[3]`)
+are skipped so the planted foot anchors and the leg rotates around it. This
+replaces the torso impulse for the tick.
 
-## Measured (constant 240 px/s, swing 0.28, WALK_HIP_HEIGHT 88)
-| config | speed | reach-over | hip above floor | grounded |
+### Do NOT use `queue_connect_particle_velocity` for this
+The first version of this fix wrote the velocity directly
+(`queue_connect_particle_velocity`). That interface bypasses the positional
+solve, so any competing constraint — a moving strut target (`WALK_HIP_DRIVE`), or
+a stair riser — turns it into an energy pump. Signatures: `w240_hd1_hv` on flat
+(max `|P3vx|` 6418, `|P3vy|` 13743, `grounded`→0 at t≈3) and `stairs_hv`
+(`|P3vy|` 16517, hip apex ~6100 px) — the "chopper". The impulse path has none of
+that.
+
+## Measured (constant 240 px/s, swing 0.28, WALK_HIP_HEIGHT 88, flat)
+| config | settled speed | 90 % cmd | hip above floor | max foot pen |
 |---|---|---|---|---|
-| base (impulse)          | 52.8  | 87 % | 225.7→86 | 0.74 |
-| `WALK_HIP_DRIVE=1` (strut offset pose.hip) | 146.4 | 1 % | 221 (91) | 0.97 |
-| **`WALK_HIP_VEL=1` (velocity write)** | **239.5** | **0 % (t=1..8 s)** | **~94** | **~0.85** |
+| `WALK_HIP_VEL=0`, pose drive only | 37.6 | — | ~86 | 3.9 |
+| `WALK_HIP_DRIVE=1` (strut offset pose.hip) | 146.4 | — | ~91 | — |
+| **`WALK_HIP_VEL=1` (impulse)** | **232.8** | **0.63 s** | **93.9** | **1.3 px (t≤9.5 s)** |
 
-`WALK_HIP_VEL=1` time series: **225 px/s at t=0 (no slow start)**, holds
-232–237, hip ~94 px above floor, 0 % reach-over for the full slab. The t≈9.6 s
-"fall" is just walking off the 2400 px floor slab, not instability.
+The impulse run's measured `P3vx` settles at 234.5 px/s against the 240 command;
+the hip-x trace is a straight line from t≈0.5 s (no slow start), and the only
+violence is the end-of-slab fall after x≈2400 (t≈9.5 s), which is out of the
+measurement window.
 
 ## Other in-tree changes (still present, default-off / inert)
 - `terrain_grid.rs`: `GRID_AHEAD 6→18` (26 traces). Net benefit small once
@@ -59,10 +69,14 @@ impulse for the tick.
 ## Next steps
 1. Decide the default: make `walk_hip_vel` on for `WalkingCtrl` (it is the fix),
    and/or have QA scripts set `WALK_HIP_VEL=1`.
-2. Re-validate other maps + jump-during-walk with `WALK_HIP_VEL=1` (jump uses the
-   same `actuate_stage`; confirm the velocity write doesn't disturb the launch).
-3. Optional cleanup: make `FeetReach` measure from the real hip (`now.hip`), and
+2. Validate jump-during-walk with the impulse path (`actuate_stage` is shared;
+   confirm the per-tick impulse does not disturb the launch).
+3. Stairs are NOT fixed by this: the impulse is still pumped when driven into the
+   risers (see `plans/stairs-climb-handoff.md`). Needs a contact-aware drive.
+4. Optional cleanup: make `FeetReach` measure from the real hip (`now.hip`), and
    revisit `GRID_AHEAD`/`swing_ts_for` now that placement follows the body.
+5. QA tag: use `w240_imp` for the impulse run (the old `w240_hv2` was the
+   velocity write and is superseded).
 
 ## Commands
 ```

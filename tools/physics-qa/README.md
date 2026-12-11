@@ -35,23 +35,34 @@ tools/physics-qa/run_jump_during_walk.sh jumpwalk WALK_HIP_HEIGHT=84
 
 Artifacts land in `tmp/walker_qa/<TAG>.{csv,hips_feet.png,log}`.
 
-### Regenerating the constant-240 hip/feet plot (`w240_hv2`)
+### Regenerating the constant-240 flat walk plot (`w240_imp`)
 
-This plot is the before/after evidence for the walk-speed fix: the controller's
-planned hip velocity (`ControlOut::hip_vel`) is applied to the body
-(`WALK_HIP_VEL=1`), so the walk starts immediately and tracks the command instead
-of creeping. Regenerate it with:
+This is the before/after evidence for the walk-speed fix on flat ground: the
+controller's planned hip velocity (`ControlOut::hip_vel`) is delivered to the
+body as a **mass-scaled impulse** (`WALK_HIP_VEL=1` → `CharacterPivotImpulseEvent`,
+`J = (v_plan − v_now)/inv_mass`) — the same consumed-once force primitive the jump
+launch uses — so the walk starts immediately and tracks the command instead of
+creeping. Regenerate with:
 
 ```bash
-RUN_SECS=45 tools/physics-qa/run_walker_qa.sh w240_hv2 \
+RUN_SECS=45 tools/physics-qa/run_walker_qa.sh w240_imp \
   SCRIPT=plans/walk240_script.json WALK_FORCE_KP=2000 WALK_HIP_HEIGHT=88 \
   SWING_TS=0.28 STEP_HEIGHT=60 JOINT_GUARD=1 KINEMATIC=0 \
   SWING_TARGET_DRIVE=0 WALK_HIP_VEL=1
 ```
 
-Output: `tmp/walker_qa/w240_hv2.hips_feet.png` (hip + feet x/y, velocity, foot
-depth, terrain profile). Expect ~230 px/s from t≈0.5 s, a flat ~94 px hip, and
-0 % reach-over; the trace ends by walking off the 2400 px floor slab.
+Output: `tmp/walker_qa/w240_imp.hips_feet.png` (hip + feet x/y, velocity, foot
+depth, terrain profile). Over t=2–9 s (before the walker reaches the 2400 px slab
+edge) expect settled `v_filt` ≈233 px/s and measured `P3vx` ≈235 px/s against the
+240 command, 90 % of command by ≈0.63 s, a flat hip ≈94 px above the floor, and
+foot penetration ≤~1.3 px. The hip-x trace is a straight line from t≈0.5 s — no
+slow start.
+
+**Do not** deliver `WALK_HIP_VEL` with `queue_connect_particle_velocity`. That
+absolute velocity overwrite bypasses the positional solve and pumps energy against
+a competing constraint (a moving strut target, or a stair riser): the "chopper"
+seen in the older `w240_hv2`, `w240_hd1_hv` and `stairs_hv` runs. Those are
+superseded; the impulse path above is the supported one.
 
 For the pre-fix behaviour (feet run ahead of a stalled hip), run the same command
 with a different `TAG` and `WALK_HIP_VEL=0`.

@@ -406,24 +406,28 @@ pub fn actuate_stage(
     // real speed-tracking fix needs the stance foot to anchor in the world
     // (delivery), not a bigger force here — see `plans/actuator-frame-
     // divergence.md` and `plans/stance-delivery-is-the-brake.md`.
-    // --- Planned hip velocity: plan → physics, directly ---
-    // `ControlOut::hip_vel` is the controller's planned root velocity. Until now
-    // it was telemetry/prediction only; the body was moved by the weak torso
-    // impulse (measured cap ≈1.6 px/tick ⇒ ~146 px/s against a 240 command).
-    // `walk_hip_vel` executes the plan: write the planned x-velocity onto every
-    // body particle with the SAME proven primitive the boost uses
-    // (`queue_connect_particle_velocity`), so the whole body translates at the
-    // commanded speed instead of being nudged. Idempotent (absolute write, last
-    // wins). Dedupe the shared torso particles so they are not written twice.
+    // --- Planned hip velocity via a FORCE (impulse), plan → physics ---
+    // `ControlOut::hip_vel` is the controller's planned root velocity. It is
+    // delivered with the *impulse* primitive (`CharacterPivotImpulseEvent` →
+    // `ExternalForce::Impulse`: mass-scaled and consumed once), NEVER with the
+    // `queue_connect_particle_velocity` overwrite. That interface sets the
+    // velocity independently of the positional solve, so any competing
+    // constraint (a moving strut target under `WALK_HIP_DRIVE`, or a stair
+    // riser) turns it into an energy pump — the "chopper" seen in
+    // `w240_hd1_hv` and `stairs_hv`.
+    //
+    // An impulse that targets the velocity error is mass-consistent:
+    //   Δv = v_plan − v_now, and `pos += J·inv_mass·dt`, so J = Δv / inv_mass
+    // (the same J = Δv/inv_mass contract the jump launch uses). Constraints
+    // project the position afterwards, so a planted foot absorbs its share
+    // instead of being force-fed energy.
     if w.config.control.walk_hip_vel && out.hip_vel.x != 0.0 {
         let vx = out.hip_vel.x;
         let mut seen: Vec<Entity> = Vec::with_capacity(8);
         for leg in [left, right] {
-            // Drive the BODY only — waist, hip, knee (`parts[0..3]`). The foot
-            // (`parts[3]`) is the ground contact: writing its velocity too makes
-            // it skate and the body sinks (measured: held 232 px/s for ~8 s then
-            // fell). Leaving the foot to the leg constraints lets the planted
-            // foot anchor and the leg rotate around it — a real translation.
+            // Body only — waist, hip, knee (`parts[0..3]`). The foot
+            // (`parts[3]`) stays a ground contact and is dragged by the leg
+            // constraints; forcing its velocity makes it skate.
             for part in leg.parts.iter().take(3) {
                 let part = *part;
                 if seen.contains(&part) {
@@ -431,16 +435,18 @@ pub fn actuate_stage(
                 }
                 seen.push(part);
                 if let Ok(p) = p_q.get(part) {
-                    if p.particle.inv_mass <= 0.0 {
+                    let inv_mass = p.particle.inv_mass;
+                    if inv_mass <= 0.0 {
                         continue;
                     }
-                    // Keep the current vertical velocity; only the plan's x is
-                    // executed here.
-                    world.queue_connect_particle_velocity(
-                        character,
-                        &part,
-                        Vec2::new(vx, p.particle.velocity.y),
-                    );
+                    let dv = vx - p.particle.velocity.x;
+                    if dv != 0.0 {
+                        world.queue_character_external_force(&CharacterPivotImpulseEvent {
+                            character_entity: character,
+                            joint_entity: part,
+                            impulse: Vec2::new(dv, 0.0) / inv_mass,
+                        });
+                    }
                 }
             }
         }

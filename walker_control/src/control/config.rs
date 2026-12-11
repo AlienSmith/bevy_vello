@@ -292,14 +292,23 @@ pub struct ControlConfig {
     /// toward the plan (the loop closes: plan → drive → fiction). `0` keeps the
     /// committed "ride reality" behaviour of feeding the measured hip, which
     /// commands no hip motion and leaves the torso impulse as the only authority.
+    ///
+    /// Do **not** combine this with [`walk_hip_vel`](Self::walk_hip_vel): both
+    /// drive the same horizontal DOF, and the combination was the unstable
+    /// "chopper" (`w240_hd1_hv`).
     pub walk_hip_drive: f32,
-    /// Apply the controller's planned hip velocity (`ControlOut::hip_vel`) to the
-    /// body as an idempotent per-tick **velocity write** on every body particle
-    /// (`WALK_HIP_VEL`). This is the direct "plan drives physics" channel for the
-    /// hip — the plan's velocity stops being telemetry-only. The write is the
-    /// same proven primitive the boost uses (`queue_connect_particle_velocity`),
-    /// so it can command far more than the ~1.6 px/tick the torso impulse
-    /// delivers. When `true`, it replaces the torso impulse for the tick.
+    /// Deliver the controller's planned hip velocity (`ControlOut::hip_vel`) to
+    /// the body as a mass-scaled **impulse** on every body particle
+    /// (`WALK_HIP_VEL`): `J = (v_plan − v_now) / inv_mass`, queued through
+    /// `CharacterPivotImpulseEvent` — the same force primitive the jump launch
+    /// uses. This is the "plan drives physics" channel for the hip, delivered
+    /// through FORCE.
+    ///
+    /// Do **not** implement this with `queue_connect_particle_velocity`: that
+    /// absolute velocity overwrite bypasses the positional solve and pumps
+    /// energy against any competing constraint (a moving strut target under
+    /// `walk_hip_drive`, or a stair riser) — the `w240_hd1_hv` / `stairs_hv`
+    /// "chopper". When `true`, it replaces the torso impulse for the tick.
     pub walk_hip_vel: bool,
     /// Speed below which a finished move command releases the gait back to
     /// [`LocoMode::Standing`], px/s. Above it the FSM keeps `Walking` alive so
