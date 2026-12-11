@@ -226,6 +226,39 @@ pub struct ControlConfig {
     /// Vertical torso-servo saturation, px/s² (`CLIMB_ACCEL`). Must exceed
     /// gravity so the servo can actually lift the torso up a step.
     pub climb_accel_max: f32,
+    /// Pose-prediction velocity blend, weight on the **measured** hip speed at
+    /// the START of a swing (`SWING_VBLEND_START`, `0..1`). The landing-pose
+    /// prediction uses `v_blend = v_cmd·(1−w) + v_hip·w` with `w` interpolated
+    /// from this value at `u = 0` to [`Self::swing_v_blend_end`] at `u = 1`.
+    ///
+    /// Early in a swing there is ample time to change speed, so the *command*
+    /// (the target-moving status) should dominate the prediction — a measured
+    /// velocity that is momentarily wrong (a braking tick, a contact spike)
+    /// must not drag the plant. Late in the swing the feet must land on time,
+    /// so the *measured* speed is the only honest forecast. Default `1.0`
+    /// (weight measured) together with [`Self::swing_v_blend_end`] `1.0` is
+    /// exactly the old `v_hip`-only prediction — flat stays bit-identical.
+    pub swing_v_blend_start: f32,
+    /// Pose-prediction velocity blend, weight on the **measured** hip speed at
+    /// the END of a swing (`SWING_VBLEND_END`, `0..1`). See
+    /// [`Self::swing_v_blend_start`]. A start `< 1` shifts the early prediction
+    /// toward the command; keep the end at `1.0` (the landing prediction must
+    /// be the measured speed).
+    pub swing_v_blend_end: f32,
+    /// When `true`, the torso drive is fed the **committed target pose** rather
+    /// than the speed command while a terrain-climb aim is live
+    /// (`SWING_TARGET_DRIVE`, `0`/`1`). The target hip is the swing pose's
+    /// midpoint `½(pin + aim.x)`; the drive servos the measured hip toward the
+    /// velocity that lands it there in `T_remaining`. This replaces the
+    /// command servo (`α = kp·(v_cmd − v_hip)`) on the climb path only: the
+    /// command asks for a speed, but a step-up needs the body *at a place*.
+    /// On flat (`plant_y == None`) the command servo runs unchanged, so flat
+    /// stays bit-identical. Default `false`.
+    pub swing_target_drive: bool,
+    /// Target-pose torso drive speed ceiling, px/s (`SWING_TARGET_VMAX`).
+    /// Bounds the velocity the pose implies (`(mid − hip.x)/T_remaining`) so a
+    /// short remaining time cannot ask for a teleport.
+    pub swing_target_v_max: f32,
     /// Squat ramp, seconds. The depth eases from the measured entry depth to
     /// [`Self::walk_hip_height`] over this window; a step is a chord-velocity
     /// kick through the struts (see `boost_crouch_ts`).
@@ -251,6 +284,23 @@ pub struct ControlConfig {
     /// an unbounded command just slides the stance foot; keep the requested
     /// acceleration inside what one loaded foot can hold (≈ μ·g).
     pub walk_force_accel_max: f32,
+    /// **Hip position follow** gain, dimensionless (`WALK_HIP_DRIVE`). When
+    /// non-zero, the pose's hip reference handed to the actuator is offset
+    /// forward by one tick of the reference velocity (`v_ref·dt·gain`) instead
+    /// of being the measured hip. The stance strut is a rest-length servo on
+    /// `|pose.hip − pose.foot|`, so moving the reference forward pulls the body
+    /// toward the plan (the loop closes: plan → drive → fiction). `0` keeps the
+    /// committed "ride reality" behaviour of feeding the measured hip, which
+    /// commands no hip motion and leaves the torso impulse as the only authority.
+    pub walk_hip_drive: f32,
+    /// Apply the controller's planned hip velocity (`ControlOut::hip_vel`) to the
+    /// body as an idempotent per-tick **velocity write** on every body particle
+    /// (`WALK_HIP_VEL`). This is the direct "plan drives physics" channel for the
+    /// hip — the plan's velocity stops being telemetry-only. The write is the
+    /// same proven primitive the boost uses (`queue_connect_particle_velocity`),
+    /// so it can command far more than the ~1.6 px/tick the torso impulse
+    /// delivers. When `true`, it replaces the torso impulse for the tick.
+    pub walk_hip_vel: bool,
     /// Speed below which a finished move command releases the gait back to
     /// [`LocoMode::Standing`], px/s. Above it the FSM keeps `Walking` alive so
     /// the torso servo can brake to a stop instead of the pose hold coasting
@@ -381,6 +431,17 @@ impl Default for ControlConfig {
             climb_kp: 8.0,
             // 3·g: enough authority to lift the body up a step in one stance.
             climb_accel_max: 3000.0,
+            // 1.0/1.0 ⇒ weight the measured speed at every `u`, i.e. the old
+            // `v_hip`-only prediction, bit-identical on flat. Set the start to
+            // ~0.2 to let the command dominate early in the swing.
+            swing_v_blend_start: 1.0,
+            swing_v_blend_end: 1.0,
+            // Off: the command servo is the committed behaviour until a sweep
+            // on the stairs says the pose-target drive climbs better.
+            swing_target_drive: false,
+            // A modest cap: the pose-implied velocity rarely needs more than a
+            // stride per swing, and a larger ask would be a teleport.
+            swing_target_v_max: 400.0,
             walk_crouch_ts: 0.25,
             // No double-support dwell: the next swing starts as the previous
             // foot lands (see the field docs). A 0.10 s dwell was 13 frames of
@@ -390,6 +451,12 @@ impl Default for ControlConfig {
             // clamp so a slipped foot is never asked for more than it can hold.
             walk_force_kp: 3.0,
             walk_force_accel_max: 450.0,
+            // Off: feed the measured hip ("ride reality"). Set > 0 to drive the
+            // hip toward the plan via the stance strut (see the field docs).
+            walk_hip_drive: 0.0,
+            // Off: the torso impulse is the horizontal authority. On: write the
+            // plan's hip velocity onto the body directly (plan → physics).
+            walk_hip_vel: false,
             walk_stop_speed: 12.0,
             // A short linear stance-leg extension for the jump probe.
             walk_jump_extend_ts: 0.10,

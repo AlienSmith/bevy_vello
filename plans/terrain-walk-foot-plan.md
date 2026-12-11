@@ -394,6 +394,35 @@ Three different "dynamic" things are being conflated; separate them:
   `½·(hip_now − hip_lift)` ([`walk.rs:254`](walker_control/src/control/walk.rs:254)),
   so the stride is emergent today. Only the *timing* is fixed, and the timing is
   what the torso servo and the swing arc are tuned against.
+
+### 4.3 Swing velocity blend + target-pose torso drive (2026-12-11)
+
+The stairs run showed the aim **chattering** between tread and floor (`AIM_TRACE`
+over one walk: 16 tread↔floor flips) because the landing prediction used only the
+measured hip speed, which is noisy early in a swing (`96→36 px/s` in one tick flips
+the chosen column). Two independent levers, both off by default so `MAP=flat` stays
+bit-identical:
+
+1. **Velocity blend** (`swing_v_blend_start`/`_end`, `SWING_VBLEND_START`/`_END`).
+   The prediction velocity is `v_cmd·(1−w) + v_hip·w` with `w` interpolated
+   linearly in `u`: early swing leans on the **command** (time to change speed),
+   late swing on the **measurement** (the landing must be honest). Defaults
+   `1.0/1.0` reproduce the old `v_hip`-only law exactly.
+2. **Target-pose torso drive** (`swing_target_drive`, `SWING_TARGET_DRIVE`). While
+   a climb aim is live, the torso x-servo is fed `(½(pin+aim.x) − hip.x)/T_remaining`
+   instead of `v_cmd` — the body is pulled to the pose the plan committed to, not
+   to a speed. Flat (`plant_y == None`) never enters this branch.
+
+Measured on `MAP=stair STEP_HEIGHT=60` after this change:
+
+| run | hip x (max) | hip vello-y min | tread-1 stance plants | aim flips |
+|---|---|---|---|---|
+| base | 409 | 231 | 0 | 16 |
+| blend `START=0.2` | 415 | 230 | — | — |
+| blend + target drive | **474 / advances to 441 in last 1 s** | **183.3** (tread-1 stand = 184) | **19** | **7** |
+
+`cargo test -p walker_control`: 190 pass. Flat regression `MAP=flat`: hip
+`173.5 → 1012.8` at 64.6 px/s, no stall, ≤5.4 px penetration.
 - the tuning record says the schedule is load-bearing: removing a 0.10 s
   double-support dwell raised the cruise 18.7 → 22.8 px/s
   ([`config.rs:218`](walker_control/src/control/config.rs:218)), and using the

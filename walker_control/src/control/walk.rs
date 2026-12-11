@@ -11,6 +11,15 @@ use super::math::{smootherstep01, smoothstep01};
 use super::output::ControlOut;
 use super::step::Step;
 
+/// Fraction of the leg's horizontal reach (`max_dx`) the commanded half-stride
+/// `v·T/2` is allowed to use. The remainder is margin for the swing-servo lag
+/// and the measured-hip prediction error. See [`WalkingCtrl::swing_ts_for`].
+const SWING_STRIDE_SAFE: f32 = 0.85;
+
+/// Never schedule a swing shorter than this (90 Hz: ~11 ticks). Protects the
+/// reach clamp at very high commands from collapsing the cadence.
+const MIN_SWING_TS: f32 = 0.12;
+
 /// Simple gait phase. Only the feet are scheduled; the body is driven by
 /// [`ControlOut::torso_accel`], and the stance legs hold it up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,8 +71,15 @@ fn free_foot(hip: Vec2, dx: f32, depth_y: f32) -> Vec2 {
 /// endpoints) and reads the body through [`Fiction`] — Law 2.
 #[derive(Debug, Clone)]
 pub struct WalkingCtrl {
-    /// Swing duration, seconds (from [`LowerBodyConfig::swing_duration_ts`]).
+    /// Configured maximum swing duration, seconds (from
+    /// [`LowerBodyConfig::swing_duration_ts`]).
     swing_ts: f32,
+    /// Duration of the swing currently in progress. Chosen at lift-off by
+    /// [`Self::swing_ts_for`] so the half-stride the command implies
+    /// (`v_cmd·T/2`) stays inside the leg's horizontal reach. Equal to
+    /// [`Self::swing_ts`] whenever the command is slow enough that the
+    /// configured swing already fits.
+    swing_ts_eff: f32,
     /// Swing foot lift, px (from [`LowerBodyConfig::step_height`]).
     step_height: f32,
     /// Full leg reach `thigh_len + calf_len`, px.
@@ -86,7 +102,7 @@ pub struct WalkingCtrl {
     /// a few px ahead of the commanded pin, so starting from the pin would
     /// command a backward first tick).
     swing_from_dx: f32,
-    /// World x of the plant the 14-pose score chose, re-read every swing tick
+    /// World x of the plant the pose score chose, re-read every swing tick
     /// ([`pose_score::choose`]). Latched only as the fallback for a tick whose
     /// columns are all unmeasured, so the arc never loses its target.
     swing_aim_x: f32,
@@ -104,6 +120,7 @@ impl WalkingCtrl {
     pub fn new(cfg: &LowerBodyConfig) -> Self {
         Self {
             swing_ts: cfg.swing_duration_ts.max(0.05),
+            swing_ts_eff: cfg.swing_duration_ts.max(0.05),
             step_height: cfg.step_height.max(0.0),
             reach: (cfg.thigh_len + cfg.calf_len).max(1.0),
             seeded: false,
@@ -119,6 +136,23 @@ impl WalkingCtrl {
             swing_has_aim: false,
             steps: 0,
         }
+    }
+
+    /// The swing duration to use for a swing starting now.
+    ///
+    /// A swing of `T` at commanded speed `v` implies a half-stride `v·T/2`
+    /// (the hip sits midway between the two feet at touchdown). That must fit
+    /// the leg's horizontal reach `max_dx`; otherwise the pose score has no
+    /// reach-feasible plant and the stride is capped at `2·max_dx/T` — with a
+    /// long fixed `T` this is *below* the command (measured: `SWING_TS=0.5`,
+    /// hip height ≈90 px ⇒ `max_dx ≈ 55 px` ⇒ ceiling ≈ 220 px/s, and the
+    /// 240 px/s test simply could not be reached). Shortening the swing is the
+    /// one lever that raises that ceiling without deepening the squat:
+    /// `T_max = 2·SAFE·max_dx / v`. Never lengthens the configured swing.
+    fn swing_ts_for(&self, v_cmd: f32, max_dx: f32) -> f32 {
+        let v = v_cmd.abs().max(1.0);
+        let t_reach = 2.0 * SWING_STRIDE_SAFE * max_dx / v;
+        t_reach.clamp(MIN_SWING_TS, self.swing_ts)
     }
 
     /// Travel sign from the command, falling back to facing.
@@ -195,7 +229,11 @@ impl Step for WalkingCtrl {
                     cfg.walk_double_ts.max(0.0)
                 };
                 if self.timer >= wait {
-                    // Ask the 14-pose score where the swing foot should land.
+                    // Reach-budget this swing: a long swing at a high command
+                    // would ask for a half-stride the leg cannot span, so the
+                    // duration is shortened until `v_cmd·T/2` fits `max_dx`.
+                    self.swing_ts_eff = self.swing_ts_for(v_cmd, max_dx);
+                    // Ask the pose score where the swing foot should land.
                     // Only the traced columns are candidates, so a window that
                     // has not been measured yet yields no plant and the gait
                     // holds in double support instead of inventing an x. There
@@ -208,7 +246,12 @@ impl Step for WalkingCtrl {
                             hip_x: fiction.hip.x,
                             hip_y: fiction.hip.y,
                             v_hip_x: fiction.v_hip.x,
-                            t_remaining: self.swing_ts,
+                            // Lift-off tick is `u = 0`: most of the swing is
+                            // ahead, so weight the command (`v_cmd`) more than
+                            // the instantaneous measurement.
+                            v_ref_x: v_cmd,
+                            v_blend_w: cfg.swing_v_blend_start,
+                            t_remaining: self.swing_ts_eff,
                             max_dx,
                             reach: self.reach,
                             travel_sign: s,
@@ -229,7 +272,7 @@ impl Step for WalkingCtrl {
             }
             WalkPhase::Swing => {
                 self.timer += dt;
-                if self.timer >= self.swing_ts {
+                if self.timer >= self.swing_ts_eff {
                     // Touchdown: freeze the pin at where the foot ACTUALLY
                     // landed, not the commanded offset. The swing target is a
                     // hip-relative prediction and the foot can plant a few px
@@ -280,10 +323,13 @@ impl Step for WalkingCtrl {
             None
         };
 
+        // The swing duration budgeted at lift-off for THIS swing.
+        let swing_ts = self.swing_ts_eff;
+
         // ---- Foot targets (scored gait) ----
         let swing = self.phase == WalkPhase::Swing;
         let u = if swing {
-            (self.timer / self.swing_ts.max(1e-3)).clamp(0.0, 1.0)
+            (self.timer / swing_ts.max(1e-3)).clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -294,6 +340,11 @@ impl Step for WalkingCtrl {
         // acceleration or braking it follows the body. The last tick is special
         // only because `T = 0` makes the prediction the measurement itself.
         if swing {
+            // Blend weight on the MEASURED velocity: lean on the command early
+            // (`u→0`, time to change speed) and on the measurement late
+            // (`u→1`, the landing must be honest). Linear in `u`.
+            let v_blend_w =
+                cfg.swing_v_blend_start + (cfg.swing_v_blend_end - cfg.swing_v_blend_start) * u;
             if let Some(aim) = pose_score::choose(
                 &fiction.terrain,
                 &ScoreInput {
@@ -301,7 +352,9 @@ impl Step for WalkingCtrl {
                     hip_x: fiction.hip.x,
                     hip_y: fiction.hip.y,
                     v_hip_x: fiction.v_hip.x,
-                    t_remaining: (self.swing_ts - self.timer).max(0.0),
+                    v_ref_x: v_cmd,
+                    v_blend_w,
+                    t_remaining: (swing_ts - self.timer).max(0.0),
                     max_dx,
                     reach: self.reach,
                     travel_sign: s,
@@ -364,8 +417,27 @@ impl Step for WalkingCtrl {
         // Ground friction is the reaction, so the drive is grounded-gated.
         // `v_cmd` is 0 during the FSM's braking hold, which decelerates to a
         // stop as before.
+        //
+        // With `swing_target_drive` on, the drive is fed the committed TARGET
+        // POSE, not the speed command: the target hip is the swing pose's
+        // midpoint `½(pin + aim.x)`, and the velocity that lands the measured
+        // hip there in `T_remaining` replaces `v_cmd`. This is the "the best
+        // scored pose drives the torso" contract and it applies to FLAT ground
+        // too: a pure speed servo lets the pose plant ahead while the torso
+        // keeps its own speed, so the two fight and the body stalls at the
+        // stride-neutral (~45 px/s against a 240 command was the measured
+        // symptom). It used to be gated on `plant_y.is_some()` (terrain only),
+        // which left flat using `v_cmd` alone.
+        let pose_drive = cfg.swing_target_drive && swing && self.swing_has_aim;
+        let v_ref_x = if pose_drive {
+            let mid = 0.5 * (self.pin_x[1 - self.swing_leg] + self.swing_aim_x);
+            let t_eff = (swing_ts - self.timer).max(1e-3);
+            ((mid - fiction.hip.x) / t_eff).clamp(-cfg.swing_target_v_max, cfg.swing_target_v_max)
+        } else {
+            v_cmd
+        };
         let alpha_x = if cfg.walk_force_kp != 0.0 && fiction.grounded {
-            let err = v_cmd - fiction.v_hip.x;
+            let err = v_ref_x - fiction.v_hip.x;
             (cfg.walk_force_kp * err).clamp(-cfg.walk_force_accel_max, cfg.walk_force_accel_max)
                 * ramp
         } else {
@@ -378,7 +450,7 @@ impl Step for WalkingCtrl {
         // zero and the gait is unchanged.
         let alpha_y = match hip_target_y {
             Some(target) if fiction.grounded => {
-                let t_eff = (self.swing_ts - self.timer).max(1e-3);
+                let t_eff = (swing_ts - self.timer).max(1e-3);
                 let v_y_target =
                     ((target - fiction.hip.y) / t_eff).clamp(-cfg.climb_v_max, cfg.climb_v_max);
                 (cfg.climb_kp * (v_y_target - fiction.v_hip.y))
@@ -387,15 +459,29 @@ impl Step for WalkingCtrl {
             _ => 0.0,
         };
 
-        // The hip JOINT REFERENCE is ALWAYS the measured hip ("ride reality").
-        // The strut is a rest-length servo on `|pose.hip − pose.foot|`, so a
-        // reference above the measured hip would be an over-extension demand.
+        // The hip JOINT REFERENCE fed to the actuator. By default it is the
+        // measured hip ("ride reality"): the strut is a rest-length servo on
+        // `|pose.hip − pose.foot|`, so the measured hip makes the rest length
+        // equal the live geometry and commands NO hip motion — the torso
+        // impulse is then the only hip authority, and physics eats it at each
+        // touchdown (the over-reach plant brakes the body), so the observed hip
+        // never follows the plan and the plan's reach frame diverges from
+        // reality. `walk_hip_drive` closes the loop: the reference is offset
+        // forward by one tick of the reference velocity, so the stance
+        // strut/knee pull the body toward the planned position and the observed
+        // hip tracks the plan. `0` keeps the committed measured-hip behaviour.
+        //
         // Command the hip joints UPRIGHT (world), NOT the measured lean: the
         // hip servos are ~10,000x stiffer than the attitude couple, so
         // following a pitch drove the hip BACKWARD.
+        let hip_ref = if cfg.walk_hip_drive != 0.0 {
+            fiction.hip + Vec2::new(v_ref_x * dt * cfg.walk_hip_drive, 0.0)
+        } else {
+            fiction.hip
+        };
         ControlOut {
             pose: Pose {
-                hip: fiction.hip,
+                hip: hip_ref,
                 left_foot: FootPose {
                     pos: feet[0],
                     stance: stance[0],
@@ -799,5 +885,40 @@ mod tests {
             }
         }
         assert!(saw_vertical, "climbing must emit a vertical torso drive");
+    }
+
+    #[test]
+    fn a_high_command_shortens_the_swing_to_fit_the_reach() {
+        // The 240 px/s / 0.5 s case: a 60 px half-stride does not fit a ~55 px
+        // horizontal reach, so the swing must be shortened, not the command
+        // silently capped by the pose score.
+        let mut low = LowerBodyConfig::default();
+        low.swing_duration_ts = 0.5;
+        let c = WalkingCtrl::new(&low);
+        let max_dx = 55.0;
+        let t = c.swing_ts_for(240.0, max_dx);
+        assert!(t < 0.5, "a high command must shorten the configured swing");
+        assert!(
+            240.0 * t * 0.5 <= SWING_STRIDE_SAFE * max_dx + 1e-3,
+            "budgeted half-stride exceeds reach: t={t}"
+        );
+        // A slow command keeps the configured swing.
+        assert!((c.swing_ts_for(30.0, max_dx) - 0.5).abs() < 1e-6);
+        // Hold / reverse-free stop keeps it too (division guard).
+        assert!((c.swing_ts_for(0.0, max_dx) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_effective_swing_time_stays_in_bounds() {
+        let mut low = LowerBodyConfig::default();
+        low.swing_duration_ts = 0.5;
+        let c = WalkingCtrl::new(&low);
+        for v in [1.0, 60.0, 120.0, 240.0, 400.0] {
+            let t = c.swing_ts_for(v, 55.0);
+            assert!(
+                t <= 0.5 + 1e-6 && t >= MIN_SWING_TS - 1e-6,
+                "v={v} t={t} out of bounds"
+            );
+        }
     }
 }

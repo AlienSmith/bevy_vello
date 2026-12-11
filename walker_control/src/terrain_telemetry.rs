@@ -4,7 +4,7 @@
 //! a column is traced when it is missing, ages out after
 //! [`crate::terrain_grid::GRID_HOLD_TICKS`], and is traced **again** later — the
 //! same world position is "discovered" many times over a run. Dumping the whole
-//! 14-column window every tick would drown the interesting events in duplicate
+//! terrain window every tick would drown the interesting events in duplicate
 //! rows and couple terrain logging to the walk clock.
 //!
 //! So this is an **event log keyed by world column**, written to its own file

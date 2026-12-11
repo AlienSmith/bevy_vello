@@ -13,20 +13,20 @@
 //!   (`pin_x` is a world latch too — `control::walk`), so a column's y is
 //!   directly usable as a foot target without a frame conversion.
 //!
-//! # Cells and traces — 13 cells, 14 traces
+//! # Cells and traces — 25 cells, 26 traces
 //!
-//! A downward line trace samples a *column* (`x = k·5`). The scored unit is the
-//! **cell** *between* two columns, because that is what a foot stands in, and
-//! because a cell's two bounding samples are what tell a tread from a riser:
+//! A downward line trace samples a *column* (`x = k·SPACING`). The scored unit
+//! is the **cell** *between* two columns, because that is what a foot stands in,
+//! and because a cell's two bounding samples are what tell a tread from a riser:
 //!
 //! ```text
-//!  trace:   k−6    k−5    …    k−1     k      k+1    …    k+7      (14 columns)
-//!  cell:        └──[k−6]──┴─ … ─┴─[k−1]─┴─[k]─┴─[k+1]─ … ─┘         (13 cells)
-//!                                        ▲
-//!                                      hip cell
+//!  trace:   k−6  …  k−1   k   k+1  …            k+19              (26 columns)
+//!  cell:        └─ … ─┴─[k−1]─┴─[k]─┴─[k+1]─ … ─┘                 (25 cells)
+//!                          ▲
+//!                        hip cell
 //! ```
 //!
-//! So [`GRID_CELLS`] `= 13` scored intervals need [`GRID_TRACES`] `= 14`
+//! So [`GRID_CELLS`] `= 25` scored intervals need [`GRID_TRACES`] `= 26`
 //! maintained samples. Cell `c` spans `[c·SPACING, (c+1)·SPACING)`; a *flat*
 //! cell is one whose two traces agree within [`Cell::is_flat`]'s `eps`, a
 //! *riser* is one where they disagree.
@@ -34,12 +34,18 @@
 //! # Window
 //!
 //! [`GRID_BEHIND`] cells behind the hip's cell, the hip's cell, and
-//! [`GRID_AHEAD`] cells ahead: 6 + 1 + 6. 30 px of lookahead covers the whole
-//! plant range that matters — the plant is `½·travelled` ahead of the *current*
-//! hip (≈17 px at 120 px/s, ≈28 px at 200 px/s, measured every tick by
-//! `WalkingCtrl::step`), and the aim is re-scored every tick against the current
-//! hip, so no landing position has to be predicted. Raise [`GRID_AHEAD`] if the
-//! cruise ever exceeds ~200 px/s.
+//! [`GRID_AHEAD`] cells ahead: 6 + 1 + 18.
+//!
+//! The ahead half is what sets the walking speed ceiling. The pose score asks
+//! for a plant at `2·(hip + v·T) − pin`; at lift-off (`T = swing_ts`) and a
+//! near-under-foot pin the demanded plant sits `2·v·T` ahead of the hip — e.g.
+//! 240 px at 240 px/s with a 0.5 s swing. A 6-cell (60 px) window clamps every
+//! aim to its far edge (measured: 55 % of swing ticks on the edge, 61 px/s
+//! against a 240 px/s command) and the stride can never grow past the edge, so
+//! the gait crawls and starts slowly. With the plant also bounded by the leg
+//! reach (`x_p − pin ≤ 2·max_dx ≈ 120 px`), an ahead window of ~18 cells lets
+//! the score express the full reach-limited stride while the body accelerates.
+//! Raise [`GRID_AHEAD`] further only if the reach envelope itself is raised.
 //!
 //! As the hip crosses a column the view slides one cell; the world data stays
 //! put (unless the slide pushed a column out of the window).
@@ -84,13 +90,20 @@ pub const GRID_BEHIND: usize = 6;
 
 /// Cells kept ahead of the hip's cell. See the module docs for the speed range
 /// this covers.
-pub const GRID_AHEAD: usize = 6;
+///
+/// **18 cells (180 px)** — was 6 (60 px). The swing aim is `2·(hip + v·T) − pin`
+/// and at lift-off sits up to `2·v·T` ahead of the hip, so a 60 px window pinned
+/// the chosen column to its far edge at any real command speed (measured: the
+/// stance/plant stride could not exceed ~70 px → ~60 px/s while the command was
+/// 240). The window has to be wide enough to hold the reach-limited plant
+/// (`x_p − pin ≤ 2·max_dx ≈ 120 px`), not just one nominal step.
+pub const GRID_AHEAD: usize = 18;
 
-/// Scored intervals in the window, the hip's cell included: **13**.
+/// Scored intervals in the window, the hip's cell included: **25**.
 pub const GRID_CELLS: usize = GRID_BEHIND + 1 + GRID_AHEAD;
 
 /// Maintained line traces: one more than the cells, since each cell is bounded
-/// by two columns: **14**.
+/// by two columns: **26**.
 pub const GRID_TRACES: usize = GRID_CELLS + 1;
 
 /// Ticks a sample stays usable (90 Hz: 45 ≈ 0.5 s). Older traces fall back to
@@ -529,9 +542,11 @@ mod tests {
     }
 
     #[test]
-    fn the_window_is_13_cells_bounded_by_14_traces() {
-        assert_eq!(GRID_CELLS, 13);
-        assert_eq!(GRID_TRACES, 14);
+    fn the_window_is_25_cells_bounded_by_26_traces() {
+        assert_eq!(GRID_AHEAD, 18);
+        assert_eq!(GRID_CELLS, GRID_BEHIND + 1 + GRID_AHEAD);
+        assert_eq!(GRID_CELLS, 25);
+        assert_eq!(GRID_TRACES, 26);
         assert_eq!(GRID_TRACES, GRID_CELLS + 1);
     }
 
@@ -557,7 +572,7 @@ mod tests {
     }
 
     #[test]
-    fn the_window_covers_six_cells_each_side_plus_the_hip_cell() {
+    fn the_window_covers_the_hip_cell_and_both_halves() {
         let g = TerrainGrid::new(0.0);
         let first = g.cells().next().unwrap();
         let last = g.cells().last().unwrap();
@@ -737,6 +752,7 @@ mod tests {
         }
         assert_eq!(g.max_ground_between(-10.0, 20.0), Some(292.0));
         assert_eq!(g.max_ground_between(-10.0, 10.0), Some(312.0));
-        assert_eq!(g.max_ground_between(100.0, 120.0), None);
+        // Beyond the far trace of the window (anchor + GRID_AHEAD + 1 = 190).
+        assert_eq!(g.max_ground_between(200.0, 220.0), None);
     }
 }

@@ -1,10 +1,10 @@
-//! **14-pose feasibility scoring** — the flat-floor cut of the walk law
+//! **Pose feasibility scoring** — the flat-floor cut of the walk law
 //! ([`plans/terrain-foot-placement-scoring.md`](../../plans/terrain-foot-placement-scoring.md)).
 //!
 //! # The rule
 //!
 //! The stance foot is pinned at a world x (`pin`). The swing foot will land on
-//! one of the **14 traced columns** of the terrain grid
+//! one of the **traced columns** of the terrain grid
 //! ([`crate::terrain_grid`]) — those are the only x's the walk has measured, and
 //! the only plant positions it is allowed to ask for. For each candidate `x_p`,
 //! "the hip is midway between the two feet at touchdown" implies one required
@@ -48,7 +48,7 @@
 //! - No fallback law. If no column is a feasible candidate the caller holds in
 //!   double support and reports `blocked`; it does not silently revert to
 //!   `hip + ½·travelled`.
-//! - No sub-cell interpolation yet. The chosen x is one of the 14 measured
+//! - No sub-cell interpolation yet. The chosen x is one of the measured
 //!   columns; the parabolic vertex refinement
 //!   ([`plans/terrain-foot-placement-scoring.md`](../../plans/terrain-foot-placement-scoring.md)
 //!   §3.1) is gated on the flat A/B showing the 5 px lattice in the stride.
@@ -98,6 +98,15 @@ pub struct ScoreInput {
     pub hip_y: f32,
     /// Measured hip velocity this tick, px/s (EMA-filtered by the observer).
     pub v_hip_x: f32,
+    /// Commanded/target hip velocity (the "moving status we are steering to"),
+    /// px/s. Blended with [`Self::v_hip_x`] by [`Self::v_blend_w`].
+    pub v_ref_x: f32,
+    /// Weight on the MEASURED velocity in the landing prediction, `0..1`
+    /// (`1.0` = the old `v_hip`-only law, `0.0` = trust the command entirely).
+    /// The caller schedules this over the swing (`ControlConfig::
+    /// swing_v_blend_start`/`_end`): early swing leans on the command, late
+    /// swing on the measurement.
+    pub v_blend_w: f32,
     /// Seconds left in the swing: `swing_ts − timer`, in `[0, swing_ts]`.
     /// Zero on the landing tick, which is the only tick where the prediction
     /// `hip + v·T` is the measurement itself.
@@ -155,11 +164,18 @@ pub fn choose_with_scorers(
 ) -> Option<PoseScore> {
     let s = if input.travel_sign < 0.0 { -1.0 } else { 1.0 };
 
+    // The prediction velocity: the caller schedules a blend between the
+    // command (early swing — plenty of time to change speed) and the measured
+    // hip velocity (late swing — the landing must be honest). `w = 1.0` is the
+    // old measured-only law, bit-identical on flat.
+    let w = input.v_blend_w.clamp(0.0, 1.0);
+    let v_pred_x = input.v_hip_x * w + input.v_ref_x * (1.0 - w);
+
     // The measured motion now. The committed velocity law reads `hip`; the feet
     // are filled so a rule that wants them needs no signature change.
     let now = PoseState {
         hip: Vec2::new(input.hip_x, input.hip_y),
-        v_hip: Vec2::new(input.v_hip_x, 0.0),
+        v_hip: Vec2::new(v_pred_x, 0.0),
         feet: [Vec2::ZERO; 2],
         v_feet: [Vec2::ZERO; 2],
     };
@@ -243,6 +259,9 @@ mod tests {
             // Flat floor `y = 311`, hip `y = 220` (depth 91), reach 110.
             hip_y: 220.0,
             v_hip_x: v,
+            // `w = 1.0` ⇒ measured-only, the old law.
+            v_ref_x: v,
+            v_blend_w: 1.0,
             t_remaining: t,
             max_dx: 33.9,
             reach: 110.0,
@@ -400,6 +419,46 @@ mod tests {
     }
 
     #[test]
+    fn the_blend_weight_picks_command_early_and_measurement_late() {
+        // Same hip, same pin, same remaining time; only the measured speed
+        // differs. With `w = 0` (trust the command) the plant lands where the
+        // COMMAND predicts; with `w = 1` (trust the measurement) it lands where
+        // the measured speed predicts. The two chosen columns must therefore
+        // bracket the truth, and both differ.
+        let hip = 100.0;
+        let pin = 110.0; // ahead of the hip, so a forward plant exists
+        let v_meas = 0.0; // the body is momentarily stalled
+        let v_cmd = 200.0; // but the command wants 200 px/s
+        let t = 0.28;
+        let g = flat_grid(hip, 311.0);
+        let base = input(pin, hip, v_meas, t);
+        let cmd_w0 = choose(
+            &g,
+            &ScoreInput {
+                v_ref_x: v_cmd,
+                v_blend_w: 0.0,
+                ..base
+            },
+        )
+        .expect("feasible");
+        let meas_w1 = choose(
+            &g,
+            &ScoreInput {
+                v_ref_x: v_cmd,
+                v_blend_w: 1.0,
+                ..base
+            },
+        )
+        .expect("feasible");
+        assert!(
+            cmd_w0.x > meas_w1.x,
+            "the command plan must lead the measured plan: cmd {} vs meas {}",
+            cmd_w0.x,
+            meas_w1.x
+        );
+    }
+
+    #[test]
     fn the_reach_gate_rejects_an_over_stretched_pose() {
         // A short reach limit makes every midpoint pose's chord exceed
         // `0.96·reach`, so the reach rule rejects all candidates and the score
@@ -435,8 +494,9 @@ mod tests {
 }
 #[test]
 fn diag_stairs_choice() {
-    use crate::terrain_grid::{TerrainGrid, GRID_TRACES, GRID_SPACING};
-    let hip = 249.0; let pin = 240.0;
+    use crate::terrain_grid::{TerrainGrid, GRID_SPACING, GRID_TRACES};
+    let hip = 249.0;
+    let pin = 240.0;
     let mut g = TerrainGrid::new(hip);
     for i in 0..GRID_TRACES {
         let x = TerrainGrid::column_x(g.trace_index(i));
@@ -444,15 +504,34 @@ fn diag_stairs_choice() {
         let y = if x >= 290.0 { 272.0 } else { 312.0 };
         g.sample(x, Some(y));
     }
-    let input = ScoreInput { pin_x: pin, hip_x: hip, hip_y: 215.0, v_hip_x: 0.0,
-        t_remaining: 0.5, max_dx: 33.9, reach: 110.0, travel_sign: 1.0 };
-    for (label, s) in [("both", Scorer::FeetReach(FeetReach{limit:110.0*0.96})),
-                       ("div", Scorer::HipVelocityDivergence)] {
+    let input = ScoreInput {
+        pin_x: pin,
+        hip_x: hip,
+        hip_y: 215.0,
+        v_hip_x: 0.0,
+        v_ref_x: 0.0,
+        v_blend_w: 1.0,
+        t_remaining: 0.5,
+        max_dx: 33.9,
+        reach: 110.0,
+        travel_sign: 1.0,
+    };
+    for (label, s) in [
+        (
+            "both",
+            Scorer::FeetReach(FeetReach {
+                limit: 110.0 * 0.96,
+            }),
+        ),
+        ("div", Scorer::HipVelocityDivergence),
+    ] {
         let r = choose_with(&g, &input, s);
         eprintln!("{label}: {:?}", r);
     }
     let both = [
-        Scorer::FeetReach(FeetReach{limit:110.0*0.96}),
+        Scorer::FeetReach(FeetReach {
+            limit: 110.0 * 0.96,
+        }),
         Scorer::HipVelocityDivergence,
     ];
     eprintln!("full: {:?}", choose_with_scorers(&g, &input, &both));

@@ -35,6 +35,27 @@ tools/physics-qa/run_jump_during_walk.sh jumpwalk WALK_HIP_HEIGHT=84
 
 Artifacts land in `tmp/walker_qa/<TAG>.{csv,hips_feet.png,log}`.
 
+### Regenerating the constant-240 hip/feet plot (`w240_hv2`)
+
+This plot is the before/after evidence for the walk-speed fix: the controller's
+planned hip velocity (`ControlOut::hip_vel`) is applied to the body
+(`WALK_HIP_VEL=1`), so the walk starts immediately and tracks the command instead
+of creeping. Regenerate it with:
+
+```bash
+RUN_SECS=45 tools/physics-qa/run_walker_qa.sh w240_hv2 \
+  SCRIPT=plans/walk240_script.json WALK_FORCE_KP=2000 WALK_HIP_HEIGHT=88 \
+  SWING_TS=0.28 STEP_HEIGHT=60 JOINT_GUARD=1 KINEMATIC=0 \
+  SWING_TARGET_DRIVE=0 WALK_HIP_VEL=1
+```
+
+Output: `tmp/walker_qa/w240_hv2.hips_feet.png` (hip + feet x/y, velocity, foot
+depth, terrain profile). Expect ~230 px/s from t≈0.5 s, a flat ~94 px hip, and
+0 % reach-over; the trace ends by walking off the 2400 px floor slab.
+
+For the pre-fix behaviour (feet run ahead of a stalled hip), run the same command
+with a different `TAG` and `WALK_HIP_VEL=0`.
+
 ## Telemetry columns
 
 `walker_control/src/telemetry.rs` is the single owner of the header. It exports

@@ -18,7 +18,10 @@
 #   SCRIPT=path.json         command track (default plans/jump_during_walk_script.json)
 #   JOINT_GUARD=1            raytrace joint guard on
 #   WALK_HIP_HEIGHT=88       squat depth
-#   SWING_TS=0.5             walking swing duration
+#   SWING_TS=0.28            walking swing duration (rig default). Keep it short:
+#                            at 240 px/s the half-stride is v·T/2, and 0.5 s asks
+#                            for 60 px — past the ~55 px the 110 px leg can span
+#                            at a 90 px hip, so 240 px/s is unreachable at 0.5 s.
 #   CAM_FOLLOW=x             keep the hop's vertical motion on screen
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -36,8 +39,8 @@ DEFAULTS=(
   "SCRIPT=plans/jump_during_walk_script.json"
   "JOINT_GUARD=1"
   "KINEMATIC=0"
-  "WALK_FORCE_KP=200.0"
-  "SWING_TS=0.5"
+  "WALK_FORCE_KP=2000.0"
+  "SWING_TS=0.28"
   "STANCE_TS=0.5"
   # H=88 gives the stance leg horizontal reach; H=80 (deeper squat) still
   # destabilizes.

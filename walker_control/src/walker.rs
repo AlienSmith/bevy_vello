@@ -384,29 +384,90 @@ pub fn actuate_stage(
     }
 
     // --- Torso drive: the simple gait's horizontal force on the body ---
-    // `ControlOut::torso_accel` is a target acceleration on the torso pair
-    // (`P2` waist + `P3` hip). Applied as a REAL impulse for this tick, not a
-    // velocity overwrite: target `Δv = α·dt`, and the solver turns an impulse
-    // into `Δpos = J·inv_mass·dt` (so `Δv = J·inv_mass`), hence
-    // `J = α·dt / inv_mass`. Driving both particles with the same `Δv` keeps
-    // the `Upright/P3_P2` couple at zero error (no torque is fed to the spine).
-    // The two leg part-lists SHARE these particles, so iterate only the left
-    // list (its first two parts are the torso) — once each, like the jump.
-    if out.torso_accel.length_squared() > 0.0 {
-        let dt = w.observer.fiction.dt.max(0.0);
-        if dt > 0.0 {
-            for part in [left.parts[0], left.parts[1]] {
+    // `ControlOut::torso_accel` is a target acceleration. It is applied as a
+    // real impulse for this tick, not a velocity overwrite: target `Δv = α·dt`,
+    // and the solver turns an impulse into `Δv = J·inv_mass`, hence
+    // `J = α·dt / inv_mass`.
+    //
+    // It is applied to EVERY particle of the assembly, not just the torso pair
+    // (`P2`+`P3`). On the torso-only path the stiff leg joints + the planted
+    // foot absorbed the impulse inside the tick: measured per-tick `ΔP3vx`
+    // averaged **+0.21 px/s** against the **±5 px/s** the servo asked for, so
+    // the body never translated (walk plateaued ~45–55 px/s against a 240 px/s
+    // command). A uniform Δv over the whole assembly is a pure translation, so
+    // the legs cannot cancel it (measured: ~84 px/s — better, but the planted
+    // foot's constraint still limits the gain; see the delivery note below).
+    //
+    // The two legs SHARE their spine particles (`P2`/`P3`), so dedupe by entity
+    // or the shared torso particles get the Δv twice and the assembly shears.
+    //
+    // NOTE (open): even this impulse averages only ~0.1 px/s of hip Δv per
+    // tick, i.e. the stance foot + leg constraints still absorb most of it. A
+    // real speed-tracking fix needs the stance foot to anchor in the world
+    // (delivery), not a bigger force here — see `plans/actuator-frame-
+    // divergence.md` and `plans/stance-delivery-is-the-brake.md`.
+    // --- Planned hip velocity: plan → physics, directly ---
+    // `ControlOut::hip_vel` is the controller's planned root velocity. Until now
+    // it was telemetry/prediction only; the body was moved by the weak torso
+    // impulse (measured cap ≈1.6 px/tick ⇒ ~146 px/s against a 240 command).
+    // `walk_hip_vel` executes the plan: write the planned x-velocity onto every
+    // body particle with the SAME proven primitive the boost uses
+    // (`queue_connect_particle_velocity`), so the whole body translates at the
+    // commanded speed instead of being nudged. Idempotent (absolute write, last
+    // wins). Dedupe the shared torso particles so they are not written twice.
+    if w.config.control.walk_hip_vel && out.hip_vel.x != 0.0 {
+        let vx = out.hip_vel.x;
+        let mut seen: Vec<Entity> = Vec::with_capacity(8);
+        for leg in [left, right] {
+            // Drive the BODY only — waist, hip, knee (`parts[0..3]`). The foot
+            // (`parts[3]`) is the ground contact: writing its velocity too makes
+            // it skate and the body sinks (measured: held 232 px/s for ~8 s then
+            // fell). Leaving the foot to the leg constraints lets the planted
+            // foot anchor and the leg rotate around it — a real translation.
+            for part in leg.parts.iter().take(3) {
+                let part = *part;
+                if seen.contains(&part) {
+                    continue;
+                }
+                seen.push(part);
                 if let Ok(p) = p_q.get(part) {
-                    let inv_mass = p.particle.inv_mass;
-                    if inv_mass <= 0.0 {
+                    if p.particle.inv_mass <= 0.0 {
                         continue;
                     }
-                    let impulse = out.torso_accel * dt / inv_mass;
-                    world.queue_character_external_force(&CharacterPivotImpulseEvent {
-                        character_entity: character,
-                        joint_entity: part,
-                        impulse,
-                    });
+                    // Keep the current vertical velocity; only the plan's x is
+                    // executed here.
+                    world.queue_connect_particle_velocity(
+                        character,
+                        &part,
+                        Vec2::new(vx, p.particle.velocity.y),
+                    );
+                }
+            }
+        }
+    }
+
+    if !w.config.control.walk_hip_vel && out.torso_accel.length_squared() > 0.0 {
+        let dt = w.observer.fiction.dt.max(0.0);
+        if dt > 0.0 {
+            let mut seen: Vec<Entity> = Vec::with_capacity(8);
+            for leg in [left, right] {
+                for part in leg.parts {
+                    if seen.contains(&part) {
+                        continue;
+                    }
+                    seen.push(part);
+                    if let Ok(p) = p_q.get(part) {
+                        let inv_mass = p.particle.inv_mass;
+                        if inv_mass <= 0.0 {
+                            continue;
+                        }
+                        let impulse = out.torso_accel * dt / inv_mass;
+                        world.queue_character_external_force(&CharacterPivotImpulseEvent {
+                            character_entity: character,
+                            joint_entity: part,
+                            impulse,
+                        });
+                    }
                 }
             }
         }
