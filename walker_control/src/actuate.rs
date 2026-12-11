@@ -246,6 +246,33 @@ pub fn ik_knee_target(pose: &Pose, foot_pose: FootPose, live: &LegLive) -> Optio
 
 /// Derive the knee by IK from the pose (hip→foot chord, live bone lengths),
 /// then hip + knee angular commands and the strut.
+/// Clamp a commanded foot onto the leg's reach circle around the hip.
+///
+/// A stance foot is authored at a world-pinned `pin_x`; when the hip overruns
+/// it, the raw `|hip − foot|` chord exceeds `thigh + calf`. A stiff strut then
+/// commands that **impossible** length and keeps yanking the body toward the
+/// floor foot while the external hip force pushes the other way — two strong
+/// actuators on the same body, which is the violent "chopper". Clamping the
+/// commanded foot to the reach circle bounds the strut rest length AND the
+/// IK/angle targets to what the leg can physically span. Reachable poses pass
+/// through unchanged.
+#[inline]
+fn clamp_foot(hip: Vec2, foot: FootPose, reach: f32) -> FootPose {
+    if !hip.is_finite() || !foot.pos.is_finite() {
+        return foot;
+    }
+    let to = foot.pos - hip;
+    let d = to.length();
+    if d > reach && d > 1e-6 {
+        FootPose {
+            pos: hip + to * (reach / d),
+            stance: foot.stance,
+        }
+    } else {
+        foot
+    }
+}
+
 fn leg_commands(
     live: &LegLive,
     pose: &Pose,
@@ -254,11 +281,17 @@ fn leg_commands(
 ) -> LegCommands {
     let mut out = LegCommands::default();
 
+    // Bound the commanded foot to the leg's reach before anything is derived
+    // from it, so the strut and the angular targets can never ask for a longer
+    // chord than the bones can span.
+    let reach = (live.thigh_len() + live.calf_len()).max(1.0);
+    let foot = clamp_foot(pose.hip, foot_pose, reach);
+
     // ---- Strut first: hip↔foot is pose-only, needs no knee ----
-    if pose.hip.is_finite() && foot_pose.pos.is_finite() {
+    if pose.hip.is_finite() && foot.pos.is_finite() {
         out.strut = Some(DistanceCommand {
-            rest_length: (pose.hip - foot_pose.pos).length().max(1.0),
-            compliance: if foot_pose.stance {
+            rest_length: (pose.hip - foot.pos).length().max(1.0),
+            compliance: if foot.stance {
                 cfg.strut_active
             } else {
                 cfg.strut_idle
@@ -269,7 +302,7 @@ fn leg_commands(
     // ---- Angular commands require valid bones ----
     // IK: knee for hip→foot_target, then pick the anatomical (anterior) mirror
     // along the facing axis. The selection makes the bend sign irrelevant.
-    let Some(knee) = ik_knee_target(pose, foot_pose, live) else {
+    let Some(knee) = ik_knee_target(pose, foot, live) else {
         return out;
     };
     // The hip joint's incoming bone is `P3 → P2`; it is also the stick whose
@@ -300,7 +333,7 @@ fn leg_commands(
         let a_t = pose.hip + Vec2::new(len * sin_lean, -len * cos_lean);
         angle_at(a_t, pose.hip, knee)
     };
-    let target_knee = angle_at(pose.hip, knee, foot_pose.pos);
+    let target_knee = angle_at(pose.hip, knee, foot.pos);
 
     // ---- Emit (dead zone, fixed compliance/zeta, rest = target) ----
     out.hip_joint = joint_command(theta_hip, target_hip, cfg.hip_compliance, cfg);
@@ -509,6 +542,34 @@ mod tests {
         let a = actuate_tick(&l, &r, &pose, &cfg, 1.0 / 90.0);
         // pose hip (0,-140) → foot (0,-30): length 110 exactly.
         assert!((a.left.strut.unwrap().rest_length - 110.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn an_out_of_reach_stance_foot_is_clamped_to_the_leg_reach() {
+        // A world-pinned stance foot can end up far from the hip once the body
+        // overruns it. The strut must NOT command that impossible chord (the
+        // stiff "welded foot while the body flies" tug-of-war); it is clamped
+        // to the leg's reach circle (thigh + calf = 110 here).
+        let cfg = ActuatorConfig::default();
+        let l = standing_leg(0.0);
+        let r = standing_leg(0.0);
+        let pose = pose_with(
+            FootPose {
+                pos: Vec2::new(0.0, 600.0), // 740 px below the hip
+                stance: true,
+            },
+            FootPose {
+                pos: Vec2::new(0.0, -30.0),
+                stance: false,
+            },
+            0.0,
+        );
+        let a = actuate_tick(&l, &r, &pose, &cfg, 1.0 / 90.0);
+        let rest = a.left.strut.unwrap().rest_length;
+        assert!(
+            rest <= 111.0,
+            "strut rest must be reach-bounded, got {rest}"
+        );
     }
 
     #[test]

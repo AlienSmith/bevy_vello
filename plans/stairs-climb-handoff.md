@@ -315,3 +315,35 @@ chopper. The drive is **not contact/stance-aware**.
 - Instrument **per-foot contact** in the CSV (the current `grounded` is the body
   CoM contact) so the jam is measurable, not inferred.
 - Keep the speed cap a ceiling (never scale up to command on the climb).
+
+## Reach clamp in the actuator (2026-12-11, uncommitted)
+Confirmed by the measured hip→foot chord in the CSV:
+
+| run | max chord | ticks with chord > 110 px |
+|---|---|---|
+| `spd_stairs` (chopper) | **1318 / 1302 px** | **52 %** |
+| `st_vec2` (clean) | 127 / 111 | 12 % |
+| `st_vec3` (clamp) | **112 / 111** | 12 % |
+
+The chopper is a foot ~1300 px from the hip: a world-pinned stance foot welded
+to the floor while the body flies. Root cause in the actuation: `solve_leg_ik`
+clamps the foot to reach, but `ik_knee_target` discards that effective foot and
+`leg_commands` built the strut `rest_length` from the **raw** `pose.foot` — so the
+stiff strut could command a chord longer than `thigh + calf`, fighting the
+external hip impulse.
+
+Fix (in `walker_control/src/actuate.rs`): `clamp_foot(hip, foot, reach)` clamps
+the commanded foot onto the reach circle **before** the strut and the IK/angle
+targets are derived, so the leg can never be commanded past full extension.
+Reachable poses are unchanged. Test
+`an_out_of_reach_stance_foot_is_clamped_to_the_leg_reach` (193 tests pass).
+`flat_vec3` unchanged (221 px/s); `st_vec3` still a clean partial climb
+(pen 2.7 px), and the measured chord cap drops 127→112.
+
+### Still open (the "both active" half)
+The clamp bounds the **leg** side. The external hip impulse and the stiff strut
+can still pull against each other at full extension. Next: project the plan
+velocity onto the stance chord tangent — drop the component that stretches a
+stance leg already at reach — so the force yields instead of fighting the leg.
+The alternative is to release the stance foot (idle strut / `stance=false`) once
+its chord hits reach.
