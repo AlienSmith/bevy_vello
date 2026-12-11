@@ -198,9 +198,11 @@ impl Step for WalkingCtrl {
                         &ScoreInput {
                             pin_x: self.pin_x[1 - self.swing_leg],
                             hip_x: fiction.hip.x,
+                            hip_y: fiction.hip.y,
                             v_hip_x: fiction.v_hip.x,
                             t_remaining: self.swing_ts,
                             max_dx,
+                            reach: self.reach,
                             travel_sign: s,
                         },
                     );
@@ -253,9 +255,11 @@ impl Step for WalkingCtrl {
                 &ScoreInput {
                     pin_x: self.pin_x[1 - self.swing_leg],
                     hip_x: fiction.hip.x,
+                    hip_y: fiction.hip.y,
                     v_hip_x: fiction.v_hip.x,
                     t_remaining: (self.swing_ts - self.timer).max(0.0),
                     max_dx,
+                    reach: self.reach,
                     travel_sign: s,
                 },
             ) {

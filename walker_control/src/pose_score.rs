@@ -56,7 +56,16 @@
 //!   target is stationary under constant velocity (`hip + v·T_remaining` is
 //!   invariant when `v` is), so the cheap candidate does not flicker in cruise.
 
+use glam::Vec2;
+
+use crate::scoring::{FeetReach, PoseScorer, PoseState, Scorer};
 use crate::terrain_grid::{TerrainGrid, GRID_SPACING};
+
+/// Fraction of the full leg reach `thigh + calf` the imagined pose's hip→foot
+/// chords are allowed to use ([`FeetReach`]'s limit). Mirrors the swing's own
+/// `LIFT_REACH_SAFE_FRACTION` so the knee never approaches the 2-bone IK
+/// singularity.
+pub const REACH_SAFE_FRACTION: f32 = 0.96;
 
 /// One candidate pose's score.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -81,6 +90,9 @@ pub struct ScoreInput {
     pub pin_x: f32,
     /// Measured hip x this tick.
     pub hip_x: f32,
+    /// Measured hip y this tick. Used to place the imagined hip in the end
+    /// pose so the reach rule measures real chords, not x-only ones.
+    pub hip_y: f32,
     /// Measured hip velocity this tick, px/s (EMA-filtered by the observer).
     pub v_hip_x: f32,
     /// Seconds left in the swing: `swing_ts − timer`, in `[0, swing_ts]`.
@@ -90,6 +102,9 @@ pub struct ScoreInput {
     /// Horizontal half-stride the leg can still span at the commanded depth,
     /// `≈ 0.9·√(reach² − depth²)` — the gait's existing `max_dx`.
     pub max_dx: f32,
+    /// Full leg reach `thigh + calf`, px. The reach rule's limit is
+    /// [`REACH_SAFE_FRACTION`]·`reach`.
+    pub reach: f32,
     /// `+1` / `−1`: travel direction. Candidates must be on this side of the
     /// pin (you do not plant a foot behind your planted foot).
     pub travel_sign: f32,
@@ -98,23 +113,62 @@ pub struct ScoreInput {
 /// Score every traced column and return the cheapest feasible one, or `None`
 /// when no column is a feasible plant.
 ///
-/// Feasibility is only:
+/// Feasibility is:
 ///
 /// - the column has a measured surface ([`TerrainGrid::surface`] is `Some`);
 /// - it lies ahead of the pin in the travel direction;
-/// - its half-stride is inside `max_dx`.
+/// - its half-stride is inside `max_dx` (the cheap horizontal reject);
+/// - the imagined pose passes every active [`PoseScorer`] (the reach rule
+///   rejects a pose whose hip→foot chord exceeds `0.96·reach`).
+///
+/// The active set is [`FeetReach`] followed by
+/// [`crate::scoring::HipVelocityDivergence`]: the reach rule is a hard gate
+/// (`∞`), the velocity rule is the soft effort. Costs are summed, so a valid
+/// candidate's cost is exactly the velocity divergence the old inline
+/// expression produced.
 pub fn choose(grid: &TerrainGrid, input: &ScoreInput) -> Option<PoseScore> {
+    let scorers = [
+        Scorer::FeetReach(FeetReach {
+            limit: input.reach * REACH_SAFE_FRACTION,
+        }),
+        Scorer::HipVelocityDivergence,
+    ];
+    choose_with_scorers(grid, input, &scorers)
+}
+
+/// As [`choose`], but with a single explicit scoring rule. Candidate
+/// generation, the imagined midpoint pose and the tie-break (strict `<`, so the
+/// incumbent wins ties) are shared; the rule only returns a cost per candidate.
+pub fn choose_with(grid: &TerrainGrid, input: &ScoreInput, scorer: Scorer) -> Option<PoseScore> {
+    choose_with_scorers(grid, input, std::slice::from_ref(&scorer))
+}
+
+/// As [`choose`], but with an explicit list of scoring rules. Costs are summed;
+/// any rule returning a non-finite cost rejects the candidate outright.
+pub fn choose_with_scorers(
+    grid: &TerrainGrid,
+    input: &ScoreInput,
+    scorers: &[Scorer],
+) -> Option<PoseScore> {
     let s = if input.travel_sign < 0.0 { -1.0 } else { 1.0 };
-    let h_ach = input.hip_x + input.v_hip_x * input.t_remaining.max(0.0);
+
+    // The measured motion now. The committed velocity law reads `hip`; the feet
+    // are filled so a rule that wants them needs no signature change.
+    let now = PoseState {
+        hip: Vec2::new(input.hip_x, input.hip_y),
+        v_hip: Vec2::new(input.v_hip_x, 0.0),
+        feet: [Vec2::ZERO; 2],
+        v_feet: [Vec2::ZERO; 2],
+    };
 
     let mut best: Option<PoseScore> = None;
     for i in 0..crate::terrain_grid::GRID_TRACES {
         let k = grid.trace_index(i);
         // A column with no measurement is not a candidate: we never place a
         // foot on ground we have not traced.
-        if grid.surface(k).is_none() {
+        let Some(y_p) = grid.surface(k) else {
             continue;
-        }
+        };
         let x_p = TerrainGrid::column_x(k);
 
         // Ahead of the planted foot, in the direction of travel. `0` would land
@@ -129,8 +183,28 @@ pub fn choose(grid: &TerrainGrid, input: &ScoreInput) -> Option<PoseScore> {
             continue;
         }
 
-        let h = 0.5 * (input.pin_x + x_p);
-        let cost = ((h - h_ach) / GRID_SPACING).powi(2);
+        // The imagined end-of-swing pose: the hip at the midpoint of the two
+        // feet at its current height, both feet on their traced surfaces (flat
+        // floor: the same `y_p`). The rules judge it.
+        let end = PoseState {
+            hip: Vec2::new(0.5 * (input.pin_x + x_p), input.hip_y),
+            v_hip: Vec2::new(input.v_hip_x, 0.0),
+            feet: [Vec2::new(x_p, y_p), Vec2::new(input.pin_x, y_p)],
+            v_feet: [Vec2::ZERO; 2],
+        };
+        let mut cost = 0.0;
+        let mut feasible = true;
+        for scorer in scorers {
+            let c = scorer.score(now, input.t_remaining, end);
+            if !c.is_finite() {
+                feasible = false;
+                break;
+            }
+            cost += c;
+        }
+        if !feasible {
+            continue;
+        }
         let better = best.is_none_or(|b| cost < b.cost);
         if better {
             best = Some(PoseScore {
@@ -162,9 +236,12 @@ mod tests {
         ScoreInput {
             pin_x,
             hip_x,
+            // Flat floor `y = 311`, hip `y = 220` (depth 91), reach 110.
+            hip_y: 220.0,
             v_hip_x: v,
             t_remaining: t,
             max_dx: 33.9,
+            reach: 110.0,
             travel_sign: 1.0,
         }
     }
@@ -291,5 +368,57 @@ mod tests {
             slow.x
         );
         assert!(fast.x > slow.x, "some forward difference is expected");
+    }
+
+    #[test]
+    fn the_velocity_cost_is_unchanged_by_the_reach_gate() {
+        // The committed velocity law is the only soft term, so on poses the
+        // reach gate accepts the summed cost equals the divergence alone.
+        // This is the "identical to current code" guarantee.
+        let hip = 100.0;
+        let v = 40.0;
+        let t = 0.28;
+        let pin = hip + 0.5 * v * t;
+        let g = flat_grid(hip, 311.0);
+        let with_gate = choose(&g, &input(pin, hip, v, t)).expect("feasible");
+        let divergence_only =
+            choose_with(&g, &input(pin, hip, v, t), Scorer::HipVelocityDivergence)
+                .expect("feasible");
+        assert_eq!(with_gate.x, divergence_only.x);
+        assert!((with_gate.cost - divergence_only.cost).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_reach_gate_rejects_an_over_stretched_pose() {
+        // A short reach limit makes every midpoint pose's chord exceed
+        // `0.96·reach`, so the reach rule rejects all candidates and the score
+        // returns None — the reach gate is live, not a no-op.
+        let hip = 100.0;
+        let pin = 100.0 - 5.0;
+        let g = flat_grid(hip, 311.0);
+        let tight = ScoreInput {
+            reach: 60.0, // 0.96·60 = 57.6 < the ~92 px chord at this depth
+            ..input(pin, hip, 0.0, 0.0)
+        };
+        assert!(choose(&g, &tight).is_none());
+        // The divergence-only path does not look at reach, so it still plants.
+        assert!(choose_with(&g, &tight, Scorer::HipVelocityDivergence).is_some());
+    }
+
+    #[test]
+    fn a_generous_reach_gate_does_not_change_the_chosen_column() {
+        // With a real-size reach the gate passes and the choice matches the
+        // divergence law exactly (the flat gate).
+        let hip = 100.0;
+        let pin = 105.6;
+        let g = flat_grid(hip, 311.0);
+        let both = choose(&g, &input(pin, hip, 40.0, 0.28)).expect("feasible");
+        let div = choose_with(
+            &g,
+            &input(pin, hip, 40.0, 0.28),
+            Scorer::HipVelocityDivergence,
+        )
+        .expect("feasible");
+        assert_eq!(both.x, div.x);
     }
 }
