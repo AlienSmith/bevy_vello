@@ -68,9 +68,15 @@
 // ---------------------------------------------------------------------------
 
 /// World spacing of the columns, px. The plan's "no feature smaller than 10 px"
-/// means every tread and every riser spans at least two cells, so a run/step is
+/// means every tread and every riser spans at least one cell, so a run/step is
 /// unambiguous even with a trace that lands on an edge.
-pub const GRID_SPACING: f32 = 5.0;
+///
+/// **10 px** (was 5): the lookahead distance is `GRID_AHEAD · GRID_SPACING`, so
+/// doubling the spacing doubles how far ahead the gait can see. At 5 px the
+/// 6-cell ahead window reached only 30 px — one riser short of the stairs map's
+/// first step (x = 455) from where the walker stalled, so the step was never a
+/// candidate. At 10 px the window reaches 60 px, covering a stride plus a riser.
+pub const GRID_SPACING: f32 = 10.0;
 
 /// Cells kept behind the hip's cell. The stance foot sits behind the hip, so
 /// this half is the ground the body is actually standing on.
@@ -531,21 +537,23 @@ mod tests {
 
     #[test]
     fn cells_are_half_open_intervals_and_hold_the_hip() {
-        // x = 7.0 ⇒ anchor cell 1 ([5, 10)), trace window −5 … 8 (14 columns).
-        let g = TerrainGrid::new(7.0);
+        // x = 1.5·GRID_SPACING ⇒ anchor cell 1 ([S, 2S)); the trace window
+        // starts `GRID_BEHIND` cells behind it.
+        let s = GRID_SPACING;
+        let g = TerrainGrid::new(1.5 * s);
         assert_eq!(g.anchor, 1);
         assert_eq!(g.trace_index(0), 1 - GRID_BEHIND as i32);
         assert_eq!(
             TerrainGrid::column_x(g.trace_index(0)),
-            (1 - GRID_BEHIND as i32) as f32 * GRID_SPACING
+            (1 - GRID_BEHIND as i32) as f32 * s
         );
         let hip_cell = g.cell(g.anchor).expect("the hip's cell is in the window");
-        assert_eq!(hip_cell.x_lo(), 5.0);
-        assert_eq!(hip_cell.x_hi(), 10.0);
-        assert!((5.0..10.0).contains(&7.0));
+        assert_eq!(hip_cell.x_lo(), s);
+        assert_eq!(hip_cell.x_hi(), 2.0 * s);
+        assert!((s..2.0 * s).contains(&(1.5 * s)));
         // A boundary belongs to the cell on its right.
-        assert_eq!(TerrainGrid::anchor_of(10.0), 2);
-        assert_eq!(TerrainGrid::anchor_of(-2.0), -1);
+        assert_eq!(TerrainGrid::anchor_of(2.0 * s), 2);
+        assert_eq!(TerrainGrid::anchor_of(-0.4 * s), -1);
     }
 
     #[test]
@@ -560,17 +568,18 @@ mod tests {
 
     #[test]
     fn a_sample_lands_on_the_column_it_was_cast_at() {
+        let s = GRID_SPACING;
         let mut g = TerrainGrid::new(0.0);
-        assert!(g.sample(5.0, Some(312.0)));
+        assert!(g.sample(s, Some(312.0)));
         assert_eq!(g.surface(1), Some(312.0));
-        assert_eq!(g.surface_near(5.4), Some(312.0));
+        assert_eq!(g.surface_near(1.05 * s), Some(312.0));
         assert_eq!(
-            g.surface_near(7.6),
+            g.surface_near(1.55 * s),
             None,
-            "a query nearer column 2 (x = 10) does not read column 1"
+            "a query nearer column 2 does not read column 1"
         );
         // A miss is a fact, not an absence.
-        assert!(g.sample(-10.0, None));
+        assert!(g.sample(-2.0 * s, None));
         assert_eq!(g.trace(-2).unwrap().state, CellState::Miss);
     }
 
@@ -582,13 +591,14 @@ mod tests {
 
     #[test]
     fn sliding_the_window_preserves_world_data() {
+        let s = GRID_SPACING;
         let mut g = TerrainGrid::new(0.0);
         fill_flat(&mut g, 312.0);
         // Mark one column so the slide can be followed.
-        assert!(g.sample(10.0, Some(300.0)));
+        assert!(g.sample(2.0 * s, Some(300.0)));
         let k = 2;
 
-        g.maintain(5.0); // hip enters cell 1: the window slides one column
+        g.maintain(GRID_SPACING); // hip enters cell 1: the window slides one column
         assert_eq!(g.anchor, 1);
         assert_eq!(
             g.surface(k),
@@ -596,7 +606,7 @@ mod tests {
             "the column keeps its value and its world index"
         );
         assert_eq!(
-            g.surface_near(10.0),
+            g.surface_near(2.0 * s),
             Some(300.0),
             "world alignment preserved"
         );
@@ -663,9 +673,12 @@ mod tests {
         // column ahead (the behind side loses the distance tie on purpose).
         assert!(g.sample(0.0, Some(312.0)));
         let x = g.next_probe(0.0).expect("the window is not full yet");
-        assert_eq!(x, 5.0, "the nearest un-sampled column ahead is offered");
+        assert_eq!(
+            x, GRID_SPACING,
+            "the nearest un-sampled column ahead is offered"
+        );
         // The plural API agrees with the singular one.
-        assert_eq!(g.probes(0.0).next(), Some(5.0));
+        assert_eq!(g.probes(0.0).next(), Some(GRID_SPACING));
     }
 
     #[test]
@@ -673,13 +686,14 @@ mod tests {
         // A fast hip crosses several grid cells in one tick. `maintain` slides
         // the window by `n` cells and blanks `n` columns; `probes` must offer
         // **all** of them so the adapter can refill the front in a single tick.
+        let s = GRID_SPACING;
         let mut g = TerrainGrid::new(0.0);
         fill_flat(&mut g, 312.0);
         assert_eq!(g.probes(0.0).count(), 0, "nothing missing while fresh");
 
-        // Cross 3 cells (15 px) in one tick.
-        g.maintain(15.0);
-        let missing: Vec<f32> = g.probes(15.0).collect();
+        // Cross 3 cells in one tick.
+        g.maintain(3.0 * s);
+        let missing: Vec<f32> = g.probes(3.0 * s).collect();
         assert_eq!(missing.len(), 3, "three newly-exposed columns: {missing:?}");
         // They are the window's leading (farthest-ahead) columns.
         let front = TerrainGrid::column_x(g.trace_index(GRID_TRACES - 1));
@@ -691,23 +705,24 @@ mod tests {
             assert!(g.sample(x, Some(312.0)));
         }
         assert!(g.is_complete());
-        assert_eq!(g.probes(15.0).count(), 0, "window refilled in one tick");
+        assert_eq!(g.probes(3.0 * s).count(), 0, "window refilled in one tick");
     }
 
     #[test]
     fn a_cell_is_a_tread_only_when_its_two_traces_agree() {
+        let s = GRID_SPACING;
         let mut g = TerrainGrid::new(0.0);
-        // A 20 px step between column 1 (x = 5) and column 2 (x = 10):
-        // lower ground (y = 312) to the left, tread (y = 292) to the right.
+        // A 20 px step at x = 2S: lower ground (y = 312) to the left, tread
+        // (y = 292) to the right. Cell 1 spans [S, 2S) and is the riser.
         for i in 0..GRID_TRACES {
             let x = TerrainGrid::column_x(g.trace_index(i));
-            g.sample(x, Some(if x < 10.0 { 312.0 } else { 292.0 }));
+            g.sample(x, Some(if x < 2.0 * s { 312.0 } else { 292.0 }));
         }
-        let riser = g.cell(1).expect("cell [5,10) spans the step");
+        let riser = g.cell(1).expect("cell [S, 2S) spans the step");
         assert!(!riser.is_flat(1.0));
         assert_eq!(riser.ground(1.0), None);
         assert_eq!(riser.slope(), Some(-20.0), "right edge is higher");
-        let tread = g.cell(3).expect("cell [15,20) is on the upper tread");
+        let tread = g.cell(3).expect("cell [3S, 4S) is on the upper tread");
         assert!(tread.is_flat(1.0));
         assert_eq!(tread.ground(1.0), Some(292.0));
     }

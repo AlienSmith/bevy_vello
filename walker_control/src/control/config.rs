@@ -208,6 +208,24 @@ pub struct ControlConfig {
     /// **Must** stay below `thigh_len + calf_len − margin` or the hip cannot
     /// translate at all (a fully extended leg is a vertical strut).
     pub walk_hip_height: f32,
+    /// Terrain-climb deadband, px. When the lowest planted foot's surface is
+    /// within this of the expected stance line (`hip.y + depth`), the gait is
+    /// treated as flat: the hip target equals the measured hip, the swing foot
+    /// uses the old hip-relative expression, and the vertical torso drive is
+    /// exactly zero. This is what keeps `MAP=flat` bit-identical.
+    pub climb_flat_eps: f32,
+    /// Vertical torso-servo ceiling, px/s (`CLIMB_V_MAX`). On terrain the hip
+    /// tracks `lowest_planted_surface − depth`; this bounds how fast the body
+    /// may rise (up a step, after the foot lands high) or descend (down a
+    /// step, during the swing). The rise is real work, so keep it well under
+    /// `step_height / swing_ts`.
+    pub climb_v_max: f32,
+    /// Vertical torso-servo gain, 1/s (`CLIMB_KP`): `α_y = kp·(v_y_target −
+    /// v_hip.y)`. Higher = the hip chases the target harder.
+    pub climb_kp: f32,
+    /// Vertical torso-servo saturation, px/s² (`CLIMB_ACCEL`). Must exceed
+    /// gravity so the servo can actually lift the torso up a step.
+    pub climb_accel_max: f32,
     /// Squat ramp, seconds. The depth eases from the measured entry depth to
     /// [`Self::walk_hip_height`] over this window; a step is a chord-velocity
     /// kick through the struts (see `boost_crouch_ts`).
@@ -351,6 +369,18 @@ impl Default for ControlConfig {
             // stance leg has real horizontal reach instead of standing at full
             // extension. Sweepable with WALK_HIP_HEIGHT.
             walk_hip_height: 92.0,
+            // Half a grid cell: below this the surface is indistinguishable
+            // from the expected stance line, so the climb path stays inert and
+            // flat is bit-identical.
+            climb_flat_eps: 2.0,
+            // ~280 px/s: a 40 px step in one swing, with headroom. Well under
+            // the swing's peak foot speed so the rise reads as a stance push,
+            // not a teleport.
+            climb_v_max: 280.0,
+            // Chase the vertical target with a stiff-but-damped servo.
+            climb_kp: 8.0,
+            // 3·g: enough authority to lift the body up a step in one stance.
+            climb_accel_max: 3000.0,
             walk_crouch_ts: 0.25,
             // No double-support dwell: the next swing starts as the previous
             // foot lands (see the field docs). A 0.10 s dwell was 13 frames of

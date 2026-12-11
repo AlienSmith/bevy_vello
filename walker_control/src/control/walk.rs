@@ -90,6 +90,12 @@ pub struct WalkingCtrl {
     /// ([`pose_score::choose`]). Latched only as the fallback for a tick whose
     /// columns are all unmeasured, so the arc never loses its target.
     swing_aim_x: f32,
+    /// World y of that chosen column's traced surface. The climb pose target
+    /// lands the swing foot here instead of at `hip.y + depth`.
+    swing_aim_y: f32,
+    /// `true` once a swing tick has produced a finite `(x, y)` aim. Gates the
+    /// terrain path so a seed tick with no measurement keeps flat behaviour.
+    swing_has_aim: bool,
     /// Completed swings; the first lift-off also waits out the squat ramp.
     steps: u32,
 }
@@ -109,6 +115,8 @@ impl WalkingCtrl {
             pin_x: [0.0; 2],
             swing_from_dx: 0.0,
             swing_aim_x: 0.0,
+            swing_aim_y: 0.0,
+            swing_has_aim: false,
             steps: 0,
         }
     }
@@ -212,6 +220,8 @@ impl Step for WalkingCtrl {
                         // starting from the pin commands a backward first tick.
                         self.swing_from_dx = fiction.feet[self.swing_leg].pos.x - fiction.hip.x;
                         self.swing_aim_x = aim.x;
+                        self.swing_aim_y = aim.y;
+                        self.swing_has_aim = true;
                         self.phase = WalkPhase::Swing;
                         self.timer = 0.0;
                     }
@@ -235,6 +245,40 @@ impl Step for WalkingCtrl {
                 }
             }
         }
+
+        // ---- Terrain pose target: where should the swing foot land, in y? ----
+        // On flat ground the swing foot follows the old hip-relative expression
+        // (`hip.y + depth − lift`). On terrain it lands on the TRACED tread
+        // (`swing_aim_y`), or the boot is driven into the riser instead of onto
+        // it. The switch is a deadband: when the chosen surface is within
+        // `climb_flat_eps` of the expected stance line (`hip.y + depth`), the
+        // plant y stays `None` and the flat path is bit-identical.
+        let plant_y: Option<f32> = if self.swing_has_aim && self.phase == WalkPhase::Swing {
+            let expected = fiction.hip.y + depth;
+            let y = self.swing_aim_y;
+            (y.is_finite() && (y - expected).abs() > cfg.climb_flat_eps).then_some(y)
+        } else {
+            None
+        };
+
+        // ---- Hip vertical target: `depth` above the LOWEST planted foot ----
+        // Using the lowest foot (largest y in y-down) as the reference means the
+        // higher planted foot's chord is always shorter, so it can never be the
+        // binding reach constraint. Only active when the climb path is live.
+        let hip_target_y: Option<f32> = if plant_y.is_some() {
+            // A planted foot is the stance leg (never the swinging one) or a
+            // foot actually touching. Use the LOWEST (largest y) surface.
+            let surf_low = fiction
+                .feet
+                .iter()
+                .enumerate()
+                .filter(|(i, f)| *i != self.swing_leg || f.touching)
+                .map(|(_, f)| f.pos.y)
+                .fold(f32::NEG_INFINITY, f32::max);
+            surf_low.is_finite().then_some(surf_low - depth)
+        } else {
+            None
+        };
 
         // ---- Foot targets (scored gait) ----
         let swing = self.phase == WalkPhase::Swing;
@@ -264,6 +308,17 @@ impl Step for WalkingCtrl {
                 },
             ) {
                 self.swing_aim_x = aim.x;
+                self.swing_aim_y = aim.y;
+                self.swing_has_aim = true;
+                if std::env::var("AIM_TRACE").is_ok() {
+                    eprintln!(
+                        "AIM t={:.2} swing={} leg={} pin={:.1} hip={:.1},{:.1} v={:.1} -> x={:.1} y={:.1} col={}",
+                        self.since, self.timer, self.swing_leg,
+                        self.pin_x[1 - self.swing_leg],
+                        fiction.hip.x, fiction.hip.y, fiction.v_hip.x,
+                        aim.x, aim.y, aim.column
+                    );
+                }
             }
         }
         let mut feet = [Vec2::ZERO; 2];
@@ -286,7 +341,18 @@ impl Step for WalkingCtrl {
                 // one tick later (855 px/s). The bell lets the foot settle.
                 let bell = (std::f32::consts::PI * u).sin();
                 let lift = self.step_height * bell * bell;
-                feet[i] = free_foot(fiction.hip, dx, depth - lift);
+                match plant_y {
+                    // Terrain: land on the traced tread. The lift arc rides
+                    // above the straight line from the current foot to `y_p`, so
+                    // the boot clears the riser on the way.
+                    Some(y_p) => {
+                        let start_y = fiction.feet[i].pos.y;
+                        let y = start_y + (y_p - start_y) * e - lift;
+                        feet[i] = Vec2::new(fiction.hip.x + dx, y);
+                    }
+                    // Flat: the committed hip-relative expression, bit-identical.
+                    None => feet[i] = free_foot(fiction.hip, dx, depth - lift),
+                }
                 stance[i] = false;
             } else {
                 feet[i] = stance_foot(self.pin_x[i], fiction.hip.y, depth);
@@ -298,12 +364,27 @@ impl Step for WalkingCtrl {
         // Ground friction is the reaction, so the drive is grounded-gated.
         // `v_cmd` is 0 during the FSM's braking hold, which decelerates to a
         // stop as before.
-        let alpha = if cfg.walk_force_kp != 0.0 && fiction.grounded {
+        let alpha_x = if cfg.walk_force_kp != 0.0 && fiction.grounded {
             let err = v_cmd - fiction.v_hip.x;
             (cfg.walk_force_kp * err).clamp(-cfg.walk_force_accel_max, cfg.walk_force_accel_max)
                 * ramp
         } else {
             0.0
+        };
+        // Vertical torso servo: only live when the climb path is (a traced tread
+        // differing from the expected stance line). It points from the measured
+        // hip toward the interpolated target, bounded by `climb_v_max` and
+        // `climb_accel_max`. On flat `hip_target_y == None`, so this is exactly
+        // zero and the gait is unchanged.
+        let alpha_y = match hip_target_y {
+            Some(target) if fiction.grounded => {
+                let t_eff = (self.swing_ts - self.timer).max(1e-3);
+                let v_y_target =
+                    ((target - fiction.hip.y) / t_eff).clamp(-cfg.climb_v_max, cfg.climb_v_max);
+                (cfg.climb_kp * (v_y_target - fiction.v_hip.y))
+                    .clamp(-cfg.climb_accel_max, cfg.climb_accel_max)
+            }
+            _ => 0.0,
         };
 
         // The hip JOINT REFERENCE is ALWAYS the measured hip ("ride reality").
@@ -329,7 +410,7 @@ impl Step for WalkingCtrl {
             },
             hip_vel: Vec2::new(v_cmd, 0.0),
             jump_impulse: 0.0,
-            torso_accel: Vec2::new(alpha, 0.0),
+            torso_accel: Vec2::new(alpha_x, alpha_y),
             plan,
             mode: LocoMode::Walking,
             debug: None,
@@ -579,5 +660,144 @@ mod tests {
             "the arc must start at the measured foot ({start}), not the pin ({})",
             seeded.feet[leg].pos.x
         );
+    }
+
+    /// `moving_fic` with the terrain grid raised to a higher tread ahead of the
+    /// hip: all columns at `tread_y` (y-down, so smaller = higher).
+    fn raised_fic(hip_x: f32, a: f32, v: f32, tread_y: f32) -> Fiction {
+        let mut f = moving_fic(hip_x, a, v);
+        f.terrain = flat_terrain(hip_x, tread_y);
+        f
+    }
+
+    #[test]
+    fn flat_ground_keeps_the_hip_relative_swing() {
+        // Flat: the traced surface is within `climb_flat_eps` of the expected
+        // `hip.y + depth`, so the climb path is inert and the swing foot uses
+        // the committed `hip.y + depth − lift` expression.
+        let low = LowerBodyConfig::default();
+        let cfg = ControlConfig::default();
+        let a = 0.5 * 120.0 * low.swing_duration_ts;
+        let mut c = WalkingCtrl::new(&low);
+        let mut hip_x = 0.0;
+        let mut out = c.step(
+            &Command::walk(120.0),
+            &moving_fic(hip_x, a, 120.0),
+            &cfg,
+            DT,
+            1.0,
+        );
+        // Walk into mid-swing.
+        for _ in 0..400 {
+            hip_x += 120.0 * DT;
+            out = c.step(
+                &Command::walk(120.0),
+                &moving_fic(hip_x, a, 120.0),
+                &cfg,
+                DT,
+                1.0,
+            );
+            if !foot_is_stance(&out, c.swing_leg) && c.timer > 0.5 * c.swing_ts {
+                break;
+            }
+        }
+        let leg = c.swing_leg;
+        let foot = &out.pose.left_foot.pos;
+        let foot = if leg == 0 {
+            foot
+        } else {
+            &out.pose.right_foot.pos
+        };
+        let depth = cfg.walk_hip_height;
+        let u = c.timer / c.swing_ts;
+        let lift = low.step_height * (std::f32::consts::PI * u).sin().powi(2);
+        let expected_y = out.pose.hip.y + depth - lift;
+        assert!(
+            (foot.y - expected_y).abs() < 1e-2,
+            "flat swing must stay hip-relative: {} vs {}",
+            foot.y,
+            expected_y
+        );
+    }
+
+    #[test]
+    fn a_higher_tread_pulls_the_swing_foot_to_the_tread_y() {
+        // A tread 30 px above the flat floor. The swing foot's y must tend
+        // toward the tread (smaller y) instead of `hip.y + depth`.
+        let low = LowerBodyConfig::default();
+        let cfg = ControlConfig::default();
+        let a = 0.5 * 120.0 * low.swing_duration_ts;
+        let flat_y = 311.0;
+        let tread_y = 281.0; // 30 px higher
+        let mut c = WalkingCtrl::new(&low);
+        let mut hip_x = 0.0;
+        let _ = c.step(
+            &Command::walk(120.0),
+            &raised_fic(hip_x, a, 120.0, flat_y),
+            &cfg,
+            DT,
+            1.0,
+        );
+        // Wait until a swing starts and its aim is latched from the raised grid.
+        let mut out = None;
+        for _ in 0..600 {
+            hip_x += 120.0 * DT;
+            let o = c.step(
+                &Command::walk(120.0),
+                &raised_fic(hip_x, a, 120.0, tread_y),
+                &cfg,
+                DT,
+                1.0,
+            );
+            if !foot_is_stance(&o, c.swing_leg) && c.timer > 0.6 * c.swing_ts {
+                out = Some(o);
+                break;
+            }
+        }
+        let out = out.expect("never reached a terrain swing");
+        let leg = c.swing_leg;
+        let foot_y = if leg == 0 {
+            out.pose.left_foot.pos.y
+        } else {
+            out.pose.right_foot.pos.y
+        };
+        // It must be clearly above the flat plant line and heading to the tread.
+        let flat_line = out.pose.hip.y + cfg.walk_hip_height;
+        assert!(
+            foot_y < flat_line - 5.0,
+            "the climb swing must lift toward the tread ({tread_y}), got {foot_y} vs flat {flat_line}"
+        );
+    }
+
+    #[test]
+    fn a_climb_commands_a_nonzero_vertical_torso_accel() {
+        let low = LowerBodyConfig::default();
+        let cfg = ControlConfig::default();
+        let a = 0.5 * 120.0 * low.swing_duration_ts;
+        let mut c = WalkingCtrl::new(&low);
+        let mut hip_x = 0.0;
+        let _ = c.step(
+            &Command::walk(120.0),
+            &raised_fic(hip_x, a, 120.0, 311.0),
+            &cfg,
+            DT,
+            1.0,
+        );
+        let mut saw_vertical = false;
+        for _ in 0..600 {
+            hip_x += 120.0 * DT;
+            let o = c.step(
+                &Command::walk(120.0),
+                &raised_fic(hip_x, a, 120.0, 281.0),
+                &cfg,
+                DT,
+                1.0,
+            );
+            if o.torso_accel.y.abs() > 1e-3 {
+                saw_vertical = true;
+                break;
+            }
+        }
+        assert!(saw_vertical, "climbing must emit a vertical torso drive");
     }
 }

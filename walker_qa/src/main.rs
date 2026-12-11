@@ -431,6 +431,12 @@ fn apply_lower_env(cfg: &mut walker_math::LowerBodyConfig) {
     if let Some(v) = env_f32("SWING_TS") {
         cfg.swing_duration_ts = v;
     }
+    // `STEP_HEIGHT=<px>`: swing arc apex above the plant line. The foot lift
+    // must exceed a step's rise to clear its riser (a 40 px stair needs ~50+),
+    // so this is the knob to sweep when testing climbs.
+    if let Some(v) = env_f32("STEP_HEIGHT") {
+        cfg.step_height = v.max(0.0);
+    }
     // `K_L=<f>`: gain on the ALIPM angular-momentum term
     // (`Δξ = k_L · L / (z·ω₀)`, plan §5.7). `0` is the plain point-mass capture
     // point (bit-identical to before), `1.0` is the physical Pratt value; sweep

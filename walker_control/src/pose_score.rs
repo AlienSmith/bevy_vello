@@ -22,7 +22,7 @@
 //! cost  = ((h(x_p) − h_ach) / GRID_SPACING)²
 //! ```
 //!
-//! `GRID_SPACING = 5` makes each grid cell of mismatch cost `1.0`, so the score
+//! `GRID_SPACING = 10` makes each grid cell of mismatch cost `1.0`, so the score
 //! is directly legible: "this plant asks the hip to be one cell off where it is
 //! heading."
 //!
@@ -72,6 +72,9 @@ pub const REACH_SAFE_FRACTION: f32 = 0.96;
 pub struct PoseScore {
     /// World x of the chosen traced column.
     pub x: f32,
+    /// The chosen column's traced surface y (world, y-down). The climb pose
+    /// target places the swing foot here.
+    pub y: f32,
     /// Grid index of that column, for telemetry.
     pub column: i32,
     /// Normalised cost; `0` = the hip's predicted landing position is exactly
@@ -209,6 +212,7 @@ pub fn choose_with_scorers(
         if better {
             best = Some(PoseScore {
                 x: x_p,
+                y: y_p,
                 column: k,
                 cost,
             });
@@ -310,14 +314,16 @@ mod tests {
 
     #[test]
     fn ignores_unknown_columns() {
-        // Only three columns are measured; the chosen one must be among them.
+        // Only three in-window columns ahead of the pin are measured; the chosen
+        // one must be one of them. With `GRID_SPACING = 10`, `hip = 100` and
+        // `pin = 110`, the window is columns 4..=17 and candidates must be > 11.
         let hip = 100.0;
         let mut g = TerrainGrid::new(hip);
-        for k in [22, 23, 24] {
+        for k in [13, 14, 15] {
             g.sample(TerrainGrid::column_x(k), Some(311.0));
         }
         let chosen = choose(&g, &input(hip + 10.0, hip, 0.0, 0.0)).expect("measured columns");
-        assert!([22, 23, 24].contains(&chosen.column), "{chosen:?}");
+        assert!([13, 14, 15].contains(&chosen.column), "{chosen:?}");
     }
 
     #[test]
@@ -356,11 +362,16 @@ mod tests {
         // The prediction is the only velocity dependence, and it must be
         // monotone: a faster body plans a longer reach — exactly the property
         // the old "½·travelled" law could not express mid-swing.
+        //
+        // With `GRID_SPACING = 10` the two speeds must differ by more than one
+        // cell of *prediction* to land on different columns: `v·t` at 20 and 200
+        // over 0.2 s is 4 px vs 40 px, so the ideal plants are 2·4−10 = −2 and
+        // 2·40−10 = 70 — clearly different columns.
         let hip = 0.0;
         let pin = 10.0;
         let g = flat_grid(hip, 311.0);
         let slow = choose(&g, &input(pin, hip, 20.0, 0.2)).unwrap();
-        let fast = choose(&g, &input(pin, hip, 80.0, 0.2)).unwrap();
+        let fast = choose(&g, &input(pin, hip, 200.0, 0.2)).unwrap();
         assert!(
             fast.x >= slow.x,
             "fast {} must not aim behind slow {}",
@@ -421,4 +432,28 @@ mod tests {
         .expect("feasible");
         assert_eq!(both.x, div.x);
     }
+}
+#[test]
+fn diag_stairs_choice() {
+    use crate::terrain_grid::{TerrainGrid, GRID_TRACES, GRID_SPACING};
+    let hip = 249.0; let pin = 240.0;
+    let mut g = TerrainGrid::new(hip);
+    for i in 0..GRID_TRACES {
+        let x = TerrainGrid::column_x(g.trace_index(i));
+        // riser at 290: floor (312) below, tread-1 (272) at/above 290
+        let y = if x >= 290.0 { 272.0 } else { 312.0 };
+        g.sample(x, Some(y));
+    }
+    let input = ScoreInput { pin_x: pin, hip_x: hip, hip_y: 215.0, v_hip_x: 0.0,
+        t_remaining: 0.5, max_dx: 33.9, reach: 110.0, travel_sign: 1.0 };
+    for (label, s) in [("both", Scorer::FeetReach(FeetReach{limit:110.0*0.96})),
+                       ("div", Scorer::HipVelocityDivergence)] {
+        let r = choose_with(&g, &input, s);
+        eprintln!("{label}: {:?}", r);
+    }
+    let both = [
+        Scorer::FeetReach(FeetReach{limit:110.0*0.96}),
+        Scorer::HipVelocityDivergence,
+    ];
+    eprintln!("full: {:?}", choose_with_scorers(&g, &input, &both));
 }

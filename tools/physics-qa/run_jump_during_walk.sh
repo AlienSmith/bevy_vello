@@ -43,7 +43,8 @@ DEFAULTS=(
   # destabilizes.
   "WALK_HIP_HEIGHT=88"
   "CAM_FOLLOW=x"
-  "WIN_HIDDEN=0"
+  "WIN_HIDDEN=1"
+  "STEP_HEIGHT=60.0"
 )
 
 echo "== jump-during-walk: tag=$TAG script=${SCRIPT:-plans/jump_during_walk_script.json}"
