@@ -442,6 +442,19 @@ impl CollisionCoolDownPairManager {
 
 // ── Ray Trace Pipeline ────────────────────────────────────────────────────
 
+/// Logical purpose of a ray trace command. Single-ray emitters use
+/// [`Self::Generic`]; the joint guard emits two rays per guarded particle and
+/// uses the kind to tell the motion segment from the held outside anchor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RayTraceKind {
+    #[default]
+    Generic,
+    /// Joint guard: maintained previous position → current particle position.
+    JointGuardMotion,
+    /// Joint guard: held outside-of-collider position → current particle position.
+    JointGuardOutside,
+}
+
 /// A GPU ray trace command emitted by game systems.
 ///
 /// Collected in `FixedUpdate`, run through BVH broad phase + GPU raytrace,
@@ -463,6 +476,8 @@ pub struct VelloRayTraceCommand {
     /// own boot/leg colliders, so a nearest-hit-per-ray result would otherwise
     /// always be self-geometry. `None` tests every candidate.
     pub ignore_collision_group: Option<u32>,
+    /// Logical ray purpose; lets multi-ray emitters attribute results.
+    pub kind: RayTraceKind,
 }
 
 /// Triggered on the source entity after GPU raytrace completes.
@@ -543,7 +558,11 @@ impl GpuRayTraceRunner {
         let mut renderer = self.renderer.lock().unwrap();
         vello::util::block_on_wgpu(
             &self.device,
-            renderer.render_raytrace_with_diagnostics_async(&self.device, &self.queue, scene.data()),
+            renderer.render_raytrace_with_diagnostics_async(
+                &self.device,
+                &self.queue,
+                scene.data(),
+            ),
         )
         .unwrap()
         .unwrap_or_default()

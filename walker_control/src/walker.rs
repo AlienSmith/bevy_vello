@@ -26,7 +26,7 @@
 //! `game_lib → walker_control` a one-way dependency.
 
 use bevy::prelude::*;
-use bevy_vello::collision::VelloRayTraceCommand;
+use bevy_vello::collision::{RayTraceKind, VelloRayTraceCommand};
 use bevy_vello::integrations::physics::{
     CharacterPivotImpulseEvent, VelloCharacterPhysicsRoot, VelloConstraintWorld, VelloParticle,
 };
@@ -230,6 +230,7 @@ pub fn probe_stage(
                 direction: Vec2::new(0.0, -1.0),
                 max_distance: rise + drop,
                 ignore_collision_group: ignore,
+                kind: RayTraceKind::Generic,
             });
         }
     }

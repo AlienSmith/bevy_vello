@@ -11,6 +11,7 @@ const BULLET_PENETRATION: f32 = 3.0;
 use bevy::{prelude::*, tasks::block_on, transform};
 use bevy_egui::egui::Key::W;
 use bevy_vello::{
+    collision::RayTraceKind,
     integrations::physics::{ColliderExternalImpulseEvent, VelloParticle},
     mat4_to_affine, VelloCollider, VelloRayTraceCommand, VelloScene, VelloSceneBundle,
 };
@@ -194,6 +195,7 @@ pub fn update_pistol_aim(
                 direction,
                 max_distance: 1000.0,
                 ignore_collision_group: None,
+                kind: RayTraceKind::Generic,
             });
         }
     }

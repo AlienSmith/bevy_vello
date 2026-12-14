@@ -5,40 +5,34 @@
 //! (detect late in tick N, respond early in tick N+1):
 //!
 //! - [`emit_particle_guard_rays`] (FixedUpdate, before `collect_raytrace_commands`):
-//!   for every skeleton particle flagged `contact_guarded`, sweep the
-//!   particle's TRUE last-frame→this-frame segment straight down through the
-//!   existing GPU raytrace pipeline — positions tracked by this module, because
-//!   the engine's `previous_pos` is a velocity carrier (substep-reset,
-//!   damping/kinematic-rewritten), not history. The particle's own entity is
-//!   the command's `source_entity`, so results attribute back per particle with
-//!   no extra tagging.
+//!   for every skeleton particle flagged `contact_guarded`, trace two segments
+//!   ending at the particle's current post-physics position:
+//!   1. the maintained previous position → current position, and
+//!   2. a held outside-of-collider position → current position.
+//!   The outside segment gives an entry intersection even when the particle has
+//!   already slid inside a collider; the motion segment covers ordinary
+//!   motion / fast-fall crossings. Positions are tracked by this module because
+//!   the engine's `previous_pos` is a velocity carrier, not history.
 //! - [`arm_particle_guards`] (FixedUpdate, before `update_constraint_world`): read
 //!   the raytrace batch, resolve the hit plane (point + outward normal — CPU-side
 //!   cubic projection, since the GPU result carries no normal), and arm the engine
-//!   `arm_joint_contact` guard for that frame.
+//!   `arm_joint_contact` guard for that frame. A resolved hit also refreshes the
+//!   particle's held outside position (hit point offset along the outward normal).
 //!
-//! The hold cycle, per foot: frame N sends the ray; if its batch reports a
-//! collision, frame N+1 ARMS the plane and sends NO ray (the contact found by
-//! N is only now being resolved, and re-probing it could anchor on the slab's
-//! underside). Frame N+2 arms the same plane again AND sends the next ray.
-//! A hit from N+2 restarts the cycle (N+3 = "N+1", ray skipped), so sustained
-//! contact never gaps; a miss ends it (the hold has served both its frames),
-//! and free probing resumes every frame. Lift-off releases the guard this way
-//! too: no hit → hold expires in two frames, no further re-arm.
-//!
-//! There is no keep-alive re-confirmation and no latch lifecycle: a fresh
-//! collision simply re-grants [`GUARD_FRAMES`] armed frames, and the engine
-//! drops every armed constraint at the end of its own frame.
+//! There is no hold cycle or latch lifecycle: every frame is independent. A hit
+//! arms the guard for that frame and refreshes the outside anchor; a miss simply
+//! arms nothing.
 //!
 //! The guard supersedes the contact-report-driven soft collision for a guarded
-//! joint (engine-side skip), and a ray miss leaves no guard armed, so the old
-//! contact-driven path stands in as fallback. Everything is gated behind
-//! `JOINT_GUARD=1` — default off, existing behavior bit-identical.
+//! joint (engine-side skip). Everything is gated behind `JOINT_GUARD=1` — default
+//! off, existing behavior bit-identical.
 
 use bevy::prelude::*;
 use vello::kurbo::{Affine, BezPath, CubicBez, PathEl, Point, QuadBez};
 
-use crate::collision::{RayTraceBatch, VelloRayTraceCommand, VELLO_COLLISION_WORLD_RATIO};
+use crate::collision::{
+    RayTraceBatch, RayTraceKind, VelloRayTraceCommand, VELLO_COLLISION_WORLD_RATIO,
+};
 use crate::integrations::physics::{
     VelloCharacterPhysicsRoot, VelloConstraintWorld, VelloParticle,
 };
@@ -163,50 +157,42 @@ fn flip(v: Vec2) -> Vec2 {
     Vec2::new(v.x, -v.y)
 }
 
-/// Emit one CCD acquisition ray per flagged joint particle: a straight-DOWN
-/// sweep of the tracked previous-frame→this-frame segment, from the recorded
-/// `prev` position down to the current height plus [`CCD_MARGIN`] — never past
-/// the current position (no predictive branch; the guard always resolves one
-/// frame late, matching the pipeline).
+/// Emit two segments per guarded particle, both ending at the particle's
+/// current post-physics position (bevy world space):
 ///
-/// A particle whose hold is still live after this tick's arm pass emits
-/// NOTHING. Because arm runs first in the chain and expires its second frame
-/// before this system sees it, that single rule produces the whole cycle:
-/// find→arm+skip→arm+emit→find→… — the ray re-enters exactly on the hold's
-/// last armed frame.
+/// - [`RayTraceKind::JointGuardMotion`]: the maintained previous position →
+///   current position. Covers ordinary per-frame motion and fast-fall crossings.
+/// - [`RayTraceKind::JointGuardOutside`]: the held outside-of-collider position
+///   → current position. If the particle has slid inside a non-flat collider,
+///   this segment still enters through the boundary and yields a plane to
+///   resolve the particle out of it.
+///
+/// A small [`CCD_MARGIN`] is added to both lengths so a particle resting on the
+/// guard's standoff plane still reaches the surface underneath. The previous
+/// position is updated every tick; the outside position is refreshed from
+/// resolved hits in [`arm_particle_guards`].
 pub fn emit_particle_guard_rays(
     particles: Query<(Entity, &VelloParticle)>,
     roots: Query<&VelloCharacterPhysicsRoot>,
-    mut latches: ResMut<JointGuardLatches>,
+    mut guard_state: ResMut<JointGuardState>,
     mut commands: EventWriter<VelloRayTraceCommand>,
 ) {
     if !joint_guard_enabled() {
         return;
     }
+    guard_state.entries.retain(|e, _| particles.get(*e).is_ok());
     for (entity, vp) in particles.iter() {
         if !vp.particle.contact_guarded {
             continue;
         }
-        let pos = flip(vp.particle.pos);
-        // Runtime override (a jump releasing at full extension): behave as if
-        // unguarded. Drop any held latch and keep the tracking history current
-        // so the next armed frame's CCD sweep starts fresh instead of spanning
-        // the disabled gap.
+        let cur = flip(vp.particle.pos);
+        let entry = guard_state.entries.entry(entity).or_default();
+        let prev = entry.prev.unwrap_or(cur);
         if vp.guard_disabled {
-            latches.latches.remove(&entity);
-            latches.history.insert(
-                entity,
-                FrameSegment {
-                    prev: pos,
-                    cur: pos,
-                },
-            );
-            continue;
-        }
-        // Frame 1 of 2 of a hold: the collision it found is being resolved NOW.
-        // (Frame 2 already expired before this system runs, so it falls through
-        // and probes.)
-        if latches.latches.contains_key(&entity) {
+            // Runtime override: behave as unguarded, keep position history for
+            // re-enable, drop the outside anchor so acquisition starts fresh.
+            entry.prev = Some(cur);
+            entry.outside = None;
             continue;
         }
         // Skip the character's own colliders on the ray (same-group rule):
@@ -215,79 +201,53 @@ pub fn emit_particle_guard_rays(
             .get(vp.root_entity)
             .map(|r| (r.collision_group != 0).then_some(r.collision_group))
             .unwrap_or(None);
-        // TRUE frame history, ours: the position this particle had at the last
-        // emit (previous frame's post-solve state). The engine's `previous_pos`
-        // is a velocity carrier — reset every substep, rewritten by damping and
-        // kinematic kicks — so it cannot bound a CCD sweep. Because a hold
-        // suppresses emission for one frame, this `prev` is two frames old on
-        // the re-probe: the sweep then covers the skipped frame too, so no
-        // crossing can hide in the gap.
-        let prev = latches.history.get(&entity).map_or(pos, |h| h.cur);
-        latches
-            .history
-            .insert(entity, FrameSegment { prev, cur: pos });
-        // A motion-direction ray is grazing-rejected for a foot landing with
-        // forward speed, so the sweep stays vertical (horizontal motion never
-        // shortens the floor's crossing distance). A foot above the floor by
-        // more than its swept fall, and a rising foot, do not arm.
-        let dir = Vec2::NEG_Y;
-        let max_distance = (prev.y - pos.y).max(0.0) + CCD_MARGIN; // bevy y-up: fell ⇒ prev above pos
-        commands.write(VelloRayTraceCommand {
-            source_entity: entity,
-            origin: prev - dir * ORIGIN_BACKOFF,
-            direction: dir,
-            max_distance,
-            ignore_collision_group: ignore_group,
-        });
+        let emit_segment =
+            |commands: &mut EventWriter<VelloRayTraceCommand>, origin: Vec2, kind: RayTraceKind| {
+                let delta = cur - origin;
+                let len = delta.length();
+                if len <= 1e-6 {
+                    return;
+                }
+                commands.write(VelloRayTraceCommand {
+                    source_entity: entity,
+                    origin,
+                    direction: delta / len,
+                    max_distance: len + CCD_MARGIN,
+                    ignore_collision_group: ignore_group,
+                    kind,
+                });
+            };
+        emit_segment(&mut commands, prev, RayTraceKind::JointGuardMotion);
+        if let Some(outside) = entry.outside {
+            emit_segment(&mut commands, outside, RayTraceKind::JointGuardOutside);
+        }
+        entry.prev = Some(cur);
     }
 }
 
-/// A held stance plane: a collision the batch reported, armed for a fixed
-/// number of frames with no re-confirmation. A fresh detection overwrites
-/// (full re-grant); when `frames` runs out the hold simply disappears.
-#[derive(Clone, Copy, Debug)]
-struct LatchedPlane {
-    point: Vec2,  // bevy space, standoff already applied
-    normal: Vec2, // bevy space, outward (up-facing)
-    /// Armed frames left, INCLUDING the one about to arm. Set to
-    /// [`GUARD_FRAMES`] on detection, decremented on every arming tick.
-    frames: u8,
+/// Per-guarded-particle tracking state (bevy world space, y-up).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GuardState {
+    /// Position at the last ray emission (post-physics).
+    pub prev: Option<Vec2>,
+    /// Last known point outside the collider (just above the last hit surface).
+    pub outside: Option<Vec2>,
 }
 
-/// Armed frames granted per collision finding: frame 1 = arm, no ray (the
-/// contact is resolving); frame 2 = arm, ray re-enters. Continuous contact
-/// re-detects every 2 frames, so arming never gaps between grants.
-const GUARD_FRAMES: u8 = 2;
-
-/// One guarded particle's true per-frame position pair (bevy space), written
-/// by `emit_particle_guard_rays` and consumed by `arm_particle_guards` for the
-/// same ray — the segment the sweep actually covered.
-#[derive(Clone, Copy, Debug)]
-pub struct FrameSegment {
-    pub prev: Vec2,
-    pub cur: Vec2,
-}
-
-/// Held planes keyed by the guarded particle entity, persisting across frames.
+/// Tracking state keyed by guarded particle entity, persisting across frames.
 #[derive(Resource, Default)]
-pub struct JointGuardLatches {
-    pub latches: std::collections::HashMap<Entity, LatchedPlane>,
-    /// Our OWN true position history, per guarded particle. The engine's
-    /// `previous_pos` is unusable as history: it is reset every SUBSTEP
-    /// (`predict_positions_frame` does `previous_pos = pos`), so it holds the
-    /// start of the last substep — and the solver then rewrites it as a
-    /// velocity carrier (`apply_kinematic_delta`, `damp_particle_velocity`).
-    /// The CCD sweep must cover the whole PREVIOUS-FRAME position → current
-    /// position, so `emit` records each frame's post-solve position itself.
-    pub history: std::collections::HashMap<Entity, FrameSegment>,
+pub struct JointGuardState {
+    pub entries: std::collections::HashMap<Entity, GuardState>,
 }
 
-/// Arm the engine guards: one entry per tracked flagged particle, sourced from
-/// its live latch (re-armed every frame, the engine drops it at frame end) or
-/// newly captured from the previous tick's raytrace batch at touchdown.
+/// Arm the engine guards from the previous tick's raytrace batch. For each
+/// guarded particle, use the closest resolved hit plane among its outside-ray
+/// and motion-ray results, project that plane by the standoff, arm the
+/// one-frame engine contact, and refresh the particle's held outside position.
+/// No latches or hold frames: a hit arms this frame only; a miss arms nothing.
 pub fn arm_particle_guards(
     batch: Res<RayTraceBatch>,
-    mut latches: ResMut<JointGuardLatches>,
+    mut guard_state: ResMut<JointGuardState>,
     mut particles: Query<&mut VelloParticle>,
     colliders: Query<&VelloCollider>,
     mut constraint_world: ResMut<VelloConstraintWorld>,
@@ -303,24 +263,29 @@ pub fn arm_particle_guards(
         return;
     }
 
-    // Guard history only matters while the particle exists (few entities — a
-    // full retain each frame is the cheap correct sweep).
-    latches.history.retain(|e, _| particles.get_mut(*e).is_ok());
+    #[derive(Clone, Copy)]
+    struct HitPlane {
+        point: Vec2,
+        normal: Vec2,
+    }
 
-    // --- refresh pass: every resolved collision (re-)grants its plane --------
-    // Only emitted rays appear here, and a ray is only sent on a probing or
-    // last-armed frame — so a hit always means "new contact, re-anchor". A
-    // live hold re-grants to the fresh plane (full [`GUARD_FRAMES`]).
-    // Self-geometry never reaches here: guard rays carry the character's
-    // `ignore_collision_group`, so a surviving hit is floor or static prop.
+    // Per guarded particle: (outside-ray hit, motion-ray hit).
+    let mut chosen: std::collections::HashMap<Entity, (Option<HitPlane>, Option<HitPlane>)> =
+        std::collections::HashMap::new();
+
     for entry in &batch.entries {
+        let kind = entry.command.kind;
+        if kind == RayTraceKind::Generic {
+            continue;
+        }
         let src = entry.command.source_entity;
-        let rejects = guard_log(); // capture before closure-free flow
+        let rejects = guard_log();
         let reject = |reason: &str, len: f32, maxd: f32| {
             if rejects {
                 eprintln!(
-                    "[acq] src={:?} len={:.1}/{:.1} t={:.3} origin=({:.1},{:.1}) dir=({:.2},{:.2}) -> {reason}",
+                    "[acq] src={:?} kind={:?} len={:.1}/{:.1} t={:.3} origin=({:.1},{:.1}) dir=({:.2},{:.2}) -> {reason}",
                     src,
+                    kind,
                     len,
                     maxd,
                     entry.result.t,
@@ -333,13 +298,10 @@ pub fn arm_particle_guards(
         };
         let Some(hit_entity) = entry.hit_entity else {
             reject("miss", 0.0, entry.command.max_distance);
-            continue; // miss: nothing to grant
+            continue;
         };
-        // The pipeline culls candidates by max_distance but NOT the GPU hit, so
-        // an inside-the-slab ray can report its far side. Anything past the
-        // commanded length is not a predictive crossing.
         let hit_len = entry.result.t as f32 / VELLO_COLLISION_WORLD_RATIO;
-        if hit_len > entry.command.max_distance {
+        if hit_len > entry.command.max_distance + 1e-3 {
             reject("len", hit_len, entry.command.max_distance);
             continue;
         }
@@ -359,18 +321,10 @@ pub fn arm_particle_guards(
             reject("no-collider", hit_len, entry.command.max_distance);
             continue;
         };
-        // The ray's approach direction resolves which side of the hit is outside:
-        // the guard must keep the particle against the side it came from. Use the
-        // SAME tracked segment the ray swept (engine `previous_pos` lies — it is
-        // a velocity carrier, not history); the ray's own direction is the
-        // straight-down fallback while history is still empty.
-        let motion = latches
-            .history
-            .get(&src)
-            .map(|h| h.cur - h.prev)
-            .unwrap_or(entry.command.direction);
-        let approach = if motion.length_squared() > 1e-6 {
-            motion.normalize()
+        // The ray's approach direction resolves which side of the hit is
+        // outside: the guard must keep the particle on the side it came from.
+        let approach = if entry.command.direction.length_squared() > 1e-6 {
+            entry.command.direction
         } else {
             Vec2::NEG_Y
         };
@@ -379,55 +333,79 @@ pub fn arm_particle_guards(
             reject("plane-reject", hit_len, entry.command.max_distance);
             continue; // grazes, down-facing, and unmappable hits stand down
         };
+        let slot = chosen.entry(src).or_insert((None, None));
+        match kind {
+            RayTraceKind::JointGuardOutside => {
+                slot.0 = Some(HitPlane {
+                    point: point_bevy,
+                    normal: normal_bevy,
+                })
+            }
+            RayTraceKind::JointGuardMotion => {
+                slot.1 = Some(HitPlane {
+                    point: point_bevy,
+                    normal: normal_bevy,
+                })
+            }
+            RayTraceKind::Generic => unreachable!(),
+        }
         if rejects {
             eprintln!(
-                "[acq] src={:?} len={:.1}/{:.1} t={:.3} idx={} -> HELD({}) norm={:.3},{:.3}",
+                "[acq] src={:?} kind={:?} len={:.1}/{:.1} t={:.3} idx={} -> HIT norm={:.3},{:.3}",
                 src,
+                kind,
                 hit_len,
                 entry.command.max_distance,
                 entry.result.t,
                 entry.result.cubic_index,
-                GUARD_FRAMES,
                 normal_bevy.x,
                 normal_bevy.y
             );
         }
-        // Hold the wall `standoff` px above the traced surface (the contact plane
-        // must not coincide with the curve the raytrace resolves against).
-        latches.latches.insert(
-            src,
-            LatchedPlane {
-                point: point_bevy + normal_bevy * guard_standoff(),
-                normal: normal_bevy,
-                frames: GUARD_FRAMES,
-            },
-        );
     }
 
-    // --- arm pass: arm every live hold for THIS frame (the engine drops it at
-    // its frame end), then consume one armed frame and expire finished holds.
-    // A vanished particle expires immediately. ---
+    // --- arm pass: arm every particle with a resolved hit for THIS frame ---
     let mut armed = 0usize;
-    let mut expired: Vec<Entity> = Vec::new();
-    for (&particle_entity, latch) in latches.latches.iter_mut() {
-        let Ok(mut vp) = particles.get_mut(particle_entity) else {
-            expired.push(particle_entity);
+    for (entity, (outside_hit, motion_hit)) in chosen {
+        let Ok(mut vp) = particles.get_mut(entity) else {
             continue;
         };
-        // Runtime override: do not arm the engine guard; drop the latch so it
-        // re-acquires fresh once the override clears.
-        if vp.guard_disabled {
-            expired.push(particle_entity);
+        if !vp.particle.contact_guarded || vp.guard_disabled {
             continue;
         }
-        armed += 1;
+        let cur_bevy = flip(vp.particle.pos);
+        let plane_dist = |h: &HitPlane| (cur_bevy - h.point).dot(h.normal).abs();
+        let hit = match (outside_hit, motion_hit) {
+            (Some(outside), Some(motion)) => {
+                if plane_dist(&outside) <= plane_dist(&motion) {
+                    outside
+                } else {
+                    motion
+                }
+            }
+            (Some(hit), None) | (None, Some(hit)) => hit,
+            (None, None) => continue,
+        };
+        let plane_point = hit.point + hit.normal * guard_standoff();
+        // Reject stale/far hits (e.g. an outside anchor left behind in mid-air):
+        // the guard can only act near its plane (inside or within pin_band).
+        let height = (cur_bevy - plane_point).dot(hit.normal);
+        if height > guard_pin_band() + CCD_MARGIN {
+            if guard_log() {
+                eprintln!(
+                    "[acq] src={:?} far-from-plane height={:.1} > pin_band+margin",
+                    entity, height
+                );
+            }
+            continue;
+        }
         // Engine space = bevy y-flipped, ratio 1 (generate_soft_body_for_collider
         // transforms with mat4_to_affine only — no scaling on the body transform).
-        let point_engine = flip(latch.point);
-        let normal_engine = flip(latch.normal);
+        let point_engine = flip(plane_point);
+        let normal_engine = flip(hit.normal);
         let _ = constraint_world.arm_joint_contact(
             vp.root_entity,
-            particle_entity,
+            entity,
             point_engine,
             normal_engine,
             guard_friction(),
@@ -436,48 +414,39 @@ pub fn arm_particle_guards(
             guard_margin(),
             guard_pin_band(),
         );
-        // The engine holds the contact tensor + friction on this foot for THIS frame.
         vp.guard_armed = true;
-        latch.frames = latch.frames.saturating_sub(1);
-        if latch.frames == 0 {
-            expired.push(particle_entity);
-        }
-    }
-    for e in expired {
-        latches.latches.remove(&e);
+        armed += 1;
+        // Remember an outside position for the next tick's outside→current ray.
+        // The guard plane point is already standoff px outside the surface; back
+        // off a little more so a ray from it does not start on the curve.
+        guard_state.entries.entry(entity).or_default().outside =
+            Some(plane_point + hit.normal * ORIGIN_BACKOFF);
     }
 
-    // GUARD_LOG=1 diagnostic: are holds live, and armed?
-    {
+    // GUARD_LOG=1 diagnostic.
+    if guard_log() {
         use std::sync::atomic::{AtomicU64, Ordering};
         static TICK: AtomicU64 = AtomicU64::new(0);
         let t = TICK.fetch_add(1, Ordering::Relaxed);
-        if guard_log() && t % 30 == 0 {
-            let mut s = String::new();
-            for (&e, l) in latches.latches.iter() {
-                if let Ok(vp) = particles.get_mut(e) {
-                    s.push_str(&format!(
-                        " [frames={} plane_y={:.1} foot_y={:.1}]",
-                        l.frames, l.point.y, vp.particle.pos.y
-                    ));
-                }
-            }
+        if t % 30 == 0 {
             eprintln!(
-                "[guard t={}] latches={} armed={} batch={}{}",
+                "[guard t={}] armed={} batch={} states={}",
                 t,
-                latches.latches.len(),
                 armed,
                 batch.entries.len(),
-                s
+                guard_state.entries.len()
             );
         }
     }
 }
 
 /// Resolve (hit point, outward normal) in bevy world space from a GPU raytrace
-/// result. The GPU reports `(cubic_index, t, point)` with no normal, and no side
-/// information for that either — the caller supplies the approach direction and
-/// we flip the curve normal against it (keep-the-particle-out semantics).
+/// result.
+///
+/// Collider paths are ordered CCW in the y-down collider frame (enforced by
+/// `path_to_ccw_quad_path` / the terrain packer). In y-down coordinates the
+/// outside is the LEFT side of the traversal: for a tangent `(tx, ty)`, the
+/// outward normal is `(ty, -tx)`. No approach-direction flip is needed.
 ///
 /// `cubic_index` counts encoded cubics: every `LineTo`/`QuadTo`/`CurveTo` path
 /// element becomes one cubic in path order (`QuadBez::raise_to_cubic` mirrors
@@ -500,8 +469,8 @@ fn resolve_hit_plane(
     let scaling = 1.0 / VELLO_COLLISION_WORLD_RATIO;
     let hit = Vec2::new(result.point_x * scaling, -result.point_y * scaling);
 
-    // Shape-local -> bevy world WITHOUT the y-flip (mat4_to_affine flips; we
-    // want the same cubic in bevy space so the perpendicular is meaningful there).
+    // Shape-local (y-down) -> bevy world (y-up): flip local y into the bevy
+    // transform's basis, then translate.
     let m = collider
         .soft_body_global_transform
         .compute_matrix()
@@ -509,11 +478,12 @@ fn resolve_hit_plane(
     let bevy_affine = Affine::new([
         m[0] as f64,
         m[1] as f64,
-        m[4] as f64,
-        m[5] as f64,
+        -m[4] as f64,
+        -m[5] as f64,
         m[12] as f64,
         m[13] as f64,
     ]);
+    let coeffs = bevy_affine.as_coeffs();
     // Colliders are pure QUAD Bézier paths (our convention). The GPU's
     // `cubic_index` is UNRELIABLE — it has returned an index beyond the shape's
     // segment count for a hit whose POINT is dead-on the surface (and the same
@@ -532,17 +502,17 @@ fn resolve_hit_plane(
         let by = q.p0.y + (2.0 * (q.p1.y - q.p0.y) + (q.p0.y - 2.0 * q.p1.y + q.p2.y) * t) * t;
         let d = (bx - hp.x).hypot(by - hp.y);
         if best.as_ref().is_none_or(|(bd, _, _)| d < *bd) {
-            best = Some((d, q, t));
+            best = Some((d, local_q, t));
         }
     }
-    let Some((_d, q, t)) = best else {
+    let Some((_d, local_q, t)) = best else {
         reject("no-segment");
         return None;
     };
 
-    // Tangent at the nearest parameter.
-    let u = q.p1 - q.p0;
-    let w = q.p2 - q.p1;
+    // Local tangent at the nearest parameter (y-down path frame).
+    let u = local_q.p1 - local_q.p0;
+    let w = local_q.p2 - local_q.p1;
     let tx = 2.0 * (1.0 - t) * u.x + 2.0 * t * w.x;
     let ty = 2.0 * (1.0 - t) * u.y + 2.0 * t * w.y;
     let len = (tx * tx + ty * ty).sqrt();
@@ -550,17 +520,31 @@ fn resolve_hit_plane(
         reject("degenerate");
         return None; // degenerate cusp: no meaningful tangent this tick
     }
-    let mut normal = Vec2::new(-(ty / len) as f32, (tx / len) as f32);
-    if normal.dot(approach) > 0.0 {
-        normal = -normal; // outward = opposite the approach (keep the particle out)
+    // Y-down CCW path: outside is left of traversal, (tx, ty) -> (ty, -tx).
+    let nx_local = ty / len;
+    let ny_local = -tx / len;
+    // Rotate the local normal into bevy world with the path affine's linear
+    // part (coeffs [a, b, c, d, e, f]).
+    let nx = coeffs[0] * nx_local + coeffs[2] * ny_local;
+    let ny = coeffs[1] * nx_local + coeffs[3] * ny_local;
+    let nlen = (nx * nx + ny * ny).sqrt();
+    if nlen <= 1e-12 {
+        reject("degenerate-normal");
+        return None;
     }
-    if normal.dot(approach).abs() < GRAZE_MIN_COS {
+    let normal = Vec2::new((nx / nlen) as f32, (ny / nlen) as f32);
+    let facing = normal.dot(approach);
+    if facing >= 0.0 {
+        reject("back-face");
+        return None; // ray hit the back/underside of the collider
+    }
+    if facing.abs() < GRAZE_MIN_COS {
         reject("grazing");
-        return None; // grazing crossing: side choice is noise, don't latch
+        return None; // grazing crossing: not a stance candidate
     }
     if normal.y < MIN_UP_FACING {
         reject("not-up");
-        return None; // ceiling/wall/underside crossing: not a stance candidate
+        return None; // ceiling/wall crossing: not a stance candidate
     }
     Some((hit, normal))
 }
@@ -727,10 +711,58 @@ mod tests {
     }
 
     #[test]
+    fn resolve_hit_plane_maps_y_down_local_shapes_to_bevy_world() {
+        // A y-down band centered on local y=0: top at -20, bottom at +20. The
+        // bevy transform translation (0, -320) puts the top face at bevy y=-300.
+        let mut p = BezPath::new();
+        let corners = [
+            Point::new(-50.0, -20.0),
+            Point::new(50.0, -20.0),
+            Point::new(50.0, 20.0),
+            Point::new(-50.0, 20.0),
+        ];
+        p.move_to(corners[0]);
+        for i in 0..4 {
+            let a = corners[i];
+            let b = corners[(i + 1) % 4];
+            p.quad_to(a.lerp(b, 0.5), b);
+        }
+        p.close_path();
+        let collider = VelloCollider::new(
+            &p,
+            None,
+            &vello::kurbo::Rect::new(-50.0, -20.0, 50.0, 20.0),
+            Vec2::ZERO,
+            vello::peniko::Color::WHITE.into(),
+            0.0,
+            false,
+            None,
+            None,
+            None,
+            0,
+            Transform::from_xyz(0.0, -320.0, 0.0),
+            0.0,
+        );
+        let hit_bevy = Vec2::new(10.0, -300.0);
+        let result = result_at_bevy(hit_bevy, 0);
+        let (point, normal) =
+            resolve_hit_plane(&collider, &result, Vec2::NEG_Y).expect("top-face hit");
+        assert!(
+            (point - hit_bevy).length() < 1e-3,
+            "hit point matches the bevy-space top face: {point}"
+        );
+        assert!(
+            normal.dot(Vec2::Y) > 0.99,
+            "y-down CCW top edge maps to an up-facing bevy normal: {normal}"
+        );
+    }
+
+    #[test]
     fn resolve_hit_plane_stands_down_on_ascending_crossings() {
         // Same flat hit, approached from below (a foot kicking up through the
         // slab, or a ray escaping upward through its own leg geometry): the
-        // flipped normal would point down — not a stance plane, must reject.
+        // path-oriented outside normal is still up, so this is a back-face hit
+        // and must reject.
         let collider = test_collider();
         let hit_bevy = Vec2::new(10.0, 0.0);
         let result = result_at_bevy(hit_bevy, 0);
