@@ -510,6 +510,17 @@ fn apply_gravity(mut world: ResMut<VelloConstraintWorld>) {
 /// very first physics tick is the first walker tick — row 1 is the spawn pose.
 fn pause_physics(mut collision: ResMut<VelloCollisionWorld>) {
     collision.paused = true;
+    // XPBD substeps per fixed tick. The resource derives Default (0 → clamped
+    // to 1), so without this the whole sim runs ONE solver pass per frame.
+    // `SUBSTEPS=n` (default 4, the engine's own config default) spreads the
+    // impulse delivery and the constraint solve across the tick — with the
+    // per-substep impulse persistence in vello_physics, a queued impulse now
+    // delivers its full J·inv_mass·dt evenly instead of one frame-boundary kick.
+    collision.substeps = std::env::var("SUBSTEPS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(4)
+        .max(1);
 }
 
 /// Marker: the script (if any) has been installed (or declined).

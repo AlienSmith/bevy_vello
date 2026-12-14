@@ -440,11 +440,15 @@ impl Default for ControlConfig {
             climb_kp: 8.0,
             // 3·g: enough authority to lift the body up a step in one stance.
             climb_accel_max: 3000.0,
-            // 1.0/1.0 ⇒ weight the measured speed at every `u`, i.e. the old
-            // `v_hip`-only prediction, bit-identical on flat. Set the start to
-            // ~0.2 to let the command dominate early in the swing.
-            swing_v_blend_start: 1.0,
-            swing_v_blend_end: 1.0,
+            // COMMAND-ONLY scoring (both weights 0). The stride is the
+            // controller's INTENT (`v_cmd·T`), never a consequence of the
+            // body's current speed. Any measured weight lets the aim chase
+            // the body: an over-speed torso orders a longer plant, which
+            // inflates the drive error, which speeds the body further — the
+            // measured (98, 0) one-footed limit cycle on the 120 flat track.
+            // Feasibility is the reach gates' job, not the prediction's.
+            swing_v_blend_start: 0.0,
+            swing_v_blend_end: 0.0,
             // Off: the command servo is the committed behaviour until a sweep
             // on the stairs says the pose-target drive climbs better.
             swing_target_drive: false,

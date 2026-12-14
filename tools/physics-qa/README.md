@@ -68,7 +68,7 @@ drops as the direction tilts up and it does not ram the riser. Regenerate with:
 RUN_SECS=20 tools/physics-qa/run_walker_qa.sh stairs_vec2 \
   MAP=stairs SCRIPT=plans/walk240_script.json WALK_FORCE_KP=2000 \
   WALK_HIP_HEIGHT=88 SWING_TS=0.28 STEP_HEIGHT=60 JOINT_GUARD=1 KINEMATIC=0 \
-  SWING_TARGET_DRIVE=1 WALK_HIP_DRIVE=1 WALK_HIP_VEL=1
+  SWING_TARGET_DRIVE=1 WALK_HIP_DRIVE=1 WALK_HIP_VEL=1 WIN_HIDDEN=1
 ```
 
 Output: `tmp/walker_qa/stairs_vec2.hips_feet.png`. Expect a **clean partial

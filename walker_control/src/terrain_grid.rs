@@ -326,13 +326,17 @@ impl TerrainGrid {
     /// Grid index of the trace held in window slot `i`.
     #[inline]
     pub fn trace_index(&self, i: usize) -> i32 {
-        self.anchor - GRID_BEHIND as i32 + i as i32
+        self.anchor
+            .saturating_sub(GRID_BEHIND as i32)
+            .saturating_add(i as i32)
     }
 
     /// Window slot holding the trace at grid index `k`, if inside the window.
     #[inline]
     pub fn slot_of(&self, k: i32) -> Option<usize> {
-        let i = k - self.trace_index(0);
+        // saturating: a blow-up hip can cast to i32::MIN/MAX; the window query
+        // must answer "outside", not overflow.
+        let i = k.saturating_sub(self.trace_index(0));
         (0..GRID_TRACES as i32).contains(&i).then_some(i as usize)
     }
 
@@ -340,7 +344,7 @@ impl TerrainGrid {
     /// window. The cell's right trace is the next slot.
     #[inline]
     pub fn cell_slot(&self, c: i32) -> Option<usize> {
-        let i = c - self.trace_index(0);
+        let i = c.saturating_sub(self.trace_index(0));
         (0..GRID_CELLS as i32).contains(&i).then_some(i as usize)
     }
 
@@ -391,7 +395,7 @@ impl TerrainGrid {
     /// `GRID_CELLS` items from the farthest-behind to the farthest-ahead.
     pub fn cells(&self) -> impl Iterator<Item = Cell> + '_ {
         (0..GRID_CELLS).map(move |i| {
-            self.cell(self.trace_index(0) + i as i32)
+            self.cell(self.trace_index(0).saturating_add(i as i32))
                 .expect("in window")
         })
     }
@@ -448,8 +452,16 @@ impl TerrainGrid {
     /// window keeps its sample (and its world x, because the index is unchanged).
     /// A jump larger than the whole window (a teleport) clears everything.
     pub fn maintain(&mut self, hip_x: f32) {
+        // A non-finite hip (a solver blow-up) must not poison the window: the
+        // anchor cast of NaN is UB-adjacent and the subtraction below can
+        // overflow i32. Hold the last good window instead.
+        if !hip_x.is_finite() {
+            return;
+        }
         let new_anchor = Self::anchor_of(hip_x);
-        let d = (new_anchor - self.anchor).clamp(-(GRID_TRACES as i32), GRID_TRACES as i32);
+        let d = new_anchor
+            .saturating_sub(self.anchor)
+            .clamp(-(GRID_TRACES as i32), GRID_TRACES as i32);
         if d != 0 {
             let n = d.unsigned_abs() as usize;
             if n >= GRID_TRACES {

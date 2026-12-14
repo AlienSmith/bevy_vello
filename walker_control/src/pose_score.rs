@@ -120,6 +120,10 @@ pub struct ScoreInput {
     /// `+1` / `−1`: travel direction. Candidates must be on this side of the
     /// pin (you do not plant a foot behind your planted foot).
     pub travel_sign: f32,
+    /// Full swing duration, seconds — the stride anchor's clock
+    /// (`cmd_stride = |v_ref_x|·swing_ts`). The band is independent of
+    /// `t_remaining` so the anchor does not shrink as the swing runs out.
+    pub swing_ts: f32,
 }
 
 /// Score every traced column and return the cheapest feasible one, or `None`
@@ -196,6 +200,21 @@ pub fn choose_with_scorers(
         if ahead <= 0.0 {
             continue;
         }
+        // STRIDE ANCHOR: the step advances the support base by one command
+        // stride (`|v_ref|·T_swing`), not by whatever the hip-to-pin geometry
+        // mirrors. Without this the touchdown-midpoint contract is stride-
+        // degenerate — any (S₁, S₂) with S₁+S₂ = 2·hip-advance satisfies it,
+        // including the measured (98, 0) one-footed limit cycle. The band
+        // [0.5, 1.5]× the command stride makes that pair infeasible while
+        // leaving terrain and reach room to pick the nearest traced column.
+        // `t_remaining` at lift-off is the full swing; the caller re-scores
+        // with the same `v_ref`, so the anchor is constant through the swing.
+        let cmd_stride = input.v_ref_x.abs() * input.swing_ts;
+        if cmd_stride > 1.0 {
+            if ahead < 0.5 * cmd_stride || ahead > 1.5 * cmd_stride {
+                continue;
+            }
+        }
         // The landing hip→foot offset is exactly half the pin-to-plant span.
         let half_stride = 0.5 * ahead;
         if half_stride > input.max_dx {
@@ -266,6 +285,8 @@ mod tests {
             max_dx: 33.9,
             reach: 110.0,
             travel_sign: 1.0,
+            // Stride anchor clock: the fixture's swing duration.
+            swing_ts: 0.28,
         }
     }
 
@@ -323,7 +344,9 @@ mod tests {
         let hip = 100.0;
         let pin = 120.0; // planted ahead of the hip
         let g = flat_grid(hip, 311.0);
-        let chosen = choose(&g, &input(pin, hip, 10.0, 0.1)).expect("some column ahead");
+        // v = 120 ⇒ command stride 33.6, band [16.8, 50.4]: columns 140/150/160
+        // are feasible, all ahead of the pin.
+        let chosen = choose(&g, &input(pin, hip, 120.0, 0.1)).expect("some column ahead");
         assert!(
             chosen.x > pin,
             "plant {} must be ahead of the pin {pin}",
@@ -377,19 +400,15 @@ mod tests {
     }
 
     #[test]
-    fn a_faster_hip_aims_further_ahead() {
-        // The prediction is the only velocity dependence, and it must be
-        // monotone: a faster body plans a longer reach — exactly the property
-        // the old "½·travelled" law could not express mid-swing.
-        //
-        // With `GRID_SPACING = 10` the two speeds must differ by more than one
-        // cell of *prediction* to land on different columns: `v·t` at 20 and 200
-        // over 0.2 s is 4 px vs 40 px, so the ideal plants are 2·4−10 = −2 and
-        // 2·40−10 = 70 — clearly different columns.
+    fn a_faster_command_aims_further_ahead() {
+        // The stride anchor is command-led: a faster COMMAND orders a longer
+        // stride (band [0.5, 1.5]·v_cmd·T), monotonically. The measured speed
+        // no longer moves the aim — that self-reference was the (98, 0)
+        // one-footed limit cycle.
         let hip = 0.0;
         let pin = 10.0;
         let g = flat_grid(hip, 311.0);
-        let slow = choose(&g, &input(pin, hip, 20.0, 0.2)).unwrap();
+        let slow = choose(&g, &input(pin, hip, 60.0, 0.2)).unwrap();
         let fast = choose(&g, &input(pin, hip, 200.0, 0.2)).unwrap();
         assert!(
             fast.x >= slow.x,
@@ -398,6 +417,23 @@ mod tests {
             slow.x
         );
         assert!(fast.x > slow.x, "some forward difference is expected");
+    }
+
+    #[test]
+    fn the_stride_anchor_rejects_the_one_footed_cycle() {
+        // The degenerate (S₁, S₂) = (2·v·T, 0) pair satisfies the midpoint
+        // contract but not the stride anchor: a zero-stride plant (the first
+        // column ahead of the pin) is below the 0.5·v_cmd·T floor whenever the
+        // command is moving, so the scorer must pick a real stride instead.
+        let hip = 100.0;
+        let pin = 100.0; // hip at the pin — the gap-0 branch's lift-off state
+        let g = flat_grid(hip, 311.0);
+        let chosen = choose(&g, &input(pin, hip, 120.0, 0.28)).expect("a strided plant");
+        let ahead = chosen.x - pin;
+        assert!(
+            ahead >= 0.5 * 120.0 * 0.28,
+            "plant {ahead} px ahead is below the stride floor — the one-footed branch"
+        );
     }
 
     #[test]
@@ -515,6 +551,7 @@ fn diag_stairs_choice() {
         max_dx: 33.9,
         reach: 110.0,
         travel_sign: 1.0,
+        swing_ts: 0.5,
     };
     for (label, s) in [
         (
