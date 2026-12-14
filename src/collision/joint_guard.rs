@@ -269,9 +269,10 @@ pub fn arm_particle_guards(
         normal: Vec2,
     }
 
-    // Per guarded particle: (outside-ray hit, motion-ray hit).
-    let mut chosen: std::collections::HashMap<Entity, (Option<HitPlane>, Option<HitPlane>)> =
-        std::collections::HashMap::new();
+    // Per guarded particle: (outside-ray hit, motion-ray hit). BTreeMap keeps
+    // the arm order deterministic across runs (Entity order).
+    let mut chosen: std::collections::BTreeMap<Entity, (Option<HitPlane>, Option<HitPlane>)> =
+        std::collections::BTreeMap::new();
 
     for entry in &batch.entries {
         let kind = entry.command.kind;
@@ -351,13 +352,15 @@ pub fn arm_particle_guards(
         }
         if rejects {
             eprintln!(
-                "[acq] src={:?} kind={:?} len={:.1}/{:.1} t={:.3} idx={} -> HIT norm={:.3},{:.3}",
+                "[acq] src={:?} kind={:?} len={:.1}/{:.1} t={:.3} idx={} -> HIT pt=({:.1},{:.1}) norm={:.3},{:.3}",
                 src,
                 kind,
                 hit_len,
                 entry.command.max_distance,
                 entry.result.t,
                 entry.result.cubic_index,
+                point_bevy.x,
+                point_bevy.y,
                 normal_bevy.x,
                 normal_bevy.y
             );
@@ -398,6 +401,19 @@ pub fn arm_particle_guards(
                 );
             }
             continue;
+        }
+        if guard_log() {
+            eprintln!(
+                "[armed] src={:?} plane=({:.1},{:.1}) foot=({:.1},{:.1}) h={:.2} n=({:.3},{:.3})",
+                entity,
+                plane_point.x,
+                plane_point.y,
+                cur_bevy.x,
+                cur_bevy.y,
+                height,
+                hit.normal.x,
+                hit.normal.y
+            );
         }
         // Engine space = bevy y-flipped, ratio 1 (generate_soft_body_for_collider
         // transforms with mat4_to_affine only — no scaling on the body transform).
