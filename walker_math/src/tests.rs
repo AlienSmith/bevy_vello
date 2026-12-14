@@ -1393,13 +1393,14 @@ fn test_stance_foot_holds_position() {
 #[test]
 fn test_knee_anterior_selection_body_frame() {
     // The 2-bone IK has exactly two valid knees, mirror images across the
-    // hip->foot chord. The anatomical rule is a SELECTION between them:
-    // facing right take the more ANTERIOR one (max knee.x along facing),
-    // facing left the mirror. Stated on the x axis only, it is identical in
-    // the y-down (vello) and y-up (Bevy) frames — a cross-product winding
-    // rule is not, it mirrors with y (the bug that bent the knee goat-style).
-    // Sweep the target a full circle and assert: the choice is the more
-    // anterior solution in the facing frame, and bone lengths hold.
+    // hip->foot chord. The anatomical rule is a SELECTION between them by a
+    // consistent SIDE OF THE CHORD: in the vello y-down frame, facing right
+    // takes the side with cross(chord, knee - hip) <= 0 and facing left the
+    // mirror. (An x-axis comparison is degenerate when the chord is
+    // horizontal — both mirrors share the same x, so tiny target motion flips
+    // the knee across the chord.)
+    // Sweep the target a full circle and assert: the chosen knee stays on the
+    // facing-selected chord side, and bone lengths hold.
     let cfg = default_config();
     let hip = Vec2::ZERO;
     let r = cfg.thigh_len * 1.2; // comfortably inside reach (L1+L2 = 110)
@@ -1410,14 +1411,13 @@ fn test_knee_anterior_selection_body_frame() {
             let (knee_raw, foot) =
                 solve_leg_ik(hip, target, cfg.thigh_len, cfg.calf_len, cfg.bend_sign);
             let knee = select_anterior_knee(hip, foot, knee_raw, facing);
-            // The selected knee must be at least as anterior as the raw IK
-            // knee in the facing frame (selection only ever improves anterior).
+            let chord = foot - hip;
+            let to_knee = knee - hip;
+            let cross = chord.x * to_knee.y - chord.y * to_knee.x;
             assert!(
-                (knee.x - knee_raw.x) * facing_sign(facing) >= -1e-4,
-                "facing={facing} angle={:.1}: selection moved the knee posterior ({:.2} vs {:.2})",
-                th.to_degrees(),
-                knee.x,
-                knee_raw.x
+                cross * facing_sign(facing) <= 1e-3,
+                "facing={facing} angle={:.1}: knee on wrong chord side (cross={cross:.2})",
+                th.to_degrees()
             );
             assert!((knee.length() - cfg.thigh_len).abs() < 1e-3, "thigh broke");
             assert!(
@@ -1446,6 +1446,28 @@ fn test_knee_anterior_selection_body_frame() {
         }
     }
     assert!(facing_sign(1.0) > 0.0 && facing_sign(-1.0) < 0.0);
+
+    // Regression: a horizontal chord (swing foot at hip height) must keep the
+    // knee on one side as the chord crosses horizontal instead of flipping the
+    // target ~100 px across the chord.
+    for facing in [1.0, -1.0] {
+        let mut prev: Option<Vec2> = None;
+        for i in 0..41 {
+            let dy = 0.1 * (i as f32 - 20.0); // -2..+2 px, crosses horizontal
+            let target = Vec2::new(-40.0 * facing_sign(facing), dy);
+            let (knee_raw, foot) =
+                solve_leg_ik(hip, target, cfg.thigh_len, cfg.calf_len, cfg.bend_sign);
+            let knee = select_anterior_knee(hip, foot, knee_raw, facing);
+            if let Some(p) = prev {
+                assert!(
+                    (knee - p).length() < 5.0,
+                    "facing={facing}: selected knee jumped {:.1} px across the horizontal chord",
+                    (knee - p).length()
+                );
+            }
+            prev = Some(knee);
+        }
+    }
 }
 
 #[test]

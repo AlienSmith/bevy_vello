@@ -61,26 +61,28 @@ pub fn facing_sign(facing: f32) -> f32 {
 
 /// Pick the anatomical knee from the 2-bone IK's two mirror solutions. The IK
 /// has exactly two valid knees for any reachable target, mirror images across
-/// the hip→foot chord. Facing right, the human bend is the one whose knee is
-/// more ANTERIOR along the facing axis — `knee.x · facing` maximal. Return that
-/// one, mirroring only when `knee` came out the other solution.
+/// the hip→foot chord.
 ///
-/// Why *selection* and not enforcement: the strict "knee ahead of the ankle"
-/// test is geometrically impossible at full-extension heel-strike (a foot far
-/// ahead of the hip leaves no solution with `knee.x > foot.x`), but one of the
-/// two mirrors is ALWAYS at least as anterior as the other, so the rule holds
-/// at every chord angle and every reach. The comparison uses only the x axis,
-/// which is identical in the vello y-down and Bevy y-up frames — immune to the
-/// y-handedness that made the chord-relative `bend_sign` (and any cross-product
-/// winding test) ambiguous between the two.
+/// Selection is by a consistent SIDE OF THE CHORD, not by comparing the
+/// mirrors' x coordinates: the x comparison degenerates whenever the chord is
+/// horizontal (mirrors share the same x, e.g. a swing foot at hip height), so
+/// tiny target motion flips the selected knee to the opposite side — a ~100 px
+/// target jump that the stiff leg actuators turn into a body launch. In the
+/// vello y-down frame the anterior knee for `facing = +1` lies on the
+/// `cross(chord, knee - hip) <= 0` side of the chord; facing -1 mirrors it.
 #[inline]
 pub fn select_anterior_knee(hip: Vec2, foot: Vec2, knee: Vec2, facing: f32) -> Vec2 {
     let f = facing_sign(facing);
-    let mirrored = mirror_knee_across_chord(hip, foot, knee);
-    if mirrored.x * f > knee.x * f {
-        mirrored
-    } else {
+    let chord = foot - hip;
+    if chord.length_squared() < 1e-6 {
+        return knee; // degenerate chord: mirrors coincide
+    }
+    let to_knee = knee - hip;
+    let cross = chord.x * to_knee.y - chord.y * to_knee.x;
+    if cross * f <= 0.0 {
         knee
+    } else {
+        mirror_knee_across_chord(hip, foot, knee)
     }
 }
 

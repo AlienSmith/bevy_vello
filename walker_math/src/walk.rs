@@ -684,11 +684,14 @@ pub fn step_lower_body(
         config.calf_len,
         config.bend_sign,
     );
-    // Pick the anatomical knee from the IK's two mirror solutions (facing right
-    // ⇒ the more anterior one). The raw chord-relative `bend_sign` winds the
-    // opposite way in vello's y-down frame (goat leg), and its world side flips
-    // whenever the chord swings past vertical; selection on the facing x axis is
-    // unambiguous in both y conventions and preserves both bone lengths exactly.
+    // Pick the anatomical knee from the IK's two mirror solutions by a
+    // consistent side of the hip→foot chord (facing right ⇒ the cross <= 0
+    // side in vello y-down). The raw chord-relative `bend_sign` winds the
+    // opposite way in vello's y-down frame (goat leg), and its world side
+    // flips whenever the chord swings past vertical; the old facing-x
+    // comparison was also degenerate for horizontal chords. The chord side
+    // selection is continuous through every chord angle and preserves both
+    // bone lengths exactly.
     let left_knee = select_anterior_knee(state.hip_pos, left_foot, left_knee_raw, config.facing);
     let right_knee = select_anterior_knee(state.hip_pos, right_foot, right_knee_raw, config.facing);
 

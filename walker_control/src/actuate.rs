@@ -220,7 +220,8 @@ pub fn actuate_tick(
 
 /// IK knee target for one leg: the chord is `pose.hip → foot_pose.pos`, the
 /// bone lengths are the live ones (`|knee−hip|`, `|foot−knee|`), and the
-/// anatomical (anterior) mirror is selected along the facing axis.
+/// anatomical (anterior) mirror is selected on the facing side of the chord
+/// (continuous through horizontal chords, unlike an x-axis comparison).
 ///
 /// This is the exact value [`leg_commands`] aims the knee joint at, exposed so
 /// telemetry can report it (`tP40`/`tP41`) without ever disagreeing with the
@@ -301,7 +302,7 @@ fn leg_commands(
 
     // ---- Angular commands require valid bones ----
     // IK: knee for hip→foot_target, then pick the anatomical (anterior) mirror
-    // along the facing axis. The selection makes the bend sign irrelevant.
+    // on the facing side of the chord. The selection makes the bend sign irrelevant.
     let Some(knee) = ik_knee_target(pose, foot, live) else {
         return out;
     };
