@@ -8,20 +8,25 @@
 //!   for every skeleton particle flagged `contact_guarded`, trace two segments
 //!   ending at the particle's current post-physics position:
 //!   1. the maintained previous position → current position, and
-//!   2. a held outside-of-collider position → current position.
-//!   The outside segment gives an entry intersection even when the particle has
-//!   already slid inside a collider; the motion segment covers ordinary
-//!   motion / fast-fall crossings. Positions are tracked by this module because
-//!   the engine's `previous_pos` is a velocity carrier, not history.
+//!   2. a one-frame outside-of-collider position → current position.
+//!   The outside segment gives an entry intersection for the case where the
+//!   collision and the slide happen in the same frame (both endpoints end up
+//!   inside the collider); the motion segment covers ordinary motion / fast-fall
+//!   crossings. Positions are tracked by this module because the engine's
+//!   `previous_pos` is a velocity carrier, not history.
 //! - [`arm_particle_guards`] (FixedUpdate, before `update_constraint_world`): read
 //!   the raytrace batch, resolve the hit plane (point + outward normal — CPU-side
 //!   cubic projection, since the GPU result carries no normal), and arm the engine
-//!   `arm_joint_contact` guard for that frame. A resolved hit also refreshes the
-//!   particle's held outside position (hit point offset along the outward normal).
+//!   `arm_joint_contact` guard for that frame. A resolved hit also creates the
+//!   particle's outside anchor for the next emission: the hit point offset along
+//!   the outward normal (preferring the motion-ray crossing when both rays hit).
 //!
-//! There is no hold cycle or latch lifecycle: every frame is independent. A hit
-//! arms the guard for that frame and refreshes the outside anchor; a miss simply
-//! arms nothing.
+//! There is no hold cycle or latch lifecycle: every frame is independent. The
+//! outside anchor is consumed by the very next emission (`emit_particle_guard_rays`
+//! runs later in the same fixed tick) and is cleared there; it is not carried into
+//! later frames. If the particle ends up outside the collider the next `prev` is
+//! already an outside origin; if it is still inside, the next frame's outside ray
+//! finds a new collision point and that hit creates a fresh anchor instead.
 //!
 //! The guard supersedes the contact-report-driven soft collision for a guarded
 //! joint (engine-side skip). Everything is gated behind `JOINT_GUARD=1` — default
@@ -162,15 +167,17 @@ fn flip(v: Vec2) -> Vec2 {
 ///
 /// - [`RayTraceKind::JointGuardMotion`]: the maintained previous position →
 ///   current position. Covers ordinary per-frame motion and fast-fall crossings.
-/// - [`RayTraceKind::JointGuardOutside`]: the held outside-of-collider position
-///   → current position. If the particle has slid inside a non-flat collider,
-///   this segment still enters through the boundary and yields a plane to
-///   resolve the particle out of it.
+/// - [`RayTraceKind::JointGuardOutside`]: the one-frame outside-of-collider
+///   position → current position. Used only when the collision and the slide
+///   happened in the same frame, so `prev → current` has both endpoints inside;
+///   the segment from the outside anchor still enters through the boundary and
+///   yields a plane to resolve the particle out of it.
 ///
 /// A small [`CCD_MARGIN`] is added to both lengths so a particle resting on the
 /// guard's standoff plane still reaches the surface underneath. The previous
-/// position is updated every tick; the outside position is refreshed from
-/// resolved hits in [`arm_particle_guards`].
+/// position is updated every tick. The outside anchor is set by a resolved hit
+/// in [`arm_particle_guards`] earlier in the same fixed tick and is consumed
+/// (cleared) by this emission, so it never survives into another frame.
 pub fn emit_particle_guard_rays(
     particles: Query<(Entity, &VelloParticle)>,
     roots: Query<&VelloCharacterPhysicsRoot>,
@@ -218,7 +225,10 @@ pub fn emit_particle_guard_rays(
                 });
             };
         emit_segment(&mut commands, prev, RayTraceKind::JointGuardMotion);
-        if let Some(outside) = entry.outside {
+        // One-frame anchor: set by this tick's arm pass (from the previous
+        // tick's rays) and consumed here. Clearing it prevents a stale anchor
+        // from surviving after the foot leaves the surface.
+        if let Some(outside) = entry.outside.take() {
             emit_segment(&mut commands, outside, RayTraceKind::JointGuardOutside);
         }
         entry.prev = Some(cur);
@@ -230,7 +240,9 @@ pub fn emit_particle_guard_rays(
 pub struct GuardState {
     /// Position at the last ray emission (post-physics).
     pub prev: Option<Vec2>,
-    /// Last known point outside the collider (just above the last hit surface).
+    /// One-frame outside-of-collider anchor: the last resolved collision point
+    /// offset along its outward normal. Set by [`arm_particle_guards`] and
+    /// consumed (cleared) by the next [`emit_particle_guard_rays`].
     pub outside: Option<Vec2>,
 }
 
@@ -243,8 +255,11 @@ pub struct JointGuardState {
 /// Arm the engine guards from the previous tick's raytrace batch. For each
 /// guarded particle, use the closest resolved hit plane among its outside-ray
 /// and motion-ray results, project that plane by the standoff, arm the
-/// one-frame engine contact, and refresh the particle's held outside position.
+/// one-frame engine contact, and record a one-frame outside anchor at that
+/// collision point (preferring the motion-ray crossing when both rays hit).
 /// No latches or hold frames: a hit arms this frame only; a miss arms nothing.
+/// The anchor is cleared by the next emission in the same fixed tick; it is
+/// never carried across frames.
 pub fn arm_particle_guards(
     batch: Res<RayTraceBatch>,
     mut guard_state: ResMut<JointGuardState>,
@@ -378,15 +393,15 @@ pub fn arm_particle_guards(
         }
         let cur_bevy = flip(vp.particle.pos);
         let plane_dist = |h: &HitPlane| (cur_bevy - h.point).dot(h.normal).abs();
-        let hit = match (outside_hit, motion_hit) {
+        let hit = match (&outside_hit, &motion_hit) {
             (Some(outside), Some(motion)) => {
-                if plane_dist(&outside) <= plane_dist(&motion) {
-                    outside
+                if plane_dist(outside) <= plane_dist(motion) {
+                    *outside
                 } else {
-                    motion
+                    *motion
                 }
             }
-            (Some(hit), None) | (None, Some(hit)) => hit,
+            (Some(hit), None) | (None, Some(hit)) => *hit,
             (None, None) => continue,
         };
         let plane_point = hit.point + hit.normal * guard_standoff();
@@ -402,6 +417,17 @@ pub fn arm_particle_guards(
             }
             continue;
         }
+        // Anchor: the resolved collision point offset one margin along the
+        // outward normal. Prefer the motion-ray crossing when both rays hit —
+        // that is the particle's actual path through the surface — but make
+        // sure it is also a near-plane hit before trusting it. This anchor is
+        // consumed by the emission later in this same fixed tick; it never
+        // survives into another frame.
+        let motion_usable = motion_hit.filter(|m| {
+            let pp = m.point + m.normal * guard_standoff();
+            (cur_bevy - pp).dot(m.normal) <= guard_pin_band() + CCD_MARGIN
+        });
+        let anchor = motion_usable.unwrap_or(hit);
         if guard_log() {
             eprintln!(
                 "[armed] src={:?} plane=({:.1},{:.1}) foot=({:.1},{:.1}) h={:.2} n=({:.3},{:.3})",
@@ -432,11 +458,12 @@ pub fn arm_particle_guards(
         );
         vp.guard_armed = true;
         armed += 1;
-        // Remember an outside position for the next tick's outside→current ray.
-        // The guard plane point is already standoff px outside the surface; back
-        // off a little more so a ray from it does not start on the curve.
+        // One-frame outside anchor for the next emission's outside→current ray.
+        // The collision point (plus the standoff) is already outside the
+        // surface; back off a little more so a ray from it does not start on
+        // the curve. emit_particle_guard_rays consumes (clears) it.
         guard_state.entries.entry(entity).or_default().outside =
-            Some(plane_point + hit.normal * ORIGIN_BACKOFF);
+            Some(anchor.point + anchor.normal * (guard_standoff() + ORIGIN_BACKOFF));
     }
 
     // GUARD_LOG=1 diagnostic.
