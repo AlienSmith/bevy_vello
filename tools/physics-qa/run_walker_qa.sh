@@ -59,9 +59,9 @@ CSV=$OUTDIR/$TAG.csv
 TERRAIN=$OUTDIR/$TAG.terrain.csv
 PNG=$OUTDIR/$TAG.hips_feet.png
 
-BIN=$REPO/target/debug/walker_qa
-echo "== build walker_qa"
-cargo build -p walker_qa 2>&1 | tail -1
+BIN=$REPO/target/release/walker_qa
+echo "== build walker_qa (release)"
+cargo build --release -p walker_qa 2>&1 | tail -1
 
 echo "== run: $TAG (${ENVARGS[*]:-<defaults>}) — backstop ${RUN_SECS}s"
 # walker_qa writes its telemetry to tmp/walker_qa/walk.csv and its terrain
@@ -92,6 +92,9 @@ if [ -f "$RAW_TERRAIN" ]; then
   [ "$RAW_TERRAIN" -ef "$TERRAIN" ] || mv "$RAW_TERRAIN" "$TERRAIN"
 fi
 grep -E 'character assets|attached|floor|wrote' "$OUTDIR/$TAG.log" | tail -4
+# Last render/physics rate sample from the app (works with WIN_HIDDEN=1 too,
+# where the window title is not visible).
+grep 'perf:' "$OUTDIR/$TAG.log" | tail -1 || true
 
 echo "== plot"
 # Feed the terrain discovery events so plot_p3.py can reconstruct the
@@ -103,26 +106,21 @@ else
   python3 tools/physics-qa/plot_p3.py "$CSV" "$PNG"
 fi
 
-echo "== standing + penetration summary"
+echo "== standing summary"
 python3 - "$CSV" <<'EOF'
 import csv, statistics, sys
 rows = list(csv.DictReader(open(sys.argv[1])))
 def num(r, k): return float(r[k]) if r[k] else 0.0
 if not rows:
     sys.exit("empty csv")
-FLOOR = 312.0   # floor surface (physics y-down); feet at ~305-310 when standing
 tail = rows[-90:]
 print(f"t={num(rows[-1],'t'):.1f}s mode={rows[-1]['mode']} "
       f"grounded={sum(int(r['grounded']) for r in rows)/len(rows):.2f}")
 print(f"hip y last-1s mean {statistics.mean(num(r,'P3y') for r in tail):.1f} "
-      f"(physics y-down; floor surface 312, feet at ~305-310 when standing)")
+      f"(physics y-down; smaller = higher)")
 print(f"feet y last-1s mean {statistics.mean((num(r,'PLLLy')+num(r,'PRLLy'))/2 for r in tail):.1f}")
 print(f"hip x last-1s drift: {min(num(r,'P3x') for r in tail):.1f} .. {max(num(r,'P3x') for r in tail):.1f}")
 print(f"v_filt last-1s mean {statistics.mean(abs(num(r,'v_filt')) for r in tail):.1f} px/s")
-d = [max(0.0, num(r,'PLLLy')-FLOOR, num(r,'PRLLy')-FLOOR) for r in rows]
-over = [x for x in d if x > 2]
-print(f"foot penetration below floor (y>312): max {max(d):.1f} px, "
-      f">2px in {100*len(over)//max(1,len(d))}% of samples")
 EOF
 
 echo "== artifacts: $CSV  $TERRAIN  $PNG"

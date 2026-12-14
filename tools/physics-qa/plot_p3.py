@@ -2,13 +2,12 @@
 """Plot the hip (P3) and both feet (PLLL/PRLL) position vs time from a
 headless walk CSV.
 
-Four time panels: x and y (flipped so up = positive), hip vx, and foot
-penetration, with gait-phase shading (pink = left swing, blue = right swing).
-Hip is black, left foot a darker pink, right foot a darker blue, so
-foot/phase colors pair up.
+Three time panels: x and y (flipped so up = positive), hip vx, with
+gait-phase shading (pink = left swing, blue = right swing). Hip is black,
+left foot a darker pink, right foot a darker blue, so foot/phase colors pair up.
 
 Optionally pass `--terrain <terrain.csv>` (the walker's discovery-event
-stream: `t,char,k,x,state,y`) to add a fifth, spatial panel: the terrain
+stream: `t,char,k,x,state,y`) to add a fourth, spatial panel: the terrain
 surface as a continuous height profile against world x (DISTANCE), with the
 hip and feet paths overlaid. The events are per-column samples, so they are
 sorted by x and drawn as a step line to reconstruct the continuous ground.
@@ -189,16 +188,15 @@ def main():
         plan_l, plan_r = win(plan_l), win(plan_r)
         vx, vcmd, v_filt, v_des = win(vx), win(vcmd), win(v_filt), win(v_des)
 
-    # Four time-domain panels share the time axis; the optional terrain-profile
+    # Three time-domain panels share the time axis; the optional terrain-profile
     # panel is spatial (world x, not time), so it gets its own, independent axis.
-    nrows = 5 if terrain is not None else 4
-    fig = plt.figure(figsize=(14, 15.5 if terrain is not None else 13))
+    nrows = 4 if terrain is not None else 3
+    fig = plt.figure(figsize=(14, 12.5 if terrain is not None else 9.8))
     gs = fig.add_gridspec(nrows, 1)
     ax1 = fig.add_subplot(gs[0])
     ax2 = fig.add_subplot(gs[1], sharex=ax1)
     ax3 = fig.add_subplot(gs[2], sharex=ax1)
-    ax4 = fig.add_subplot(gs[3], sharex=ax1)
-    ax5 = fig.add_subplot(gs[4]) if terrain is not None else None
+    ax_terrain = fig.add_subplot(gs[3]) if terrain is not None else None
 
     def shade(ax):
         for sig, c in ((gl, "#ffc2d1"), (gr, "#bfd4ff")):
@@ -268,45 +266,26 @@ def main():
     ax3.grid(alpha=0.3)
     ax3.legend(loc="upper left", ncol=2)
     ax3.set_ylabel("hip vx (px/s)")
+    ax3.set_xlabel("t (s)")
 
-    # Foot penetration below the floor surface: how far each foot's physics y
-    # (y-down) passes the floor at 312. In the plot's flipped frame the raw y is
-    # `-lft[:,1]`, so depth = max(0, (y_phys) - 312) = max(0, -(y_plot + 312)).
-    # A dedicated panel (rather than just the y trace) so the deep-contact
-    # windows read directly off the run instead of by eye against the floor.
-    FLOOR_Y = 312.0
-    shade(ax4)
-    dL = np.maximum(0.0, -(lft[:, 1] + FLOOR_Y))
-    dR = np.maximum(0.0, -(rft[:, 1] + FLOOR_Y))
-    ax4.plot(t, dL, lw=1.0, color="#d6336c", label="L foot depth below floor")
-    ax4.plot(t, dR, lw=1.0, color="#1971c2", label="R foot depth below floor")
-    ax4.axhline(0.0, color="gray", lw=0.6)
-    ax4.grid(alpha=0.3)
-    ax4.legend(loc="upper left", ncol=2)
-    ax4.set_ylabel("depth below floor (px)")
-    ax4.set_xlabel("t (s)")
-    print(
-        f"foot max depth below floor: L {dL.max():.1f} px, R {dR.max():.1f} px"
-        f" (>2 px in {int(100 * (dL > 2).mean()):02d}% / {int(100 * (dR > 2).mean()):02d}%)"
-    )
     # Terrain profile against DISTANCE (world x), not time: the discovery events
     # are per-column (x, surface-y) samples, so sort-by-x + step line reconstructs
     # the continuous ground. The hip and feet paths are overlaid in the same x-y
     # spatial frame — a side view of the walk over the terrain it measured.
-    if terrain is not None and ax5 is not None:
+    if terrain is not None and ax_terrain is not None:
         tx, ty = terrain
-        ax5.plot(
+        ax_terrain.plot(
             tx, ty, drawstyle="steps-post", color="#2b8a3e", lw=1.8,
             label="terrain surface (discovered)",
         )
-        ax5.plot(hip[:, 0], hip[:, 1], color="k", lw=1.1, alpha=0.9, label="hip path")
-        ax5.plot(lft[:, 0], lft[:, 1], color="#d6336c", lw=0.8, alpha=0.8, label="L foot path")
-        ax5.plot(rft[:, 0], rft[:, 1], color="#1971c2", lw=0.8, alpha=0.8, label="R foot path")
-        ax5.grid(alpha=0.3)
-        ax5.legend(loc="upper left", ncol=4)
-        ax5.set_xlabel("world x (px, distance)")
-        ax5.set_ylabel("y (px, up +)")
-        ax5.set_title("Terrain profile vs distance (world x) + body paths")
+        ax_terrain.plot(hip[:, 0], hip[:, 1], color="k", lw=1.1, alpha=0.9, label="hip path")
+        ax_terrain.plot(lft[:, 0], lft[:, 1], color="#d6336c", lw=0.8, alpha=0.8, label="L foot path")
+        ax_terrain.plot(rft[:, 0], rft[:, 1], color="#1971c2", lw=0.8, alpha=0.8, label="R foot path")
+        ax_terrain.grid(alpha=0.3)
+        ax_terrain.legend(loc="upper left", ncol=4)
+        ax_terrain.set_xlabel("world x (px, distance)")
+        ax_terrain.set_ylabel("y (px, up +)")
+        ax_terrain.set_title("Terrain profile vs distance (world x) + body paths")
 
     if t_range is not None:
         ax1.set_xlim(t_range)

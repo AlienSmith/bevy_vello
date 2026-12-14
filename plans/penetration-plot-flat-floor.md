@@ -1,6 +1,7 @@
 # QA penetration plot assumes a flat floor
 
-Status: known problem, fix later.
+Status: resolved — the flat-floor penetration panel, summary, and jump guard
+were removed.
 
 ## Problem
 
@@ -43,11 +44,18 @@ multi-frame penetration:
 So the plot's large sustained "penetration" windows are an artifact of the flat
 `FLOOR_Y = 312` baseline, not a CCD/guard failure.
 
-## Fix later
+## Resolution
 
-- When `--terrain` is loaded, sample the local terrain surface at each foot's
-  `x` and compute depth relative to that surface instead of `FLOOR_Y`.
-- If no terrain profile is available, either keep the flat-floor baseline but
-  label it clearly, or skip the penetration panel for non-flat maps.
-- Apply the same terrain-aware calculation to the summary in
-  `tools/physics-qa/run_walker_qa.sh`.
+The flat-floor assumption was removed instead of kept behind a label:
+
+- `tools/physics-qa/plot_p3.py` no longer has a penetration panel; the time
+  figure is x, y, and hip vx. When `--terrain` is passed, the spatial terrain
+  panel shows the feet against the discovered surface directly.
+- `tools/physics-qa/run_walker_qa.sh` no longer prints a flat-floor penetration
+  summary (`FLOOR = 312.0`).
+- `tools/physics-qa/run_jump_during_walk.sh` no longer prints the flat-floor
+  penetration guard.
+
+If a numeric penetration metric is needed later, it must sample the local
+terrain surface at each foot's `x` from the terrain discovery CSV rather than
+using a fixed floor `y`.

@@ -17,11 +17,11 @@ Everything is in the physics world frame:
 
 - `+x` is forward for `facing > 0`;
 - `+y` points **down**. A *smaller* `y` means *higher*.
-- On the flat map the floor surface is `y = 312`; a standing foot sits near
+- There is no universal floor `y`: the surface is a terrain heightfield. On the
+  flat map the slab top happens to be `y = 312`, with a standing foot near
   `305–310`.
 
-So the **apex of a jump is the minimum `P3y`** (not the maximum), and the hip's
-height above the floor is `312 - P3y`.
+So the **apex of a jump is the minimum `P3y`** (not the maximum).
 
 ## Columns
 
@@ -94,7 +94,6 @@ import csv
 import math
 
 CSV = "tmp/walker_qa/jumpwalk.csv"
-FLOOR_Y = 312.0  # flat-map slab top, Vello y-down
 
 
 def num(row, key):
@@ -108,7 +107,7 @@ rows = list(csv.DictReader(open(CSV)))
 
 # Whole-run apex. y-down => the smallest P3y is the highest point.
 apex_y = min(num(r, "P3y") for r in rows)
-print(f"apex hip y = {apex_y:.1f}, height above floor = {FLOOR_Y - apex_y:.1f} px")
+print(f"apex hip y = {apex_y:.1f}")
 
 # Airborne segments: consecutive grounded == 0 runs.
 runs, start = [], None
@@ -133,25 +132,25 @@ for i0, i1 in runs:
     shown += 1
     print(
         f"jump {shown}: t={num(rows[i0], 't'):.2f}-{num(rows[i1], 't'):.2f}s  "
-        f"rise={rise:.1f} px  apex_above_floor={FLOOR_Y - apex:.1f} px  "
-        f"mode={rows[i0]['mode']}"
+        f"rise={rise:.1f} px  apex_y={apex:.1f}  mode={rows[i0]['mode']}"
     )
 ```
 
 Typical output from `verify_cleanup.csv`:
 
 ```
-apex hip y = 180.1, height above floor = 131.9 px
-jump 1: t=4.13-4.56s  rise=16.9 px  apex_above_floor=131.9 px  mode=walking
-jump 2: t=8.41-8.56s  rise=3.6 px  apex_above_floor=118.5 px  mode=walking
+apex hip y = 180.1
+jump 1: t=4.13-4.56s  rise=16.9 px  apex_y=180.1  mode=walking
+jump 2: t=8.41-8.56s  rise=3.6 px  apex_y=193.5  mode=walking
 ```
 
 ## Other quick checks
 
 - **Jump kept the gait?** `mode` should stay `walking` through the flight.
-- **Foot penetration?** `max(0, PLLLy - 312, PRLLy - 312)` should stay near zero.
-- **Swing clearance?** compare `PLLLy`/`PRLLy` against the floor (or against
-  `tPLLLy`/`tPRLLy` for tracking).
+- **Foot depth?** compare `PLLLy`/`PRLLy` against the local terrain surface;
+  there is no fixed floor `y`.
+- **Swing clearance?** compare `PLLLy`/`PRLLy` against the terrain surface (or
+  against `tPLLLy`/`tPRLLy` for tracking).
 - **Speed tracking?** compare `v_filt` and `cmd_vx`; `v_des` is the script's
   requested speed.
 

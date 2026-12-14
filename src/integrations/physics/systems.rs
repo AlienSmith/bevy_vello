@@ -16,7 +16,7 @@ use crate::{
     mat4_to_affine, VelloCollider, VelloScene, VelloSceneBundle,
 };
 
-use bevy::prelude::*;
+use bevy::{prelude::*, time::Fixed};
 use vello::{
     kurbo::{self, Affine, BezPath, PathEl, Shape, Stroke},
     peniko::{self, GlowColor},
@@ -262,10 +262,15 @@ pub fn make_collision_constraints(
 }
 
 /// Steps the physics simulation (XPBD solver).
+///
+/// Runs in `FixedUpdate`, so it MUST use `Time<Fixed>` (1/90 s), not the
+/// per-frame `Time`: with a slow render loop the fixed scheduler runs multiple
+/// catch-up ticks per rendered frame, and charging each tick the whole frame
+/// delta makes the simulation run many times faster than wall time.
 pub fn update_constraint_world(
     mut constraint_world: ResMut<VelloConstraintWorld>,
     mut collision_world: ResMut<VelloCollisionWorld>,
-    time: Res<Time>,
+    time: Res<Time<Fixed>>,
 ) {
     if collision_world.paused {
         return;

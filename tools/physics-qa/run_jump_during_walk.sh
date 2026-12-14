@@ -70,8 +70,6 @@ def num(r, k):
     except (KeyError, ValueError):
         return float("nan")
 
-FLOOR = 312.0
-
 # Airborne runs: consecutive `grounded == 0` ticks. The integrated hop keeps
 # `mode` in {walking, boost}; a jump is a run where BOTH feet leave the floor.
 runs = []
@@ -148,12 +146,6 @@ rise_mean = statistics.mean(f["rise"] for f in walk_jumps)
 dx_mean = statistics.mean(f["dx"] for f in walk_jumps)
 print(f"  ✓ every jump stayed in `walking` (jump is part of the gait)")
 print(f"  mean rise {rise_mean:.1f} px, mean forward advance in flight {dx_mean:.1f} px")
-
-# Penetration guard (feet below the floor).
-feet = [max(0.0, num(r, "PLLLy") - FLOOR, num(r, "PRLLy") - FLOOR) for r in rows]
-over = [x for x in feet if x > 2.0]
-print(f"  foot penetration: max {max(feet):.1f} px, >2px in "
-      f"{100 * len(over) // max(1, len(feet))}% of samples")
 EOF
 
 echo "== artifacts: tmp/walker_qa/$TAG.csv  tmp/walker_qa/$TAG.hips_feet.png"

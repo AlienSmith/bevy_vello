@@ -9,7 +9,7 @@ the dozen stand-alone analysis scripts) has been removed.
 | file | role |
 | --- | --- |
 | `run_jump_during_walk.sh` | one-command scripted run of the integrated hop inside `WalkingCtrl`, then a jump-flight analysis |
-| `run_walker_qa.sh` | build + run the headless `walker_qa` scene, move the tagged CSV, call `plot_p3.py`, print a grounded/penetration summary |
+| `run_walker_qa.sh` | build + run the headless `walker_qa` scene, move the tagged CSV, call `plot_p3.py`, print a standing summary |
 | `plot_p3.py` | hip (`P3`) and both feet (`PLLL`/`PRLL`) x/y over time, with gait-phase shading |
 | `CSV_USAGE.md` | column reference, frame conventions, and Python examples (jump apex, airborne runs) |
 | `physics_tuning_progress.md` | historical tuning log (kept for context; not part of the run) |
@@ -17,7 +17,9 @@ the dozen stand-alone analysis scripts) has been removed.
 
 ## Requirements
 
-- Rust toolchain + a GPU/X11 display for the hidden `walker_qa` window
+- Rust toolchain + a GPU/X11 display for the hidden `walker_qa` window. The
+  QA scripts build and run `walker_qa` in **release** mode (`target/release`)
+  so the render loop is not debug-build slow.
 - `python3` with `numpy` and `matplotlib` (only `plot_p3.py` needs them)
 
 ## Usage
@@ -34,6 +36,12 @@ tools/physics-qa/run_jump_during_walk.sh jumpwalk WALK_HIP_HEIGHT=84
 ```
 
 Artifacts land in `tmp/walker_qa/<TAG>.{csv,hips_feet.png,log}`.
+
+The QA window (or the headless run's log) shows `fps` (Update rate) and `sim`
+(FixedUpdate Hz, target 90); the app logs a `perf:` line once a second and the
+script prints the last one. With `WIN_HIDDEN=0` the same values are in the
+window title. Look there first if the motion shows a pattern that might be
+cadence (FPS vs physics tick rate) rather than a controller issue.
 
 ### Reproducing the flat walk (`flat_vec2`)
 
@@ -65,10 +73,10 @@ is **capped DOWN** (never up) to the command speed, so the horizontal component
 drops as the direction tilts up and it does not ram the riser. Regenerate with:
 
 ```bash
-RUN_SECS=20 tools/physics-qa/run_walker_qa.sh stairs_vec2 \
-  MAP=stairs SCRIPT=plans/walk240_script.json WALK_FORCE_KP=2000 \
+RUN_SECS=20 tools/physics-qa/run_walker_qa.sh flat \
+  MAP=flat SCRIPT=plans/walk240_script.json WALK_FORCE_KP=2000 \
   WALK_HIP_HEIGHT=88 SWING_TS=0.28 STEP_HEIGHT=60 JOINT_GUARD=1 KINEMATIC=0 \
-  SWING_TARGET_DRIVE=1 WALK_HIP_DRIVE=1 WALK_HIP_VEL=1 WIN_HIDDEN=1
+  SWING_TARGET_DRIVE=1 WALK_HIP_DRIVE=1 WALK_HIP_VEL=1 WIN_HIDDEN=0
 ```
 
 Output: `tmp/walker_qa/stairs_vec2.hips_feet.png`. Expect a **clean partial

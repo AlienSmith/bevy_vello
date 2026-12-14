@@ -16,7 +16,12 @@
 //! This opens a window like the tuning app. The character stands — the walking
 //! controller is a stub until the gait seam lands (plan §12).
 
-use bevy::{asset::AssetMetaCheck, input::keyboard::KeyCode, prelude::*, window::PresentMode};
+use bevy::{
+    asset::AssetMetaCheck,
+    input::keyboard::KeyCode,
+    prelude::*,
+    window::{PresentMode, PrimaryWindow},
+};
 use bevy_vello::{
     collision::VelloCollisionWorld,
     integrations::physics::VelloConstraintWorld,
@@ -110,6 +115,83 @@ fn win_hidden() -> bool {
         .unwrap_or(false)
 }
 
+// ---------------------------------------------------------------------------
+// Perf meter — is the simulation keeping up?
+// ---------------------------------------------------------------------------
+
+/// Render FPS **and** the physics tick rate, side by side.
+///
+/// Render FPS alone cannot explain a stutter: the fixed clock targets 90 Hz,
+/// so a 60 fps window with a 90 Hz physics clock runs 1.5 physics ticks per
+/// rendered frame, which can make motion look patterned even when the
+/// controller is fine. Conversely, `FixedUpdate` can run a burst of catch-up
+/// ticks after a slow frame. The meter tracks:
+///
+/// - `fps` — `Update` iterations per wall second (what the window shows);
+/// - `sim` — `FixedUpdate` iterations per wall second (target 90 Hz);
+/// - `max` — worst frame interval in the last second (a hitch detector).
+///
+/// Shown in the window title (visible runs, no font asset needed) and logged
+/// once a second.
+#[derive(Resource)]
+struct PerfMeter {
+    last: std::time::Instant,
+    frames: u32,
+    sim_ticks: u32,
+    fps: f32,
+    sim: f32,
+    max_frame_ms: f32,
+    log_accum: f32,
+}
+
+impl Default for PerfMeter {
+    fn default() -> Self {
+        Self {
+            last: std::time::Instant::now(),
+            frames: 0,
+            sim_ticks: 0,
+            fps: 0.0,
+            sim: 0.0,
+            max_frame_ms: 0.0,
+            log_accum: 0.0,
+        }
+    }
+}
+
+/// Count one physics tick. Lives in `FixedUpdate`, so it measures the scheduler
+/// under load — not the render loop.
+fn perf_count_sim(mut meter: ResMut<PerfMeter>) {
+    meter.sim_ticks += 1;
+}
+
+/// Once a second: fold the counts into rates, show them in the window title, and
+/// log them.
+fn perf_report(mut meter: ResMut<PerfMeter>, mut windows: Query<&mut Window, With<PrimaryWindow>>) {
+    let elapsed = meter.last.elapsed().as_secs_f32();
+    meter.frames += 1;
+    // Clamp the very first frame after asset loading; it is not a steady-state
+    // hitch and would otherwise dominate the max-frame readout.
+    meter.max_frame_ms = meter.max_frame_ms.max((elapsed * 1000.0).min(500.0));
+    meter.log_accum += elapsed;
+    meter.last = std::time::Instant::now();
+    if meter.log_accum < 1.0 {
+        return;
+    }
+    let secs = meter.log_accum;
+    meter.fps = meter.frames as f32 / secs;
+    meter.sim = meter.sim_ticks as f32 / secs;
+    let (fps, sim, max_ms) = (meter.fps, meter.sim, meter.max_frame_ms);
+    meter.frames = 0;
+    meter.sim_ticks = 0;
+    meter.max_frame_ms = 0.0;
+    meter.log_accum = 0.0;
+
+    if let Ok(mut window) = windows.single_mut() {
+        window.title = format!("Walker QA | fps {fps:.0} | sim {sim:.0} Hz");
+    }
+    info!("perf: fps {fps:.1} | sim {sim:.1} Hz (target 90) | max frame {max_ms:.1} ms");
+}
+
 fn main() {
     // Resolve the rig before Bevy boots: the asset root and the `CharacterRoot`
     // ids come from one place, so QA and `walker_ppo` cannot drift onto
@@ -153,6 +235,7 @@ fn main() {
         .flatten();
     App::default()
         .insert_resource(PolicySlot(policy))
+        .init_resource::<PerfMeter>()
         // The level map: `MAP=flat|platforms` (legacy `PLATFORMS=1` also works).
         .insert_resource(Map::from_env())
         // `CAM_FOLLOW=xy|x|none` — `xy` (default) cancels a vertical hop on
@@ -209,6 +292,8 @@ fn main() {
                 draw_terrain_grid,
             ),
         )
+        .add_systems(Update, perf_report)
+        .add_systems(FixedUpdate, perf_count_sim)
         .add_systems(OnEnter(WalkerState::Game), spawn_character)
         .run();
 }

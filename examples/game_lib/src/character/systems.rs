@@ -17,7 +17,7 @@ use crate::character::{
 };
 
 pub fn tick_spine_drive(
-    time: Res<Time>,
+    time: Res<Time<Fixed>>,
     drive_enabled: Option<Res<SpineDriveEnabled>>,
     spine_q: Query<(&SpineController, &VelloCharacterPhysicsRoot)>,
     mut indicator_q: Query<&mut SpineIndicator>,
