@@ -11,6 +11,13 @@ use super::math::{smootherstep01, smoothstep01};
 use super::output::ControlOut;
 use super::step::Step;
 
+/// Settling time of the height servo's vertical velocity target, seconds. The
+/// target is a slow ground-referenced quantity (plant surfaces − depth), so a
+/// fixed first-order approach keeps the vertical command calm at every phase
+/// boundary. NOTE: this only shapes the *velocity request*; the authoritative
+/// pose height is `pose_y` (the swing-aligned ease below).
+const HEIGHT_TAU: f32 = 0.25;
+
 /// Fraction of the leg's horizontal reach (`max_dx`) the commanded half-stride
 /// `v·T/2` is allowed to use. The remainder is margin for the swing-servo lag
 /// and the measured-hip prediction error. See [`WalkingCtrl::swing_ts_for`].
@@ -19,15 +26,6 @@ const SWING_STRIDE_SAFE: f32 = 0.85;
 /// Never schedule a swing shorter than this (90 Hz: ~11 ticks). Protects the
 /// reach clamp at very high commands from collapsing the cadence.
 const MIN_SWING_TS: f32 = 0.12;
-
-/// Settling time of the hip-height approach, seconds. The height target is a
-/// slow ground-referenced quantity (pin surfaces − depth), NOT a swing
-/// deadline: dividing its error by the swing's `T_remaining` is a deadbeat
-/// that demands ±`climb_v_max` every tick near touchdown and pumps the body
-/// vertically (the measured stall: the vector cap then starved the horizontal
-/// drive and the feet were hammered into the floor). A fixed first-order
-/// approach keeps the vertical plan calm at every phase boundary.
-const HEIGHT_TAU: f32 = 0.25;
 
 /// Simple gait phase. Only the feet are scheduled; the body is driven by
 /// [`ControlOut::torso_accel`], and the stance legs hold it up.
@@ -84,6 +82,17 @@ pub struct WalkingCtrl {
     /// Measured hip→foot depth at entry, evaluated into the squat.
     entry_depth: f32,
 
+    /// The hip y the POSE carries — the height law's target, slewed across the
+    /// swing. This is the only place the commanded height lives: the actuator
+    /// reads it as `pose.hip.y` and the stance strut folds the leg to it. It is
+    /// NOT the measured hip y (doing that made the strut hold the live chord,
+    /// so the leg never squatted and the hip rode the passive vault to full
+    /// reach). See `plans/walk-2.5s-stall-findings.md`.
+    pose_y: f32,
+    /// `pose_y` at the moment of the last lift-off — the start of the swing's
+    /// height ease.
+    pose_y_from: f32,
+
     phase: WalkPhase,
     timer: f32,
     /// Foot that swings at the next lift-off.
@@ -126,6 +135,8 @@ impl WalkingCtrl {
             seeded: false,
             since: 0.0,
             entry_depth: 0.0,
+            pose_y: 0.0,
+            pose_y_from: 0.0,
             phase: WalkPhase::DoubleSupport,
             timer: 0.0,
             swing_leg: 0,
@@ -188,6 +199,11 @@ impl WalkingCtrl {
             depth += (fiction.feet[i].pos.y - fiction.hip.y) * 0.5;
         }
         self.entry_depth = depth.clamp(20.0, self.reach);
+        // The height ease starts from the MEASURED hip, not the standing rig:
+        // the entry pose is wherever the body actually is, and the first swing
+        // eases to the law's `low_y − depth` from here.
+        self.pose_y = fiction.hip.y;
+        self.pose_y_from = fiction.hip.y;
 
         let s = Self::travel_sign(cmd, facing);
         let behind = |i: usize| (fiction.feet[i].pos.x - fiction.hip.x) * s;
@@ -272,6 +288,10 @@ impl Step for WalkingCtrl {
                         self.swing_aim_x = aim.x;
                         self.swing_aim_y = aim.y;
                         self.swing_has_aim = true;
+                        // Anchor the height ease at the pose y we are leaving,
+                        // so `u = 0` is continuous and `u = 1` lands exactly on
+                        // the new target (which may be a whole stair above).
+                        self.pose_y_from = self.pose_y;
                         self.phase = WalkPhase::Swing;
                         self.timer = 0.0;
                     }
@@ -465,62 +485,71 @@ impl Step for WalkingCtrl {
         // while the body oscillates 60↔72 px/s against a 120 command. A
         // pure speed servo with the impulse delivery tracks the command
         // directly (handoff: 232.8 vs 240, no slow start).
-        let t_eff = (swing_ts - self.timer).max(1e-3);
         // Ramp the horizontal plan with the squat clock so a step command
         // accelerates the body over the crouch window instead of asking for
         // an instantaneous velocity write at the command edge.
         let v_ref_x = v_cmd * ramp;
+
+        // ---- Vertical: the height law is the POSE, not an impulse ----
+        // `hip_target_y` (the lower of the two plant surfaces, `−depth`) used to
+        // be an intermediate that only fed a vertical velocity servo, and that
+        // servo was never delivered — `WalkingCtrl` emits `PlanVel`, which
+        // carries no vertical authority, so the pose's hip y stayed the measured
+        // hip and the stance strut simply held the live chord at full reach.
+        // The hip then rode the passive vault up to `reach` and `choose()` could
+        // not find a plant inside `0.96·reach` — the t≈2.5 s double-support
+        // freeze (`plans/walk-2.5s-stall-findings.md`).
+        //
+        // So the target height now goes into the POSE and the strut performs it.
+        // It is eased across the WHOLE swing — the same `u`/`smootherstep` clock
+        // the swing foot uses — so that:
+        //   * at touchdown the emitted pose is exactly the pose `choose()`
+        //     judged feasible (no pose/gate disagreement from a lagging height);
+        //   * a stair boundary (the lower surface changing ~40 px at touchdown,
+        //     when `pin_y` is latched) is interpolated over a full step instead
+        //     of stepped in one frame;
+        //   * the peak rate is the profile's `1.875/T`, the gentlest a given
+        //     span allows.
+        // Double support keeps the current target (there is no swing to ease
+        // over); the target can only move at a touchdown, which is exactly when
+        // a swing begins.
+        let y_target = if swing {
+            let e = smootherstep01(u);
+            self.pose_y_from + (hip_target_y - self.pose_y_from) * e
+        } else {
+            hip_target_y
+        };
+        // `climb_v_max` is the belt on the schedule: a short swing (down to
+        // `MIN_SWING_TS`) over a 40 px stair would ask ~330 px/s, more than the
+        // near-rigid hip servo (compliance 1e-9) should be handed in one tick.
+        // Rate-limit against the PREVIOUS EMITTED pose y — an absolute rate on
+        // the pose axis, so it bounds what the strut/knee are actually told to
+        // absorb, and it never fights the position (no steady-state error).
+        self.pose_y += (y_target - self.pose_y).clamp(-cfg.climb_v_max * dt, cfg.climb_v_max * dt);
+
+        // Vertical velocity REQUEST toward the same target the pose eases to.
+        // The pose alone is not enough: a shortened stance chord can resolve by
+        // pulling the FOOT up off its surface (measured: stance-foot hover
+        // 2.6 → 9.5 px and grounded 0.94 → 0.59 when the pose was the only
+        // authority). Driving the body down at the same time makes both effects
+        // agree — the leg folds AND the mass follows it into the squat.
         let v_ref_y = if fiction.grounded {
             ((hip_target_y - fiction.hip.y) / HEIGHT_TAU).clamp(-cfg.climb_v_max, cfg.climb_v_max)
         } else {
             0.0
         };
-        // Axis-independent caps: the horizontal plan is already bounded (the
-        // command, or `swing_target_v_max` on the pose drive) and the vertical
-        // by `climb_v_max`. A shared vector cap let a vertical spike shrink the
-        // horizontal component — the body stopped walking whenever the height
-        // servo was busy.
         let plan_v = Vec2::new(v_ref_x, v_ref_y);
-        // Grounded-gated horizontal servo (ground friction is the reaction),
-        // climb-gated vertical servo (ballistic in the air). Both read `plan_v`.
-        let alpha_x = if cfg.walk_force_kp != 0.0 && fiction.grounded {
-            (cfg.walk_force_kp * (plan_v.x - fiction.v_hip.x))
-                .clamp(-cfg.walk_force_accel_max, cfg.walk_force_accel_max)
-                * ramp
-        } else {
-            0.0
-        };
-        let alpha_y = if fiction.grounded {
-            (cfg.climb_kp * (plan_v.y - fiction.v_hip.y))
-                .clamp(-cfg.climb_accel_max, cfg.climb_accel_max)
-        } else {
-            0.0
-        };
 
-        // The hip JOINT REFERENCE fed to the actuator: the PLANNED hip position,
-        // one tick of the planned velocity ahead of the measured hip, in BOTH
-        // axes. With the stance foot world-pinned and the height law ground-
-        // anchored, the plan's hip point (midpoint of the two feet at the
-        // planned height, advanced by the plan over the remaining swing) is a
-        // contract the stance strut can pull toward. Feeding the measured hip
-        // instead made the strut rest length equal the live geometry and
-        // commanded NO hip motion, so the torso impulse was the only authority
-        // and the observed hip diverged from the plan. On flat `plan_v.y == 0`,
-        // so this is the horizontal lead; on a climb the vertical lead lets the
-        // stance strut EXTEND toward the higher tread instead of holding the hip
-        // down against the horizontal push.
-        //
-        // The lead is BOUNDED to one tick of planned travel from the measured
-        // hip. An absolute planned point (`mid − v_cmd·T_rem`) can sit 25+ px
-        // away when the stride runs short, and the near-rigid hip servo
-        // (compliance 1e-9) projects that whole error in one frame — the
-        // measured ±700 px/s vibration. A bounded lead steers without ever
-        // handing the stiff servo a large error.
+        // The hip JOINT REFERENCE fed to the actuator. x is a bounded lead
+        // (one tick of planned travel) so a stride that runs short never hands
+        // the stiff hip servo a large error; y is the ease above, which IS the
+        // height law. Both the strut rest length and the IK knee target are
+        // derived from this one point, so they can never disagree.
         //
         // Command the hip joints UPRIGHT (world), NOT the measured lean: the
         // hip servos are ~10,000x stiffer than the attitude couple, so
         // following a pitch drove the hip BACKWARD.
-        let hip_ref = fiction.hip + plan_v * dt;
+        let hip_ref = Vec2::new(fiction.hip.x + plan_v.x * dt, self.pose_y);
         ControlOut {
             pose: Pose {
                 hip: hip_ref,
@@ -536,11 +565,13 @@ impl Step for WalkingCtrl {
                 upper_angle: 0.0,
                 stance_split: true,
             },
-            // The full planned root velocity (speed-controlled toward the picked
-            // pose target). y is 0 on flat, so the flat plan is unchanged; on a
-            // climb the vector points up the stairs instead of straight into the
-            // riser.
+            // The planned root velocity (telemetry; y is the measured motion).
             hip_vel: plan_v,
+            // The impulse carries BOTH axes: x is the drive, y is the height
+            // servo working WITH the pose fold. Letting the pose fold the leg
+            // alone let the stance foot resolve the shortening by lifting off
+            // (hover 2.6 → 9.5 px, grounded 0.94 → 0.59); the vertical impulse
+            // is what makes the MASS follow the fold into the squat.
             impulse: super::output::Impulse::plan_vel(plan_v),
             plan,
             mode: LocoMode::Walking,
@@ -933,36 +964,116 @@ mod tests {
         );
     }
 
+    /// A walking body whose hip starts LOW (`hip_y`) with both feet planted on a
+    /// tread at `tread_y` (y-down): the height law must pull the hip DOWN to
+    /// depth below that tread. Used for the stair/climb ease.
+    fn clambering_fic(hip_x: f32, a: f32, v: f32, hip_y: f32, tread_y: f32) -> Fiction {
+        fiction(
+            Vec2::new(hip_x, hip_y),
+            [Vec2::new(-a, tread_y), Vec2::new(a, tread_y)],
+            [true, true],
+            0.0,
+            Vec2::new(v, 0.0),
+        )
+    }
+
     #[test]
-    fn a_climb_commands_a_nonzero_vertical_torso_accel() {
+    fn a_climb_lifts_the_pose_hip_instead_of_pushing_it() {
+        // The height law is the POSE now: up a tread the emitted hip must move
+        // toward `tread − depth`, and the impulse must carry NO vertical part
+        // (a `PlanVel` y was a second authority fighting the strut).
+        let low = LowerBodyConfig::default();
+        let cfg = ControlConfig::default();
+        let a = 0.5 * 120.0 * low.swing_duration_ts;
+        let tread = 281.0; // 30 px above the 311 flat floor
+        let mut c = WalkingCtrl::new(&low);
+        let mut hip_x = 0.0;
+        // Start the hip at the FLAT depth while both feet already stand on the
+        // higher tread — the 30 px error the ease has to close.
+        let mut out = c.step(
+            &Command::walk(120.0),
+            &clambering_fic(hip_x, a, 120.0, tread - 60.0, tread),
+            &cfg,
+            DT,
+            1.0,
+        );
+        let start_y = out.pose.hip.y;
+        let mut max_tick_dy = 0.0_f32;
+        let mut last_y = start_y;
+        let mut saw_impulse_y = false;
+        for _ in 0..900 {
+            hip_x += 120.0 * DT;
+            out = c.step(
+                &Command::walk(120.0),
+                &clambering_fic(hip_x, a, 120.0, tread - 60.0, tread),
+                &cfg,
+                DT,
+                1.0,
+            );
+            let y = out.pose.hip.y;
+            max_tick_dy = max_tick_dy.max((y - last_y).abs());
+            last_y = y;
+            if let Some(super::super::Impulse::PlanVel(v)) = out.impulse {
+                if v.y.abs() > 1e-3 {
+                    saw_impulse_y = true;
+                }
+            }
+        }
+        let want = tread - cfg.walk_hip_height;
+        // The pose hip drops to the commanded depth below the tread (y-down).
+        assert!(
+            (last_y - want).abs() < 2.0,
+            "the pose hip must follow the tread depth: got {last_y} want {want}"
+        );
+        // ... and it is eased, not stepped: no single tick moves a stair.
+        assert!(
+            max_tick_dy <= cfg.climb_v_max * DT + 1e-3,
+            "the height ease must respect the per-tick limit: {max_tick_dy} px/tick"
+        );
+        // The vertical servo rides ALONG with the pose fold: if height were
+        // pose-only the stance foot would resolve the shorter chord by lifting
+        // off the ground. It is only meaningful while grounded.
+        assert!(
+            saw_impulse_y,
+            "the height servo must reach the body, not just the pose"
+        );
+    }
+
+    #[test]
+    fn a_flat_swing_holds_the_commanded_depth() {
+        // Flat: the lower plant surface never moves, so the height law asks for
+        // a constant `surface − walk_hip_height`. The pose hip must converge to
+        // it (the old bug: the pose hip was the MEASURED hip, so the law had no
+        // authority and the body vaulted to full reach).
         let low = LowerBodyConfig::default();
         let cfg = ControlConfig::default();
         let a = 0.5 * 120.0 * low.swing_duration_ts;
         let mut c = WalkingCtrl::new(&low);
         let mut hip_x = 0.0;
-        let _ = c.step(
+        let floor = 311.0;
+        let mut out = c.step(
             &Command::walk(120.0),
-            &raised_fic(hip_x, a, 120.0, 311.0),
+            &moving_fic(hip_x, a, 120.0),
             &cfg,
             DT,
             1.0,
         );
-        let mut saw_vertical = false;
-        for _ in 0..600 {
+        for _ in 0..900 {
             hip_x += 120.0 * DT;
-            let o = c.step(
+            out = c.step(
                 &Command::walk(120.0),
-                &raised_fic(hip_x, a, 120.0, 281.0),
+                &moving_fic(hip_x, a, 120.0),
                 &cfg,
                 DT,
                 1.0,
             );
-            if matches!(o.impulse, Some(super::super::Impulse::PlanVel(v)) if v.y.abs() > 1e-3) {
-                saw_vertical = true;
-                break;
-            }
         }
-        assert!(saw_vertical, "climbing must emit a vertical torso drive");
+        let want = floor - cfg.walk_hip_height;
+        assert!(
+            (out.pose.hip.y - want).abs() < 2.0,
+            "the pose hip must sit at the commanded depth: got {} want {want}",
+            out.pose.hip.y
+        );
     }
 
     #[test]

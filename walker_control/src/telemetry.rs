@@ -428,9 +428,9 @@ impl TickRecord {
         push("meas_theta", format!("{:.4}", self.body_theta));
 
         // ---- Commanded targets: x, y, vx, vy, ax, ay each ----
-        // The hip's vertical channels are never commanded (the target y is the
-        // measured hip and `hip_vel.y` is always zero), so those two columns do
-        // not exist for `tP3`.
+        // `hip_vel.y` is the MEASURED vertical motion (the walk's height law is
+        // carried in `pose.hip.y`, not as a velocity command), so no vertical
+        // velocity column is synthesized for `tP3` here.
         for (i, name) in TARGET_NAMES.iter().enumerate() {
             let p = positions[i];
             let v = vel[i];

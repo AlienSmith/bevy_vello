@@ -221,12 +221,40 @@ impl Default for Controller {
 /// or a few ticks into the push: the body is given to the gait before the push
 /// has delivered its speed, and the walk then starts from rest against the full
 /// planned speed.
-/// A stance foot within this x-distance (px) of the hip counts as "directly
-/// above the hip"; the machine only hands the body to the jump then.
-const JUMP_ALIGN_TOL: f32 = 6.0;
+/// A stance foot within this x-distance (px) of the hip counts as "under the
+/// hip"; the machine only hands the body to the jump then.
+///
+/// This was **6 px**, and that number was calibrated to the old broken walk: the
+/// t≈2.2 s stall parked the hip *exactly* over the pinned foot every cycle, so
+/// the handoff could only ever fire in double support (`gait == (0,0)`). Once
+/// the height law was fixed (`plans/walk-2.5s-stall-findings.md`) the hip leads
+/// its stance foot by ~26 px in steady cruise (up to ~68 px at the end of a
+/// stance), so the 6 px window was never entered and the jump stopped firing
+/// entirely (measured min |dx| 34.4 px against the old 0.4 px).
+///
+/// 40 px is the gait's real half-stride: the foot is still inside the leg's
+/// horizontal working envelope at the walking depth (`sqrt(110² − 88²) ≈ 66`,
+/// 0.9 of it ≈ 59), so the stance leg is loaded and a leg extension launches
+/// the body plausibly instead of kicking sideways.
+const JUMP_ALIGN_TOL: f32 = 40.0;
 
-/// True when a TOUCHING foot sits directly above/under the hip — the clean
-/// launch base the jump wants. The gait keeps stepping until this holds.
+/// Longest a jump intent may sit ARMED without ever finding an aligned foot
+/// before the machine hands over anyway, seconds.
+///
+/// The alignment wait is a *quality* gate, not a functional one:
+/// [`SimpleJumpCtrl`](super::jump_gait::SimpleJumpCtrl) seeds each foot's offset
+/// from the measured hip and extends the stance leg along that offset, so it
+/// does not need the foot under the hip to work — only to launch nicely. Making
+/// the handoff depend on it indefinitely leaves a held jump intent silently
+/// doing nothing whenever the gait never offers an aligned foot, which is
+/// exactly what happened when the stall (the old alignment source) was fixed.
+/// Two step cycles is long enough to prefer a clean launch and short enough
+/// that a jump always happens.
+const JUMP_ALIGN_WAIT_MAX: f32 = 1.0;
+
+/// True when a TOUCHING foot sits under the hip inside the stance envelope —
+/// the clean launch base the jump wants. The gait keeps stepping until this
+/// holds (or `JUMP_ALIGN_WAIT_MAX` hands over anyway).
 fn jump_aligned(fiction: &Fiction) -> bool {
     fiction
         .feet
@@ -243,6 +271,9 @@ pub struct LocoState {
     /// aligned over a stance foot. While armed the gait keeps running; the
     /// hand-over to [`LocoMode::SimpleJump`] consumes it.
     jump_armed: bool,
+    /// Seconds the current armed intent has been waiting for alignment. Bounded
+    /// by [`JUMP_ALIGN_WAIT_MAX`] so the hand-over can never hang.
+    jump_wait: f32,
     /// Previous tick's jump intent (rising-edge detect).
     jump_prev: bool,
 }
@@ -253,6 +284,7 @@ impl Default for LocoState {
             mode: LocoMode::Standing,
             since: 0.0,
             jump_armed: false,
+            jump_wait: 0.0,
             jump_prev: false,
         }
     }
@@ -284,12 +316,21 @@ impl LocoState {
         let jump_intent = active.map_or(false, |c| c.jump || c.is_jump());
         if jump_intent && !self.jump_prev {
             self.jump_armed = true;
+            self.jump_wait = 0.0;
         }
         if !jump_intent {
             self.jump_armed = false;
+            self.jump_wait = 0.0;
+        }
+        if self.jump_armed {
+            self.jump_wait += dt.max(0.0);
         }
         self.jump_prev = jump_intent;
-        let jump_ready = self.jump_armed && jump_aligned(fiction);
+        // Prefer an aligned launch, but never wait forever: `SimpleJumpCtrl` can
+        // launch from any stance offset, so a groomed base is a bonus, not a
+        // requirement (see `JUMP_ALIGN_WAIT_MAX`).
+        let jump_ready =
+            self.jump_armed && (jump_aligned(fiction) || self.jump_wait >= JUMP_ALIGN_WAIT_MAX);
 
         // The controller a *move* maps to: the authored gait, or the learned
         // policy when `use_learned` routes it (plan §4). Standing/BoostStart
@@ -434,30 +475,50 @@ mod tests {
 
     #[test]
     fn a_jump_intent_waits_for_alignment_then_hands_over() {
-        // The gait keeps running until a stance foot is directly under the hip;
-        // only then does the machine hand the body to the standalone jump.
+        // The gait keeps running until a stance foot is under the hip; only then
+        // does the machine hand the body to the standalone jump.
         let cfg = ControlConfig::default();
         let mut st = LocoState::new();
-        let f = centered(); // feet at ±10 px: not aligned
-        st.decide(Some(Command::walk(120.0)), &f, &cfg, 1.0 / 90.0);
+        // Feet 70 px ahead and behind: outside the stance envelope, no launch.
+        let striding = fiction(
+            Vec2::new(0.0, -140.0),
+            [Vec2::new(-70.0, -90.0), Vec2::new(70.0, -90.0)],
+            [true, true],
+            0.0,
+            Vec2::ZERO,
+        );
+        st.decide(Some(Command::walk(120.0)), &striding, &cfg, 1.0 / 90.0);
         assert_eq!(
-            st.decide(Some(Command::walk(120.0)), &f, &cfg, 1.0 / 90.0),
+            st.decide(Some(Command::walk(120.0)), &striding, &cfg, 1.0 / 90.0),
             LocoMode::Walking
         );
-        // Jump pressed, but the hip is still between the feet: keep walking.
+        // Jump pressed, no foot under the hip: keep walking.
         assert_eq!(
-            st.decide(Some(Command::jump_vertical(120.0)), &f, &cfg, 1.0 / 90.0),
+            st.decide(
+                Some(Command::jump_vertical(120.0)),
+                &striding,
+                &cfg,
+                1.0 / 90.0
+            ),
             LocoMode::Walking
         );
         // Held intent stays armed while the gait steps.
         assert_eq!(
-            st.decide(Some(Command::jump_vertical(120.0)), &f, &cfg, 1.0 / 90.0),
+            st.decide(
+                Some(Command::jump_vertical(120.0)),
+                &striding,
+                &cfg,
+                1.0 / 90.0
+            ),
             LocoMode::Walking
         );
-        // A stance foot under the hip ⇒ hand over to the standalone jump.
+        // A stance foot inside the stance envelope ⇒ hand over. This is the
+        // real gait's cruise geometry (the foot leads the hip by ~26 px); the
+        // old 6 px window was calibrated to the stall that parked the hip
+        // directly over the pin.
         let aligned = fiction(
             Vec2::new(0.0, -140.0),
-            [Vec2::new(-3.0, -90.0), Vec2::new(10.0, -90.0)],
+            [Vec2::new(-30.0, -90.0), Vec2::new(30.0, -90.0)],
             [true, true],
             0.0,
             Vec2::ZERO,
@@ -470,7 +531,43 @@ mod tests {
                 1.0 / 90.0
             ),
             LocoMode::SimpleJump,
-            "hip over a stance foot ⇒ jump"
+            "a stance foot under the hip ⇒ jump"
+        );
+    }
+
+    #[test]
+    fn a_jump_intent_that_never_aligns_still_hands_over() {
+        // Regression guard: the handoff must not depend on the gait ever
+        // offering an aligned foot. With the stall fixed the hip never sits
+        // within a few px of the pin, so the old gate left a held jump intent
+        // doing nothing forever.
+        let cfg = ControlConfig::default();
+        let mut st = LocoState::new();
+        let striding = fiction(
+            Vec2::new(0.0, -140.0),
+            [Vec2::new(-70.0, -90.0), Vec2::new(70.0, -90.0)],
+            [true, true],
+            0.0,
+            Vec2::ZERO,
+        );
+        st.decide(Some(Command::walk(120.0)), &striding, &cfg, 1.0 / 90.0);
+        let dt = 1.0 / 90.0;
+        assert_eq!(
+            st.decide(Some(Command::jump_vertical(120.0)), &striding, &cfg, dt),
+            LocoMode::Walking
+        );
+        let mut handed_over = false;
+        for _ in 0..400 {
+            if st.decide(Some(Command::jump_vertical(120.0)), &striding, &cfg, dt)
+                == LocoMode::SimpleJump
+            {
+                handed_over = true;
+                break;
+            }
+        }
+        assert!(
+            handed_over,
+            "a never-aligning jump intent must still reach SimpleJump"
         );
     }
 
@@ -511,13 +608,20 @@ mod tests {
             LocoMode::Walking,
             "a jump that also moves is a gait event"
         );
-        for _ in 0..90 {
-            assert_eq!(
-                st.decide(Some(cmd), &f, &cfg, 1.0 / 90.0),
-                LocoMode::Walking,
-                "the held chord stays in the gait"
-            );
+        // The gait keeps the chord; once the jump intent cannot find an aligned
+        // foot inside the wait budget it still hands over (`JUMP_ALIGN_WAIT_MAX`)
+        // — a held direction+jump must never silently do nothing.
+        let mut handed_over = false;
+        for _ in 0..200 {
+            if st.decide(Some(cmd), &f, &cfg, 1.0 / 90.0) == LocoMode::SimpleJump {
+                handed_over = true;
+                break;
+            }
         }
+        assert!(
+            handed_over,
+            "a held direction+jump eventually hands over to the jump controller"
+        );
     }
 
     #[test]
