@@ -48,8 +48,14 @@ DEFAULTS=(
   "WIN_HIDDEN=1"
   "STEP_HEIGHT=60.0"
   "JUMP_APEX=200.0"
-  "MAP=fbm"
 )
+
+# DEFAULTS are appended AFTER the caller's args, so a plain `MAP=fbm` here would
+# always win and `MAP=stairs` could never take effect. Only add it when the
+# caller did not pass one.
+if ! printf '%s\n' ${EXTRA[@]+"${EXTRA[@]}"} | grep -q '^MAP='; then
+  DEFAULTS+=("MAP=${MAP:-fbm}")
+fi
 
 echo "== jump-during-walk: tag=$TAG script=${SCRIPT:-plans/jump_during_walk_script.json}"
 # Caller KEY=VALUEs come last, so they override the defaults above.

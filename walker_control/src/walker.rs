@@ -311,14 +311,11 @@ pub fn control_stage(w: &mut Walker) {
                 None => Controller::for_mode(mode, &w.config.lower, w.config.learned.clone()),
             }
         } else if mode == LocoMode::Airborne {
-            // Inherit whatever pose the previous controller was commanding: the
-            // fall eases FROM it, so entering the air never snaps the legs.
-            //
-            // The gait is NOT parked across the fall. `Airborne` now requires a
-            // real terrain edge (§6), so the only remaining entries are genuine
-            // falls — and for those a fresh `seed()` is correct: it re-latches the
-            // pins from measured ground and re-measures the depth, which is what
-            // a body that just left a ledge needs.
+            // Inherit the pose the previous controller was commanding, so the
+            // fall eases from it instead of snapping. The gait is not parked:
+            // `Airborne` requires a real terrain edge, so a fresh `seed()` on
+            // landing re-latches the pins on the new ground — what a body that
+            // just left a ledge needs.
             match w.actuator.out.as_ref() {
                 Some(prev) => {
                     Controller::Airborne(crate::control::AirborneCtrl::from_pose(&prev.pose))

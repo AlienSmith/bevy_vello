@@ -297,17 +297,10 @@ const LEDGE_LOOKAHEAD: f32 = 60.0;
 
 /// Is there a real EDGE ahead, according to the terrain grid?
 ///
-/// "No foot is touching" is not a reliable fall signal: on bumpy ground the
-/// per-foot contact flag blips every few steps. Measured on the fbm map, all 9
-/// remaining excursions had a drop of **0.8–3.2 px lasting 1–3 ticks**, and the
-/// map's largest adjacent-column step is 4 px — none of them was a fall. The
-/// stairs cliff is 280 px.
-///
-/// The grid already distinguishes the two cases: a column that was traced and
-/// found EMPTY is [`CellState::Miss`] — measured ground that is not there, i.e. a
-/// pit or a ledge — whereas a column never sampled is merely `Unknown`. So the
-/// test is "is any measured column ahead of the hip empty, or does the surface
-/// drop by more than one squat?".
+/// Contact loss alone is not a fall: on bumpy ground the flag blips. A traced
+/// but empty column ([`CellState::Miss`]) is measured ground that is not there;
+/// an unsampled column is only `Unknown`. So: does any column ahead read empty,
+/// or does the surface drop by more than `drop_min`?
 pub fn ledge_ahead(fiction: &Fiction, drop_min: f32) -> bool {
     let grid = &fiction.terrain;
     let hip_x = fiction.hip.x;
@@ -317,8 +310,7 @@ pub fn ledge_ahead(fiction: &Fiction, drop_min: f32) -> bool {
             continue;
         };
         let x = crate::terrain_grid::TerrainGrid::column_x(grid.trace_index(i));
-        // Only look FORWARD, and only a stride or so: a ledge behind us is not a
-        // reason to stop walking.
+        // Forward, and only about a stride: a ledge behind us is not a fall.
         if x < hip_x - 5.0 || x > hip_x + LEDGE_LOOKAHEAD {
             continue;
         }
@@ -327,8 +319,7 @@ pub fn ledge_ahead(fiction: &Fiction, drop_min: f32) -> bool {
             crate::terrain_grid::CellState::Miss => return true,
             crate::terrain_grid::CellState::Solid => {
                 if let Some(p) = prev {
-                    // y-down: a larger y is lower, so a positive difference is a
-                    // drop of more than the allowed step.
+                    // y-down: a larger y is lower, so a positive delta is a drop.
                     if cell.y - p > drop_min {
                         return true;
                     }

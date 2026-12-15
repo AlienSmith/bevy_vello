@@ -85,6 +85,41 @@ WALK_HIP_VEL=1, SUBSTEPS=4)
 4. Brief contact flicker at swap boundaries (10–21 airborne ticks/run) —
    debounce candidate if visually relevant.
 
+## 2026-12-15 — strict `Airborne` trigger, stride band on the ground
+
+The fbm walk was entering `Airborne` **23 times in 15 s** and every entry
+rebuilt the `WalkingCtrl`, restarting the 0.18 s squat ramp — **39 % of the
+walk in double support**. None were falls: each was a 0.8–3.2 px contact blip
+against a map whose largest adjacent-column step is **4 px**.
+
+The grid already separates the two cases. A traced column found empty is
+`CellState::Miss` (measured ground that is not there); a never-sampled column is
+only `Unknown`. So the Walking→Airborne arm now also requires `ledge_ahead`: a
+`Miss` within `LEDGE_LOOKAHEAD = 60 px`, or a measured drop greater than
+`ControlConfig::airborne_min_drop` (**20 px** — five times the fbm map's largest
+step, half a 40 px riser).
+
+Parking the gait across the interruption then became dead weight. With the
+trigger fixed, fbm never enters `Airborne` and the stairs enter it only at the
+280 px cliff, which is precisely the case where a fresh `seed()` is right. So
+`Walker::parked_walk`, `Controller::take_walking`, and the
+`WalkingCtrl::resume_after_interruption` re-seat (which existed only to patch a
+parked `pose_y` against a hip one floor lower) are all removed.
+
+Stride band: `ScoreInput::hip_advance` replaces `v_ref · swing_ts` as the band
+anchor, so a climb is scored against the hip's **ground-projected** advance
+rather than a horizontal budget the body is not travelling.
+
+| map | airborne ticks | handoffs | DS % | above-hip |
+|---|---|---|---|---|
+| fbm, parked | 17 | 9 | 4 % | 0 |
+| fbm, strict, **no parking** | **0** | **1** | **3.8 %** | 0 |
+| stairs, parked | 75 | 6 | 8 % | 0 |
+| stairs, strict, **no parking** | 62 | 3 | **4.9 %** | 0 |
+
+Stairs DS improves 9 % → 4.9 %: a re-seed re-measures the depth on new ground
+instead of carrying a stale `entry_depth` down from the ledge.
+
 ## QA artifacts
 
 `tmp/walker_qa/flat_ss4f.*`, `tmp/walker_qa/fbm_ss4.*` (csv + hips_feet.png +
