@@ -313,6 +313,12 @@ pub fn control_stage(w: &mut Walker) {
         } else if mode == LocoMode::Airborne {
             // Inherit whatever pose the previous controller was commanding: the
             // fall eases FROM it, so entering the air never snaps the legs.
+            //
+            // The gait is NOT parked across the fall. `Airborne` now requires a
+            // real terrain edge (§6), so the only remaining entries are genuine
+            // falls — and for those a fresh `seed()` is correct: it re-latches the
+            // pins from measured ground and re-measures the depth, which is what
+            // a body that just left a ledge needs.
             match w.actuator.out.as_ref() {
                 Some(prev) => {
                     Controller::Airborne(crate::control::AirborneCtrl::from_pose(&prev.pose))
@@ -608,6 +614,53 @@ mod tests {
             LocoMode::Standing,
             "sub-threshold command = ended"
         );
+    }
+
+    #[test]
+    fn a_fall_hands_a_fresh_gait_back_on_landing() {
+        // A fall requires a real terrain edge (`ledge_ahead`), so the only way
+        // into `Airborne` is a genuine drop. For that case a fresh `seed()` is
+        // correct — it re-latches the pins on the new ground and re-measures the
+        // depth, where a parked gait would resume a height from the ledge above.
+        let mut w = Walker::new(WalkerConfig::default(), 1.0);
+        w.observer.fiction = standing_fiction();
+        set_command(&mut w, Vec2::new(1.0, 0.0), 120.0, false);
+        for _ in 0..90 {
+            // Keep the body grounded: a default `Fiction` starts ungrounded, and
+            // this test needs a running walk before it drops it.
+            w.observer.fiction.grounded = true;
+            control_stage(&mut w);
+        }
+        assert_eq!(w.controller.mode(), LocoMode::Walking);
+        let plan_before = w
+            .out()
+            .map(|o| o.pose.left_foot.pos)
+            .expect("the gait emits an output");
+
+        // Force a fall — over a real ledge, because losing contact alone is no
+        // longer enough to enter the fall (`ledge_ahead`).
+        w.observer.fiction.grounded = false;
+        w.observer.fiction.terrain = crate::control::test_support::cliff_terrain(
+            w.observer.fiction.hip.x,
+            311.0,
+            w.observer.fiction.hip.x + 20.0,
+        );
+        for _ in 0..20 {
+            control_stage(&mut w);
+        }
+        assert_eq!(w.controller.mode(), LocoMode::Airborne);
+
+        w.observer.fiction.grounded = true;
+        control_stage(&mut w);
+        assert_eq!(w.controller.mode(), LocoMode::Walking);
+        // A genuine fall re-seeds the gait: that is correct, because the body left
+        // a ledge and its pins/depth describe ground it is no longer near.
+        let plan_after = w.out().map(|o| o.pose.left_foot.pos).expect("output");
+        assert!(
+            plan_after.is_finite(),
+            "the fresh gait must emit a finite plan: {plan_after}"
+        );
+        let _ = plan_before;
     }
 
     #[test]

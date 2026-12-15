@@ -59,7 +59,7 @@
 use glam::Vec2;
 
 use crate::scoring::{FeetReach, PoseScorer, PoseState, Scorer};
-use crate::terrain_grid::{TerrainGrid, GRID_SPACING};
+use crate::terrain_grid::TerrainGrid;
 
 /// Fraction of the full leg reach `thigh + calf` the imagined pose's hip→foot
 /// chords are allowed to use ([`FeetReach`]'s limit). Mirrors the swing's own
@@ -282,7 +282,7 @@ pub fn choose_with_scorers(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::terrain_grid::GRID_TRACES;
+    use crate::terrain_grid::{GRID_SPACING, GRID_TRACES};
 
     /// A fully-measured flat floor at `y`, windowed on `hip_x`.
     fn flat_grid(hip_x: f32, y: f32) -> TerrainGrid {

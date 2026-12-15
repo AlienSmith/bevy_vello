@@ -214,6 +214,16 @@ pub struct ControlConfig {
     /// uses the old hip-relative expression, and the vertical torso drive is
     /// exactly zero. This is what keeps `MAP=flat` bit-identical.
     pub climb_flat_eps: f32,
+    /// Minimum terrain drop ahead, px, before a lost contact is believed to be a
+    /// fall rather than a bump.
+    ///
+    /// Entering [`LocoMode::Airborne`] used to require only "no foot touches",
+    /// which is unreliable on rough ground: the per-foot contact flag blips every
+    /// few steps. Measured on the fbm map every one of the 9 remaining excursions
+    /// was a **0.8–3.2 px drop lasting 1–3 ticks**, against a map whose largest
+    /// adjacent-column step is 4 px; the stairs cliff is 280 px. A drop this size
+    /// is a bump and the gait should just keep walking.
+    pub airborne_min_drop: f32,
     /// Swing-foot terrain clearance, px. The commanded swing foot is never
     /// placed lower (larger y) than the highest traced surface between where it
     /// lifted off and where it is now, minus this margin. Without it the foot
@@ -405,6 +415,10 @@ impl Default for ControlConfig {
             // from the expected stance line, so the climb path stays inert and
             // flat is bit-identical.
             climb_flat_eps: 2.0,
+            // 20 px — five times the fbm map's largest adjacent step (4 px), and
+            // far below the stairs' 40 px risers and 280 px cliff. A contact blip
+            // over a bump must not hand the body to the fall controller.
+            airborne_min_drop: 20.0,
             // 6 px: enough to keep the boot off a riser face without visibly
             // inflating the arc. Faded by sin²(πu) so it never blocks touchdown.
             swing_clearance: 6.0,

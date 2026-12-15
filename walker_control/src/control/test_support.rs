@@ -16,6 +16,22 @@ pub(crate) fn flat_terrain(hip_x: f32, y: f32) -> TerrainGrid {
     g
 }
 
+/// A flat floor that simply ENDS at `edge_x` — every column at or past the edge
+/// is a traced `Miss`, which is how the grid says "ground we measured and found
+/// absent". That is the ledge signal the airborne rule now requires.
+pub(crate) fn cliff_terrain(hip_x: f32, y: f32, edge_x: f32) -> TerrainGrid {
+    let mut g = TerrainGrid::new(hip_x);
+    for i in 0..GRID_TRACES {
+        let x = TerrainGrid::column_x(g.trace_index(i));
+        if x >= edge_x {
+            g.sample(x, None);
+        } else {
+            g.sample(x, Some(y));
+        }
+    }
+    g
+}
+
 pub(crate) fn fiction(
     hip: Vec2,
     feet: [Vec2; 2],

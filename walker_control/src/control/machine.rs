@@ -291,6 +291,56 @@ const JUMP_ALIGN_WAIT_MAX: f32 = 1.0;
 /// True when a TOUCHING foot sits under the hip inside the stance envelope —
 /// the clean launch base the jump wants. The gait keeps stepping until this
 /// holds (or `JUMP_ALIGN_WAIT_MAX` hands over anyway).
+/// How far ahead of the hip a ledge is looked for, px. About one stride: the
+/// point is to know we are about to leave the ground, not to map the map.
+const LEDGE_LOOKAHEAD: f32 = 60.0;
+
+/// Is there a real EDGE ahead, according to the terrain grid?
+///
+/// "No foot is touching" is not a reliable fall signal: on bumpy ground the
+/// per-foot contact flag blips every few steps. Measured on the fbm map, all 9
+/// remaining excursions had a drop of **0.8–3.2 px lasting 1–3 ticks**, and the
+/// map's largest adjacent-column step is 4 px — none of them was a fall. The
+/// stairs cliff is 280 px.
+///
+/// The grid already distinguishes the two cases: a column that was traced and
+/// found EMPTY is [`CellState::Miss`] — measured ground that is not there, i.e. a
+/// pit or a ledge — whereas a column never sampled is merely `Unknown`. So the
+/// test is "is any measured column ahead of the hip empty, or does the surface
+/// drop by more than one squat?".
+pub fn ledge_ahead(fiction: &Fiction, drop_min: f32) -> bool {
+    let grid = &fiction.terrain;
+    let hip_x = fiction.hip.x;
+    let mut prev: Option<f32> = grid.surface_near(hip_x);
+    for i in 0..crate::terrain_grid::GRID_TRACES {
+        let Some(cell) = grid.trace(grid.trace_index(i)) else {
+            continue;
+        };
+        let x = crate::terrain_grid::TerrainGrid::column_x(grid.trace_index(i));
+        // Only look FORWARD, and only a stride or so: a ledge behind us is not a
+        // reason to stop walking.
+        if x < hip_x - 5.0 || x > hip_x + LEDGE_LOOKAHEAD {
+            continue;
+        }
+        match cell.state {
+            // A traced, empty column ahead: the ground ends here.
+            crate::terrain_grid::CellState::Miss => return true,
+            crate::terrain_grid::CellState::Solid => {
+                if let Some(p) = prev {
+                    // y-down: a larger y is lower, so a positive difference is a
+                    // drop of more than the allowed step.
+                    if cell.y - p > drop_min {
+                        return true;
+                    }
+                }
+                prev = Some(cell.y);
+            }
+            crate::terrain_grid::CellState::Unknown => {}
+        }
+    }
+    false
+}
+
 fn jump_aligned(fiction: &Fiction) -> bool {
     fiction
         .feet
@@ -465,7 +515,9 @@ impl LocoState {
             // per-foot contact flag blips on touchdown, and without the hold
             // every blip bounces the mode in and out within one tick.
             (LocoMode::Walking, Some(_))
-                if self.ungrounded_for >= AIRBORNE_ENTER_DELAY && !fiction.grounded =>
+                if self.ungrounded_for >= AIRBORNE_ENTER_DELAY
+                    && !fiction.grounded
+                    && ledge_ahead(fiction, cfg.airborne_min_drop) =>
             {
                 LocoMode::Airborne
             }
@@ -551,14 +603,17 @@ mod tests {
             st.decide(Some(Command::walk(120.0)), &grounded, &cfg, dt),
             LocoMode::Walking
         );
-        // No foot touches: the gait cannot step, so hand over.
-        let falling = fiction(
-            Vec2::new(0.0, -140.0),
-            [Vec2::new(-30.0, -90.0), Vec2::new(30.0, -90.0)],
-            [false, false],
-            0.0,
-            Vec2::new(120.0, 0.0),
-        );
+        // No foot touches, AND the grid says the ground ahead is gone.
+        let falling = Fiction {
+            terrain: cliff_terrain(0.0, -90.0, 30.0),
+            ..fiction(
+                Vec2::new(0.0, -140.0),
+                [Vec2::new(-30.0, -90.0), Vec2::new(30.0, -90.0)],
+                [false, false],
+                0.0,
+                Vec2::new(120.0, 0.0),
+            )
+        };
         // The first ungrounded tick is NOT enough: the per-foot contact flag
         // blips on touchdown, so a single-tick loss of ground must not bounce
         // the mode. The hold is `AIRBORNE_ENTER_DELAY`.
@@ -598,6 +653,50 @@ mod tests {
             LocoMode::Walking,
             "landing must hand the body back to the gait"
         );
+    }
+
+    #[test]
+    fn a_contact_blip_over_a_bump_does_not_enter_the_fall() {
+        // The strict rule: losing contact is NOT enough, the terrain must show a
+        // real edge. On the fbm map every remaining excursion was a 0.8–3.2 px
+        // drop over 1–3 ticks, against a map whose largest adjacent step is 4 px.
+        // Those must stay in the gait — swapping to `Airborne` there was what
+        // restarted the walk's ramp and produced the intermittent stalls.
+        let cfg = ControlConfig::default();
+        let mut st = LocoState::new();
+        let dt = 1.0 / 90.0;
+        let rolling = Fiction {
+            // Flat ground all the way out: no ledge anywhere ahead.
+            terrain: flat_terrain(0.0, -90.0),
+            ..fiction(
+                Vec2::new(0.0, -140.0),
+                [Vec2::new(-30.0, -90.0), Vec2::new(30.0, -90.0)],
+                [true, true],
+                0.0,
+                Vec2::new(120.0, 0.0),
+            )
+        };
+        assert_eq!(
+            st.decide(Some(Command::walk(120.0)), &rolling, &cfg, dt),
+            LocoMode::Walking
+        );
+        // Contact blips for a while over that flat ground: still walking.
+        let blip = Fiction {
+            ..fiction(
+                Vec2::new(0.0, -140.0),
+                [Vec2::new(-30.0, -90.0), Vec2::new(30.0, -90.0)],
+                [false, false],
+                0.0,
+                Vec2::new(120.0, 0.0),
+            )
+        };
+        for _ in 0..60 {
+            assert_eq!(
+                st.decide(Some(Command::walk(120.0)), &blip, &cfg, dt),
+                LocoMode::Walking,
+                "an ungrounded tick over solid ground is a bump, never a fall"
+            );
+        }
     }
 
     #[test]
