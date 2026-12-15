@@ -434,15 +434,6 @@ fn apply_control_env(cfg: &mut walker_control::control::ControlConfig) {
     if let Some(v) = env_f32("WALK_FORCE_MAX") {
         cfg.walk_force_accel_max = v;
     }
-    // Hip position follow gain (0 = feed the measured hip; >0 drives the hip
-    // toward the plan via the stance strut — see `ControlConfig::walk_hip_drive`).
-    if let Some(v) = env_f32("WALK_HIP_DRIVE") {
-        cfg.walk_hip_drive = v;
-    }
-    // Apply the plan's hip velocity to the body directly (1 = on).
-    if let Some(v) = env_f32("WALK_HIP_VEL") {
-        cfg.walk_hip_vel = v != 0.0;
-    }
     if let Some(v) = env_f32("WALK_STOP_SPEED") {
         cfg.walk_stop_speed = v;
     }
@@ -454,11 +445,6 @@ fn apply_control_env(cfg: &mut walker_control::control::ControlConfig) {
     }
     if let Some(v) = env_f32("SWING_VBLEND_END") {
         cfg.swing_v_blend_end = v.clamp(0.0, 1.0);
-    }
-    // Drive the torso from the committed target pose instead of the speed
-    // command while a climb aim is live (1 = on).
-    if let Some(v) = env_f32("SWING_TARGET_DRIVE") {
-        cfg.swing_target_drive = v != 0.0;
     }
     if let Some(v) = env_f32("SWING_TARGET_VMAX") {
         cfg.swing_target_v_max = v.max(1.0);

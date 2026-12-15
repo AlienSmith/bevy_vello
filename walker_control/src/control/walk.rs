@@ -455,17 +455,6 @@ impl Step for WalkingCtrl {
         // Ground friction is the reaction, so the drive is grounded-gated.
         // `v_cmd` is 0 during the FSM's braking hold, which decelerates to a
         // stop as before.
-        //
-        // With `swing_target_drive` on, the drive is fed the committed TARGET
-        // POSE, not the speed command: the target hip is the swing pose's
-        // midpoint `½(pin + aim.x)`, and the velocity that lands the measured
-        // hip there in `T_remaining` replaces `v_cmd`. This is the "the best
-        // scored pose drives the torso" contract and it applies to FLAT ground
-        // too: a pure speed servo lets the pose plant ahead while the torso
-        // keeps its own speed, so the two fight and the body stalls at the
-        // stride-neutral (~45 px/s against a 240 command was the measured
-        // symptom). It used to be gated on `plant_y.is_some()` (terrain only),
-        // which left flat using `v_cmd` alone.
         // ---- The hip's planned velocity: ONE horizontal authority ----
         // A velocity servo on the COMMAND, every tick, swing and handover
         // alike. The pose contract is delivered by the placement law
@@ -508,45 +497,30 @@ impl Step for WalkingCtrl {
             0.0
         };
 
-        // The hip JOINT REFERENCE fed to the actuator. By default it is the
-        // measured hip ("ride reality"): the strut is a rest-length servo on
-        // `|pose.hip − pose.foot|`, so the measured hip makes the rest length
-        // equal the live geometry and commands NO hip motion — the torso
-        // impulse is then the only hip authority, and physics eats it at each
-        // touchdown (the over-reach plant brakes the body), so the observed hip
-        // never follows the plan and the plan's reach frame diverges from
-        // reality. `walk_hip_drive` closes the loop: the reference is offset
-        // forward by one tick of the reference velocity, so the stance
-        // strut/knee pull the body toward the planned position and the observed
-        // hip tracks the plan. `0` keeps the committed measured-hip behaviour.
+        // The hip JOINT REFERENCE fed to the actuator: the PLANNED hip position,
+        // one tick of the planned velocity ahead of the measured hip, in BOTH
+        // axes. With the stance foot world-pinned and the height law ground-
+        // anchored, the plan's hip point (midpoint of the two feet at the
+        // planned height, advanced by the plan over the remaining swing) is a
+        // contract the stance strut can pull toward. Feeding the measured hip
+        // instead made the strut rest length equal the live geometry and
+        // commanded NO hip motion, so the torso impulse was the only authority
+        // and the observed hip diverged from the plan. On flat `plan_v.y == 0`,
+        // so this is the horizontal lead; on a climb the vertical lead lets the
+        // stance strut EXTEND toward the higher tread instead of holding the hip
+        // down against the horizontal push.
+        //
+        // The lead is BOUNDED to one tick of planned travel from the measured
+        // hip. An absolute planned point (`mid − v_cmd·T_rem`) can sit 25+ px
+        // away when the stride runs short, and the near-rigid hip servo
+        // (compliance 1e-9) projects that whole error in one frame — the
+        // measured ±700 px/s vibration. A bounded lead steers without ever
+        // handing the stiff servo a large error.
         //
         // Command the hip joints UPRIGHT (world), NOT the measured lean: the
         // hip servos are ~10,000x stiffer than the attitude couple, so
         // following a pitch drove the hip BACKWARD.
-        // The reference is the PLANNED pose hip: one tick of the planned velocity
-        // ahead of the measured hip, in BOTH axes. On flat `plan_v.y == 0`, so
-        // this is exactly the old horizontal offset; on a climb the vertical lead
-        // lets the stance strut EXTEND toward the higher tread instead of holding
-        // the hip down against the horizontal push.
-        // The hip JOINT REFERENCE: the PLANNED hip position, not the measured
-        // one. With the stance foot world-pinned and the height law ground-
-        // anchored, the plan's hip point (midpoint of the two feet at the
-        // planned height, advanced by the command over the remaining swing)
-        // is a contract the strut can pull toward. Feeding the measured hip
-        // made the strut rest length equal the live geometry and commanded no
-        // motion; feeding `measured + one tick` chased reality. The planned
-        // point gives the stance leg a real target to extend toward.
-        // The reference is BOUNDED to one tick of planned travel from the
-        // measured hip. An absolute planned point (`mid − v_cmd·T_rem`) can
-        // sit 25+ px away when the stride runs short, and the near-rigid hip
-        // servo (compliance 1e-9) projects that whole error in one frame —
-        // the measured ±700 px/s vibration. A bounded lead steers without
-        // ever handing the stiff servo a large error.
-        let hip_ref = if cfg.walk_hip_drive != 0.0 {
-            fiction.hip + plan_v * dt * cfg.walk_hip_drive
-        } else {
-            fiction.hip
-        };
+        let hip_ref = fiction.hip + plan_v * dt;
         ControlOut {
             pose: Pose {
                 hip: hip_ref,

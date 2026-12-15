@@ -41,13 +41,14 @@ DEFAULTS=(
   "KINEMATIC=0"
   "WALK_FORCE_KP=2000.0"
   "SWING_TS=0.28"
-  "STANCE_TS=0.5"
   # H=88 gives the stance leg horizontal reach; H=80 (deeper squat) still
   # destabilizes.
   "WALK_HIP_HEIGHT=88"
   "CAM_FOLLOW=x"
   "WIN_HIDDEN=1"
   "STEP_HEIGHT=60.0"
+  "JUMP_APEX=200.0"
+  "MAP=flat"
 )
 
 echo "== jump-during-walk: tag=$TAG script=${SCRIPT:-plans/jump_during_walk_script.json}"

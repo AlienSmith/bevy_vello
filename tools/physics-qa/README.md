@@ -45,18 +45,19 @@ cadence (FPS vs physics tick rate) rather than a controller issue.
 
 ### Reproducing the flat walk (`flat_vec2`)
 
-The controller's planned hip velocity is a 2-D vector (`ControlOut::hip_vel`)
-delivered to the body as a **mass-scaled impulse** (`WALK_HIP_VEL=1` →
-`CharacterPivotImpulseEvent`, `J = (v_plan − v_now)/inv_mass`) — the same
-consumed-once force primitive the jump launch uses — so the walk starts
-immediately and tracks the command. On flat the vector is horizontal, so this is
-the plain command-speed walk. Regenerate with:
+The pose-score walk (`WalkingCtrl`) owns the body impulse: its planned hip
+velocity (`ControlOut::hip_vel`, a 2-D vector) is delivered as a **mass-scaled
+impulse** (`CharacterPivotImpulseEvent`, `J = (v_plan − v_now)/inv_mass`) — the
+same consumed-once force primitive the jump launch uses — so the walk starts
+immediately and tracks the command. Every other controller (notably
+`SimpleJumpCtrl`) drives the body through `torso_accel` instead, so the two
+impulses never fight. On flat the vector is horizontal, so this is the plain
+command-speed walk. Regenerate with:
 
 ```bash
 RUN_SECS=20 tools/physics-qa/run_walker_qa.sh flat_vec2 \
   SCRIPT=plans/walk240_script.json WALK_FORCE_KP=2000 WALK_HIP_HEIGHT=88 \
-  SWING_TS=0.28 STEP_HEIGHT=60 JOINT_GUARD=1 KINEMATIC=0 \
-  SWING_TARGET_DRIVE=0 WALK_HIP_DRIVE=0 WALK_HIP_VEL=1
+  SWING_TS=0.28 STEP_HEIGHT=60 JOINT_GUARD=1 KINEMATIC=0
 ```
 
 Output: `tmp/walker_qa/flat_vec2.hips_feet.png`. Over t=2–9 s (before the walker
@@ -76,7 +77,7 @@ drops as the direction tilts up and it does not ram the riser. Regenerate with:
 RUN_SECS=20 tools/physics-qa/run_walker_qa.sh flat \
   MAP=flat SCRIPT=plans/walk240_script.json WALK_FORCE_KP=2000 \
   WALK_HIP_HEIGHT=88 SWING_TS=0.28 STEP_HEIGHT=60 JOINT_GUARD=1 KINEMATIC=0 \
-  SWING_TARGET_DRIVE=1 WALK_HIP_DRIVE=1 WALK_HIP_VEL=1 WIN_HIDDEN=0
+  WIN_HIDDEN=1
 ```
 
 Output: `tmp/walker_qa/stairs_vec2.hips_feet.png`. Expect a **clean partial
@@ -88,13 +89,10 @@ climb** (no chopper): hip rises 90→~290 px over ~5 treads, foot penetration
 direction. That over-drives the riser and choppers (hip → ~9000 px, v → ±3000;
 the old `spd_stairs`). The command speed is a ceiling, not a set-point.
 
-**Do not** deliver `WALK_HIP_VEL` with `queue_connect_particle_velocity` either:
-that absolute velocity overwrite bypasses the positional solve and pumps energy
-against a competing constraint (the "chopper" of the older `w240_hv2`,
-`w240_hd1_hv`, `stairs_hv`). The impulse path above is the supported one.
-
-For the pre-`WALK_HIP_VEL` behaviour (feet run ahead of a stalled hip), run either
-command with a different `TAG` and `WALK_HIP_VEL=0`.
+**Do not** deliver the plan velocity with `queue_connect_particle_velocity`
+either: that absolute velocity overwrite bypasses the positional solve and pumps
+energy against a competing constraint (the "chopper"). The impulse path above is
+the supported one — and the walk owns it unconditionally.
 
 ## Telemetry columns
 

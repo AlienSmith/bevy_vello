@@ -324,6 +324,26 @@ pub fn control_stage(w: &mut Walker) {
 /// It also records the IK knees it aims at, computed from the same live bone
 /// lengths the joint commands use — so `tP40`/`tP41` are a byproduct of the
 /// real actuation, not a second derivation that could disagree with it.
+/// Which impulse channel the active controller owns this tick.
+///
+/// The planned hip velocity (`hip_vel`, the plan→physics channel) and the torso
+/// acceleration (`torso_accel`, the servo/launch channel) both push the same
+/// body DOF, so exactly one may be applied per tick. That choice follows the
+/// **active controller** — otherwise one controller's channel bleeds into
+/// another mode:
+///
+/// - `Walking` (`WalkingCtrl`) owns the plan-velocity impulse: the pose-score
+///   walk drives the body through `hip_vel`, so the torso servo is suppressed;
+/// - every other controller (`SimpleJumpCtrl`'s launch drive, `BoostStartCtrl`,
+///   `StandingCtrl`, …) owns the `torso_accel` channel.
+///
+/// Returns `true` when the plan-velocity (`hip_vel`) channel is the active one
+/// (and therefore the `torso_accel` channel must be suppressed this tick).
+#[inline]
+fn walk_vel_channel(mode: LocoMode) -> bool {
+    mode == LocoMode::Walking
+}
+
 pub fn actuate_stage(
     w: &mut Walker,
     character: Entity,
@@ -413,9 +433,8 @@ pub fn actuate_stage(
     // `ExternalForce::Impulse`: mass-scaled and consumed once), NEVER with the
     // `queue_connect_particle_velocity` overwrite. That interface sets the
     // velocity independently of the positional solve, so any competing
-    // constraint (a moving strut target under `WALK_HIP_DRIVE`, or a stair
-    // riser) turns it into an energy pump — the "chopper" seen in
-    // `w240_hd1_hv` and `stairs_hv`.
+    // constraint (a moving strut/tread target, or a stair riser) turns it into
+    // an energy pump — the "chopper".
     //
     // An impulse that targets the velocity error is mass-consistent:
     //   Δv = v_plan − v_now, and `pos += J·inv_mass·dt`, so J = Δv / inv_mass
@@ -426,7 +445,15 @@ pub fn actuate_stage(
     // `out.hip_vel` is a full 2-D plan vector (speed-controlled toward the picked
     // pose target), so the same impulse drives BOTH axes: horizontal always, and
     // vertical when the plan commands a climb (`v_plan.y != 0`).
-    if w.config.control.walk_hip_vel && out.hip_vel.length_squared() > 0.0 {
+    //
+    // The walk plan-velocity and the torso-accel push the SAME body DOF, so one
+    // must be chosen per tick. The channel follows the ACTIVE controller
+    // (`out.mode`) — see [`walk_vel_channel`]. The pose-score walk (`Walking`)
+    // always uses the plan velocity; every other controller (notably
+    // `SimpleJumpCtrl`'s launch drive, whose `torso_accel.y` is its only vertical
+    // authority) uses `torso_accel`. This keeps one impulse from fighting another.
+    let plan_vel_channel = walk_vel_channel(out.mode);
+    if plan_vel_channel && out.hip_vel.length_squared() > 0.0 {
         let v_plan = out.hip_vel;
         let mut seen: Vec<Entity> = Vec::with_capacity(8);
         for leg in [left, right] {
@@ -463,7 +490,10 @@ pub fn actuate_stage(
         }
     }
 
-    if !w.config.control.walk_hip_vel && out.torso_accel.length_squared() > 0.0 {
+    // Torso-accel is the fallback channel for the walk (when the plan-velocity
+    // channel is off) AND the only channel for every non-walk controller — the
+    // jump launch's vertical drive goes through here.
+    if !plan_vel_channel && out.torso_accel.length_squared() > 0.0 {
         let dt = w.observer.fiction.dt.max(0.0);
         if dt > 0.0 {
             let mut seen: Vec<Entity> = Vec::with_capacity(8);
@@ -738,6 +768,33 @@ mod tests {
         // Knees are left `None`: only `actuate_stage` writes them, because
         // only it knows the live bone lengths.
         assert_eq!(w.telemetry.knees, [None; 2]);
+    }
+
+    #[test]
+    fn each_controller_owns_its_own_impulse_channel() {
+        // The plan-velocity channel belongs to the pose-score walk, and ONLY to
+        // it: the walk drives the body through `hip_vel`.
+        assert!(
+            walk_vel_channel(LocoMode::Walking),
+            "the gait drives the plan velocity"
+        );
+        // SimpleJumpCtrl (the jump used during walking) must keep its launch
+        // drive: its `torso_accel.y` is the ONLY vertical authority it has, so it
+        // must never be routed onto the walk plan-velocity channel. This is the
+        // "jumper vs walk impulse fight" regression.
+        for mode in [
+            LocoMode::SimpleJump,
+            LocoMode::BoostStart,
+            LocoMode::Standing,
+            LocoMode::Jump,
+            LocoMode::Jumping,
+        ] {
+            assert!(
+                !walk_vel_channel(mode),
+                "{mode:?} must own the torso-accel channel (launch drive), not \
+                 the walk plan velocity"
+            );
+        }
     }
 
     #[test]

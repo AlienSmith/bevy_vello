@@ -245,16 +245,6 @@ pub struct ControlConfig {
     /// toward the command; keep the end at `1.0` (the landing prediction must
     /// be the measured speed).
     pub swing_v_blend_end: f32,
-    /// When `true`, the torso drive is fed the **committed target pose** rather
-    /// than the speed command while a terrain-climb aim is live
-    /// (`SWING_TARGET_DRIVE`, `0`/`1`). The target hip is the swing pose's
-    /// midpoint `½(pin + aim.x)`; the drive servos the measured hip toward the
-    /// velocity that lands it there in `T_remaining`. This replaces the
-    /// command servo (`α = kp·(v_cmd − v_hip)`) on the climb path only: the
-    /// command asks for a speed, but a step-up needs the body *at a place*.
-    /// On flat (`plant_y == None`) the command servo runs unchanged, so flat
-    /// stays bit-identical. Default `false`.
-    pub swing_target_drive: bool,
     /// Target-pose torso drive speed ceiling, px/s (`SWING_TARGET_VMAX`).
     /// Bounds the velocity the pose implies (`(mid − hip.x)/T_remaining`) so a
     /// short remaining time cannot ask for a teleport.
@@ -284,32 +274,6 @@ pub struct ControlConfig {
     /// an unbounded command just slides the stance foot; keep the requested
     /// acceleration inside what one loaded foot can hold (≈ μ·g).
     pub walk_force_accel_max: f32,
-    /// **Hip position follow** gain, dimensionless (`WALK_HIP_DRIVE`). When
-    /// non-zero, the pose's hip reference handed to the actuator is offset
-    /// forward by one tick of the reference velocity (`v_ref·dt·gain`) instead
-    /// of being the measured hip. The stance strut is a rest-length servo on
-    /// `|pose.hip − pose.foot|`, so moving the reference forward pulls the body
-    /// toward the plan (the loop closes: plan → drive → fiction). `0` keeps the
-    /// committed "ride reality" behaviour of feeding the measured hip, which
-    /// commands no hip motion and leaves the torso impulse as the only authority.
-    ///
-    /// Do **not** combine this with [`walk_hip_vel`](Self::walk_hip_vel): both
-    /// drive the same horizontal DOF, and the combination was the unstable
-    /// "chopper" (`w240_hd1_hv`).
-    pub walk_hip_drive: f32,
-    /// Deliver the controller's planned hip velocity (`ControlOut::hip_vel`) to
-    /// the body as a mass-scaled **impulse** on every body particle
-    /// (`WALK_HIP_VEL`): `J = (v_plan − v_now) / inv_mass`, queued through
-    /// `CharacterPivotImpulseEvent` — the same force primitive the jump launch
-    /// uses. This is the "plan drives physics" channel for the hip, delivered
-    /// through FORCE.
-    ///
-    /// Do **not** implement this with `queue_connect_particle_velocity`: that
-    /// absolute velocity overwrite bypasses the positional solve and pumps
-    /// energy against any competing constraint (a moving strut target under
-    /// `walk_hip_drive`, or a stair riser) — the `w240_hd1_hv` / `stairs_hv`
-    /// "chopper". When `true`, it replaces the torso impulse for the tick.
-    pub walk_hip_vel: bool,
     /// Speed below which a finished move command releases the gait back to
     /// [`LocoMode::Standing`], px/s. Above it the FSM keeps `Walking` alive so
     /// the torso servo can brake to a stop instead of the pose hold coasting
@@ -449,9 +413,6 @@ impl Default for ControlConfig {
             // Feasibility is the reach gates' job, not the prediction's.
             swing_v_blend_start: 0.0,
             swing_v_blend_end: 0.0,
-            // Off: the command servo is the committed behaviour until a sweep
-            // on the stairs says the pose-target drive climbs better.
-            swing_target_drive: false,
             // A modest cap: the pose-implied velocity rarely needs more than a
             // stride per swing, and a larger ask would be a teleport.
             swing_target_v_max: 400.0,
@@ -464,12 +425,6 @@ impl Default for ControlConfig {
             // clamp so a slipped foot is never asked for more than it can hold.
             walk_force_kp: 3.0,
             walk_force_accel_max: 450.0,
-            // Off: feed the measured hip ("ride reality"). Set > 0 to drive the
-            // hip toward the plan via the stance strut (see the field docs).
-            walk_hip_drive: 0.0,
-            // Off: the torso impulse is the horizontal authority. On: write the
-            // plan's hip velocity onto the body directly (plan → physics).
-            walk_hip_vel: false,
             walk_stop_speed: 12.0,
             // A short linear stance-leg extension for the jump probe.
             walk_jump_extend_ts: 0.10,
