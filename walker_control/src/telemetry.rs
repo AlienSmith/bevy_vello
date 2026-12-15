@@ -166,6 +166,7 @@ pub fn mode_name(mode: LocoMode) -> &'static str {
         LocoMode::Learned => "learned",
         LocoMode::Jumping => "jump",
         LocoMode::SimpleJump => "simple_jump",
+        LocoMode::Airborne => "airborne",
     }
 }
 

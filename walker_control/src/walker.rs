@@ -245,9 +245,25 @@ pub fn probe_stage(
 pub fn control_stage(w: &mut Walker) {
     let dt = w.observer.fiction.dt;
     let jump_done = w.controller.jump_finished();
+    let air_done = w.controller.airborne_finished();
     let mode = w
         .state
         .decide(w.command, &w.observer.fiction, &w.config.control, dt);
+
+    // Hand back from the ballistic fall once a foot has touched: the machine's
+    // `Airborne` arm already returns to `Walking` on a grounded tick, but the
+    // fall latches `finished()` itself, so honour it here too and never leave
+    // the body in a fall controller that has nothing left to do.
+    let mode = if air_done && w.state.mode == LocoMode::Airborne {
+        let next = LocoMode::Walking;
+        if next != w.state.mode {
+            w.state.mode = next;
+            w.state.since = 0.0;
+        }
+        next
+    } else {
+        mode
+    };
 
     // Hand back from the standalone jump once it has landed: to the gait if a
     // move command is still held, otherwise to standing.
@@ -292,6 +308,15 @@ pub fn control_stage(w: &mut Walker) {
         w.controller = if mode == LocoMode::Jumping {
             match w.config.jump_residual.clone() {
                 Some(residual) => Controller::JumpResidual(residual),
+                None => Controller::for_mode(mode, &w.config.lower, w.config.learned.clone()),
+            }
+        } else if mode == LocoMode::Airborne {
+            // Inherit whatever pose the previous controller was commanding: the
+            // fall eases FROM it, so entering the air never snaps the legs.
+            match w.actuator.out.as_ref() {
+                Some(prev) => {
+                    Controller::Airborne(crate::control::AirborneCtrl::from_pose(&prev.pose))
+                }
                 None => Controller::for_mode(mode, &w.config.lower, w.config.learned.clone()),
             }
         } else if let Some(entry) = settle_from {

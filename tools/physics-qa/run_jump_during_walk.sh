@@ -36,7 +36,7 @@ for a in "$@"; do
 done
 
 DEFAULTS=(
-  "SCRIPT=plans/jump_during_walk_script.json"
+  "SCRIPT=plans/walk240_script.json"
   "JOINT_GUARD=1"
   "KINEMATIC=0"
   "WALK_FORCE_KP=2000.0"

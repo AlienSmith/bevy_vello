@@ -214,6 +214,15 @@ pub struct ControlConfig {
     /// uses the old hip-relative expression, and the vertical torso drive is
     /// exactly zero. This is what keeps `MAP=flat` bit-identical.
     pub climb_flat_eps: f32,
+    /// Swing-foot terrain clearance, px. The commanded swing foot is never
+    /// placed lower (larger y) than the highest traced surface between where it
+    /// lifted off and where it is now, minus this margin. Without it the foot
+    /// target is a straight line from tread to tread, so it hugs a riser FACE
+    /// until the aim jumps a whole riser in one tick (measured: 10 ticks resting
+    /// on `y=232` at `x=570`, then `(580, 192)` in a single frame on the stairs
+    /// map) — the "kicks the step then slides off" symptom. The margin fades to
+    /// zero at touchdown (`∝ sin²(πu)`) so the foot can still land on the tread.
+    pub swing_clearance: f32,
     /// Vertical torso-servo ceiling, px/s (`CLIMB_V_MAX`). On terrain the hip
     /// tracks `lowest_planted_surface − depth`; this bounds how fast the body
     /// may rise (up a step, after the foot lands high) or descend (down a
@@ -396,6 +405,9 @@ impl Default for ControlConfig {
             // from the expected stance line, so the climb path stays inert and
             // flat is bit-identical.
             climb_flat_eps: 2.0,
+            // 6 px: enough to keep the boot off a riser face without visibly
+            // inflating the arc. Faded by sin²(πu) so it never blocks touchdown.
+            swing_clearance: 6.0,
             // ~280 px/s: a 40 px step in one swing, with headroom. Well under
             // the swing's peak foot speed so the rise reads as a stance push,
             // not a teleport.

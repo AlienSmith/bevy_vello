@@ -111,6 +111,21 @@ pub struct ScoreInput {
     /// Zero on the landing tick, which is the only tick where the prediction
     /// `hip + v·T` is the measurement itself.
     pub t_remaining: f32,
+    /// The hip displacement the swing is TRYING to make — `target hip − hip at
+    /// lift-off`, i.e. the height law's own start and end points. This is the
+    /// one honest statement of intent on terrain:
+    ///
+    /// - Its **x** is the horizontal budget for the swing, so the stride band
+    ///   below is `[0.5, 1.5]·|x|` rather than `[0.5, 1.5]·|v_cmd|·T`. On flat
+    ///   the two agree exactly (`|x| = v_cmd·T`). On a climb the body makes less
+    ///   horizontal progress than its path speed, and taking `v_cmd·T` demands a
+    ///   half-step the terrain cannot pay for — the plateau freeze.
+    /// - Its **y** is how much the hip is rising, which the first climbing step
+    ///   correctly reports as `0`: the height law picks the LOWER of the two
+    ///   plants, and on the step that reaches the riser the lower plant is still
+    ///   the current stance foot. So the first step stays fully horizontal and
+    ///   only the second step's target actually rises.
+    pub hip_advance: Vec2,
     /// Horizontal half-stride the leg can still span at the commanded depth,
     /// `≈ 0.9·√(reach² − depth²)` — the gait's existing `max_dx`.
     pub max_dx: f32,
@@ -201,15 +216,23 @@ pub fn choose_with_scorers(
             continue;
         }
         // STRIDE ANCHOR: the step advances the support base by one command
-        // stride (`|v_ref|·T_swing`), not by whatever the hip-to-pin geometry
-        // mirrors. Without this the touchdown-midpoint contract is stride-
-        // degenerate — any (S₁, S₂) with S₁+S₂ = 2·hip-advance satisfies it,
-        // including the measured (98, 0) one-footed limit cycle. The band
-        // [0.5, 1.5]× the command stride makes that pair infeasible while
-        // leaving terrain and reach room to pick the nearest traced column.
-        // `t_remaining` at lift-off is the full swing; the caller re-scores
-        // with the same `v_ref`, so the anchor is constant through the swing.
-        let cmd_stride = input.v_ref_x.abs() * input.swing_ts;
+        // stride, not by whatever the hip-to-pin geometry mirrors. Without this
+        // the touchdown-midpoint contract is stride-degenerate — any (S₁, S₂)
+        // with S₁+S₂ = 2·hip-advance satisfies it, including the measured
+        // (98, 0) one-footed limit cycle. The band [0.5, 1.5]× the stride makes
+        // that pair infeasible while leaving terrain and reach room to pick the
+        // nearest traced column.
+        //
+        // PROJECTED ONTO THE GROUND, not `|v_cmd|·T`: the anchor is the
+        // HORIZONTAL component of the hip advance the height law is aiming for.
+        // On flat that is exactly `v_cmd·T` (bit-identical to the old law); on a
+        // climb it is smaller, because the same path speed buys less ground. The
+        // band is a statement about where the foot may land *relative to the
+        // pin*, so it has to be measured in ground distance — using the path
+        // speed made it demand a half-step the terrain could not pay for, which
+        // is what held the gait in double support on the plateau (measured: no
+        // feasible column ahead for 1.86 s).
+        let cmd_stride = input.hip_advance.x.abs();
         if cmd_stride > 1.0 {
             if ahead < 0.5 * cmd_stride || ahead > 1.5 * cmd_stride {
                 continue;
@@ -287,6 +310,9 @@ mod tests {
             travel_sign: 1.0,
             // Stride anchor clock: the fixture's swing duration.
             swing_ts: 0.28,
+            // On flat the hip advance is purely horizontal and exactly one
+            // command stride (`v·T`), which is what the old band used.
+            hip_advance: Vec2::new(v * t.max(0.01), 0.0),
         }
     }
 
@@ -552,6 +578,9 @@ fn diag_stairs_choice() {
         reach: 110.0,
         travel_sign: 1.0,
         swing_ts: 0.5,
+        // Purely horizontal here: this fixture is a single step onto a riser,
+        // whose height law still reports the LOWER plant (no rise yet).
+        hip_advance: Vec2::ZERO,
     };
     for (label, s) in [
         (

@@ -29,6 +29,7 @@
 //! Vello **y-down**, same as [`crate::observe`] and [`crate::actuate`]. The
 //! `walker_math` seam (y-up) flips at the stamp; nothing else does.
 
+mod airborne;
 mod boost;
 mod command;
 mod config;
@@ -44,6 +45,7 @@ mod walk;
 #[cfg(test)]
 pub(crate) mod test_support;
 
+pub use airborne::{AirborneCtrl, AIRBORNE_TUCK_TS};
 pub use boost::BoostStartCtrl;
 pub use command::{Command, LocoMode};
 pub use config::ControlConfig;

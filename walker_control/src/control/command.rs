@@ -125,6 +125,14 @@ pub enum LocoMode {
     /// Fully decoupled from the gait: on a jump intent during `Walking` the
     /// machine hands the body to it, and it hands back once it has landed.
     SimpleJump,
+    /// The **ballistic fall** ([`crate::control::AirborneCtrl`]).
+    ///
+    /// Entered from `Walking` when no foot touches — stepping off a ledge. It
+    /// inherits the pose the gait was commanding, tucks the legs under the hip
+    /// so they cannot catch the edge, and hands back to `Walking` on the first
+    /// grounded tick. Deliberately narrow: it is *not* the jump's flight phase
+    /// (that stays inside `SimpleJump`, which owns its own launch and landing).
+    Airborne,
 }
 
 impl Default for LocoMode {

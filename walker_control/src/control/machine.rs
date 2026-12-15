@@ -2,6 +2,7 @@ use walker_math::LowerBodyConfig;
 
 use crate::observe::Fiction;
 
+use super::airborne::AirborneCtrl;
 use super::boost::BoostStartCtrl;
 use super::command::{Command, LocoMode};
 use super::config::ControlConfig;
@@ -29,6 +30,10 @@ pub enum Controller {
     Jumping(crate::jump::JumpCtrl),
     /// The standalone simple jump, fully decoupled from the gait.
     SimpleJump(SimpleJumpCtrl),
+    /// The ballistic fall between losing the ground and finding it again —
+    /// entered from the gait when no foot touches. Hands back on the first
+    /// grounded tick (`plans/` and `airborne.rs` for the contract).
+    Airborne(AirborneCtrl),
     /// The **jump residual** — a PPO policy correcting the authored expert in
     /// the polar action space (`plans/jump-ppo-residual-polar-action.md`). Only
     /// built when a residual policy is injected (`WalkerConfig::jump_residual`).
@@ -62,6 +67,10 @@ impl Controller {
             },
             LocoMode::Jumping => Controller::Jumping(crate::jump::JumpCtrl::new(lower)),
             LocoMode::SimpleJump => Controller::SimpleJump(SimpleJumpCtrl::new(lower)),
+            // Entered from the gait, which supplies its pose through
+            // `controller_stage`'s `AirborneCtrl::from_pose`. A bare
+            // `for_mode` (no previous pose) latches from the measured feet.
+            LocoMode::Airborne => Controller::Airborne(AirborneCtrl::default_from_lower()),
         }
     }
 
@@ -84,6 +93,7 @@ impl Controller {
             Controller::Learned(c) => c.step(cmd, fiction, cfg, dt, facing),
             Controller::Jumping(c) => c.step(cmd, fiction, cfg, dt, facing),
             Controller::SimpleJump(c) => c.step(cmd, fiction, cfg, dt, facing),
+            Controller::Airborne(c) => c.step(cmd, fiction, cfg, dt, facing),
             Controller::JumpResidual(c) => c.step(cmd, fiction, cfg, dt, facing),
         }
     }
@@ -98,6 +108,7 @@ impl Controller {
             Controller::Learned(c) => c.mode(),
             Controller::Jumping(c) => c.mode(),
             Controller::SimpleJump(c) => c.mode(),
+            Controller::Airborne(c) => c.mode(),
             Controller::JumpResidual(c) => c.mode(),
         }
     }
@@ -161,6 +172,18 @@ impl Controller {
     pub fn jump_finished(&self) -> bool {
         match self {
             Controller::SimpleJump(c) => c.done(),
+            _ => false,
+        }
+    }
+
+    /// Whether the active fall has touched down and should hand the body back to
+    /// the gait (`true` only for [`Controller::Airborne`]). The machine's
+    /// `Airborne` arm already returns to `Walking` on a grounded tick; this is
+    /// the belt for the case where the mode is released some other way and
+    /// `control_stage` has to decide synchronously.
+    pub fn airborne_finished(&self) -> bool {
+        match self {
+            Controller::Airborne(c) => c.finished(),
             _ => false,
         }
     }
@@ -238,6 +261,19 @@ impl Default for Controller {
 /// the body plausibly instead of kicking sideways.
 const JUMP_ALIGN_TOL: f32 = 40.0;
 
+/// How long the body must be continuously ungrounded before the gait hands over
+/// to [`LocoMode::Airborne`], seconds.
+///
+/// `Fiction::grounded` is debounced at the *body* level but the per-foot
+/// `touching` flag feeding it is not, so a touchdown produces one- and
+/// two-tick blips (the "landing blips" every run's telemetry shows). Without
+/// this hold, each blip bounces `Walking → Airborne → Walking`, which is
+/// invisible in the physics but churns the controller (the fall restarts its
+/// tuck clock every time, so the legs never actually settle). A real ledge is a
+/// sustained loss of ground; 50 ms is ~4.5 ticks at 90 Hz, far longer than a
+/// blip and far shorter than any fall.
+const AIRBORNE_ENTER_DELAY: f32 = 0.05;
+
 /// Longest a jump intent may sit ARMED without ever finding an aligned foot
 /// before the machine hands over anyway, seconds.
 ///
@@ -274,6 +310,9 @@ pub struct LocoState {
     /// Seconds the current armed intent has been waiting for alignment. Bounded
     /// by [`JUMP_ALIGN_WAIT_MAX`] so the hand-over can never hang.
     jump_wait: f32,
+    /// Seconds continuously ungrounded — the debounce behind
+    /// [`AIRBORNE_ENTER_DELAY`].
+    ungrounded_for: f32,
     /// Previous tick's jump intent (rising-edge detect).
     jump_prev: bool,
 }
@@ -285,6 +324,7 @@ impl Default for LocoState {
             since: 0.0,
             jump_armed: false,
             jump_wait: 0.0,
+            ungrounded_for: 0.0,
             jump_prev: false,
         }
     }
@@ -304,6 +344,12 @@ impl LocoState {
         dt: f32,
     ) -> LocoMode {
         self.since += dt.max(0.0);
+        // Debounce the loss of ground (see `AIRBORNE_ENTER_DELAY`).
+        if fiction.grounded {
+            self.ungrounded_for = 0.0;
+        } else {
+            self.ungrounded_for += dt.max(0.0);
+        }
         // A held command; anything else counts as no command at all. A jump is
         // held even though its speed is zero — `is_move` alone would filter it
         // out and drop the machine straight back to Standing.
@@ -358,6 +404,11 @@ impl LocoState {
             // drop to Standing on command end, so a released key mid-flight
             // never swaps the controller under a ballistic body.
             (LocoMode::SimpleJump, _) => LocoMode::SimpleJump,
+            // The fall owns the body until it lands, for the same reason: a
+            // released key mid-fall must not swap a rest pose under a ballistic
+            // body. Only a grounded tick releases it.
+            (LocoMode::Airborne, _) if !fiction.grounded => LocoMode::Airborne,
+            (LocoMode::Airborne, _) => LocoMode::Walking,
             // Command ended (or never started): stand, from any mode.
             (_, None) => LocoMode::Standing,
             // Launch: a boosted move kicks the gait through BoostStart.
@@ -403,6 +454,20 @@ impl LocoState {
             // handles jumps; the machine hands back once the jump has landed.
             (LocoMode::Walking, Some(_)) if jump_ready && !cfg.use_learned && !cfg.kinematic => {
                 LocoMode::SimpleJump
+            }
+            // Losing the ground mid-walk (stepping off a ledge) is a ballistic
+            // fall, not a gait phase: the stance pins are world ground points
+            // and there is no ground under them any more. Hand over to the
+            // standalone fall, which inherits this pose, tucks the legs and
+            // hands back when a foot touches again.
+            //
+            // Requires a SUSTAINED loss of ground (`AIRBORNE_ENTER_DELAY`): the
+            // per-foot contact flag blips on touchdown, and without the hold
+            // every blip bounces the mode in and out within one tick.
+            (LocoMode::Walking, Some(_))
+                if self.ungrounded_for >= AIRBORNE_ENTER_DELAY && !fiction.grounded =>
+            {
+                LocoMode::Airborne
             }
             (LocoMode::Walking, Some(_)) => LocoMode::Walking,
             (LocoMode::Learned, Some(_)) => LocoMode::Learned,
@@ -471,6 +536,68 @@ mod tests {
         let f = centered();
         let m = st.decide(Some(Command::walk(120.0)), &f, &cfg, 1.0 / 90.0);
         assert_eq!(m, LocoMode::Walking, "no boost flag ⇒ no launch window");
+    }
+
+    #[test]
+    fn losing_the_ground_hands_over_to_the_fall() {
+        // Stepping off a ledge must leave the gait for the standalone fall, and
+        // come back on the first grounded tick. This is the mode-level half of
+        // the "feet pinned to the ledge while airborne" bug.
+        let cfg = ControlConfig::default();
+        let mut st = LocoState::new();
+        let dt = 1.0 / 90.0;
+        let grounded = centered();
+        assert_eq!(
+            st.decide(Some(Command::walk(120.0)), &grounded, &cfg, dt),
+            LocoMode::Walking
+        );
+        // No foot touches: the gait cannot step, so hand over.
+        let falling = fiction(
+            Vec2::new(0.0, -140.0),
+            [Vec2::new(-30.0, -90.0), Vec2::new(30.0, -90.0)],
+            [false, false],
+            0.0,
+            Vec2::new(120.0, 0.0),
+        );
+        // The first ungrounded tick is NOT enough: the per-foot contact flag
+        // blips on touchdown, so a single-tick loss of ground must not bounce
+        // the mode. The hold is `AIRBORNE_ENTER_DELAY`.
+        assert_eq!(
+            st.decide(Some(Command::walk(120.0)), &falling, &cfg, dt),
+            LocoMode::Walking,
+            "one ungrounded tick is a contact blip, not a fall"
+        );
+        let mut handed_over = false;
+        for _ in 0..20 {
+            if st.decide(Some(Command::walk(120.0)), &falling, &cfg, dt) == LocoMode::Airborne {
+                handed_over = true;
+                break;
+            }
+        }
+        assert!(
+            handed_over,
+            "a sustained loss of ground must hand over to the fall"
+        );
+        // Still falling: the fall keeps the body, even with the command released
+        // (a rest pose under a ballistic body is the bug this prevents).
+        assert_eq!(
+            st.decide(None, &falling, &cfg, dt),
+            LocoMode::Airborne,
+            "a released key mid-fall must not swap the controller"
+        );
+        // A foot touches: back to the gait.
+        let landed = fiction(
+            Vec2::new(0.0, -140.0),
+            [Vec2::new(-20.0, -90.0), Vec2::new(20.0, -90.0)],
+            [true, true],
+            0.0,
+            Vec2::new(120.0, 0.0),
+        );
+        assert_eq!(
+            st.decide(Some(Command::walk(120.0)), &landed, &cfg, dt),
+            LocoMode::Walking,
+            "landing must hand the body back to the gait"
+        );
     }
 
     #[test]
