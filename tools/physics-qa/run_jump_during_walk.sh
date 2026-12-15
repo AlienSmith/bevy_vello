@@ -45,8 +45,7 @@ DEFAULTS=(
   # destabilizes.
   "WALK_HIP_HEIGHT=88"
   "CAM_FOLLOW=x"
-  "WIN_HIDDEN=1"
-  "STEP_HEIGHT=60.0"
+  "WIN_HIDDEN=0"
   "JUMP_APEX=200.0"
 )
 

@@ -91,11 +91,17 @@ pub struct PoseScore {
 pub struct ScoreInput {
     /// World x of the planted (stance) foot — the OTHER foot.
     pub pin_x: f32,
+    /// World y of the planted (stance) foot's traced surface (y-down). The
+    /// scored end pose puts the stance foot on this tread and derives the hip
+    /// height from the same lowest-surface height law the controller runs.
+    pub pin_y: f32,
     /// Measured hip x this tick.
     pub hip_x: f32,
-    /// Measured hip y this tick. Used to place the imagined hip in the end
-    /// pose so the reach rule measures real chords, not x-only ones.
+    /// Measured hip y this tick.
     pub hip_y: f32,
+    /// Commanded hip→foot depth, px (y-down). The scored end pose's hip height
+    /// is `max(pin_y, y_p) − depth`, exactly the controller's height law.
+    pub depth: f32,
     /// Measured hip velocity this tick, px/s (EMA-filtered by the observer).
     pub v_hip_x: f32,
     /// Commanded/target hip velocity (the "moving status we are steering to"),
@@ -232,11 +238,13 @@ pub fn choose_with_scorers(
         // speed made it demand a half-step the terrain could not pay for, which
         // is what held the gait in double support on the plateau (measured: no
         // feasible column ahead for 1.86 s).
+        // Only the SHORT-step side of the band is kept: a zero/very short step
+        // is still the degenerate branch, but the old 1.5× ceiling also rejected
+        // the recovery step whenever the stance pin had fallen behind the hip.
+        // Reach (`half_stride <= max_dx`) is the physical upper bound.
         let cmd_stride = input.hip_advance.x.abs();
-        if cmd_stride > 1.0 {
-            if ahead < 0.5 * cmd_stride || ahead > 1.5 * cmd_stride {
-                continue;
-            }
+        if cmd_stride > 1.0 && ahead < 0.5 * cmd_stride {
+            continue;
         }
         // The landing hip→foot offset is exactly half the pin-to-plant span.
         let half_stride = 0.5 * ahead;
@@ -244,13 +252,15 @@ pub fn choose_with_scorers(
             continue;
         }
 
-        // The imagined end-of-swing pose: the hip at the midpoint of the two
-        // feet at its current height, both feet on their traced surfaces (flat
-        // floor: the same `y_p`). The rules judge it.
+        // The imagined end-of-swing pose THIS CANDIDATE represents: the hip
+        // midway between the stance pin and the candidate plant, at the height
+        // law's own landing height, with each foot on its own traced tread.
+        // The controller's job is to land the body on exactly this pose.
+        let end_hip_y = input.pin_y.max(y_p) - input.depth;
         let end = PoseState {
-            hip: Vec2::new(0.5 * (input.pin_x + x_p), input.hip_y),
+            hip: Vec2::new(0.5 * (input.pin_x + x_p), end_hip_y),
             v_hip: Vec2::new(input.v_hip_x, 0.0),
-            feet: [Vec2::new(x_p, y_p), Vec2::new(input.pin_x, y_p)],
+            feet: [Vec2::new(x_p, y_p), Vec2::new(input.pin_x, input.pin_y)],
             v_feet: [Vec2::ZERO; 2],
         };
         let mut cost = 0.0;
@@ -297,9 +307,11 @@ mod tests {
     fn input(pin_x: f32, hip_x: f32, v: f32, t: f32) -> ScoreInput {
         ScoreInput {
             pin_x,
+            pin_y: 311.0,
             hip_x,
             // Flat floor `y = 311`, hip `y = 220` (depth 91), reach 110.
             hip_y: 220.0,
+            depth: 91.0,
             v_hip_x: v,
             // `w = 1.0` ⇒ measured-only, the old law.
             v_ref_x: v,
@@ -568,8 +580,10 @@ fn diag_stairs_choice() {
     }
     let input = ScoreInput {
         pin_x: pin,
+        pin_y: 312.0,
         hip_x: hip,
         hip_y: 215.0,
+        depth: 97.0,
         v_hip_x: 0.0,
         v_ref_x: 0.0,
         v_blend_w: 1.0,

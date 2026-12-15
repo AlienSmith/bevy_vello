@@ -430,15 +430,14 @@ impl Default for ControlConfig {
             climb_kp: 8.0,
             // 3·g: enough authority to lift the body up a step in one stance.
             climb_accel_max: 3000.0,
-            // COMMAND-ONLY scoring (both weights 0). The stride is the
-            // controller's INTENT (`v_cmd·T`), never a consequence of the
-            // body's current speed. Any measured weight lets the aim chase
-            // the body: an over-speed torso orders a longer plant, which
-            // inflates the drive error, which speeds the body further — the
-            // measured (98, 0) one-footed limit cycle on the 120 flat track.
-            // Feasibility is the reach gates' job, not the prediction's.
+            // Blend the landing-pose velocity prediction from the COMMAND
+            // (early swing, plenty of time to change speed) to the MEASURED
+            // hip velocity (late swing, the landing must be honest). With the
+            // midpoint law and the stride anchor now evaluated on the actual
+            // swing clock, the old command-only setting is what let the plant
+            // drift when the torso speed was not exactly `v_cmd`.
             swing_v_blend_start: 0.0,
-            swing_v_blend_end: 0.0,
+            swing_v_blend_end: 1.0,
             // A modest cap: the pose-implied velocity rarely needs more than a
             // stride per swing, and a larger ask would be a teleport.
             swing_target_v_max: 400.0,

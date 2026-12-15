@@ -54,6 +54,18 @@ const MIN_SWING_CHORD_FRAC: f32 = 0.55;
 /// subtracted on top). Flat never trips it (measured: 0 ticks); terrain does.
 const FOOT_ABOVE_HIP_MAX: f32 = 6.0;
 
+/// How far the chosen plant may sit from this tick's predicted midpoint plant
+/// before the aim is treated as a terrain-grid gap artifact instead of a plan.
+///
+/// The grid ages samples and re-traces them with one tick of latency, so a
+/// swing tick can see all its near columns temporarily missing while a far,
+/// freshly-probed column is still solid. The scorer then returns whichever far
+/// column is left, which with a monotone forward aim becomes a permanent
+/// 50–100 px forward jump ("feet ahead of the hips for a while"). Two grid
+/// cells (20 px) accepts every real column nearest to the prediction and
+/// rejects those gap jumps.
+const AIM_MAX_PRED_ERR: f32 = 2.0 * crate::terrain_grid::GRID_SPACING;
+
 /// Simple gait phase. Only the feet are scheduled; the body is driven by
 /// [`ControlOut::torso_accel`], and the stance legs hold it up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,16 +110,15 @@ pub struct WalkingCtrl {
     /// [`Self::swing_ts`] whenever the command is slow enough that the
     /// configured swing already fits.
     swing_ts_eff: f32,
-    /// **Floor** under the swing foot's lift, px (from
-    /// [`LowerBodyConfig::step_height`]). The lift is terrain-derived, but on flat
-    /// ground there is nothing to clear and a purely-derived arc is ~0 px — the
-    /// boot drags along the floor. This is the nominal ground clearance a walk
-    /// should have regardless of terrain.
-    min_lift: f32,
     /// Peak lift of the swing foot for the swing in progress, px. **Derived from
-    /// the terrain at lift-off**, floored by [`Self::min_lift`]: the arc must
+    /// the terrain at lift-off**, floored by `swing_clearance`: the arc must
     /// clear the highest surface between where the foot left and where it is
     /// going, and must still be a visible step when there is nothing to clear.
+    ///
+    /// It is NOT floored by the rig's stair `step_height`: lifting a flat swing
+    /// 60 px in a 0.28 s arc demanded ~800 px/s of foot vertical travel and the
+    /// compliant leg could not settle back to the tread before the swing clock
+    /// expired (measured: foot still ~20 px above the flat floor at u = 1).
     ///
     /// A single fixed height was wrong on tall risers: with an 88 px hip and a
     /// 70 px riser the tread is only 18 px below the pelvis, and subtracting a
@@ -170,14 +181,6 @@ pub struct WalkingCtrl {
     /// `true` once a swing tick has produced a finite `(x, y)` aim. Gates the
     /// terrain path so a seed tick with no measurement keeps flat behaviour.
     swing_has_aim: bool,
-    /// The aim for THIS swing is fixed at lift-off and only re-scored if its
-    /// column loses its trace. Re-scoring every tick made the chosen column
-    /// flip cell-to-cell (measured on the stairs: `x` oscillated 570↔580 and
-    /// 610↔600 inside one swing), so the foot sat at whichever tread was last
-    /// chosen and then wrote a whole riser in one tick — the kick. A plan fixed
-    /// at lift-off cannot oscillate, and it is the only way the swing foot can
-    /// have a monotone, terrain-clear path.
-    aim_locked: bool,
     /// Completed swings; the first lift-off also waits out the squat ramp.
     steps: u32,
 }
@@ -187,7 +190,6 @@ impl WalkingCtrl {
         Self {
             swing_ts: cfg.swing_duration_ts.max(0.05),
             swing_ts_eff: cfg.swing_duration_ts.max(0.05),
-            min_lift: cfg.step_height.max(0.0),
             swing_lift: 0.0,
             reach: (cfg.thigh_len + cfg.calf_len).max(1.0),
             seeded: false,
@@ -205,7 +207,6 @@ impl WalkingCtrl {
             swing_aim_x: 0.0,
             swing_aim_y: 0.0,
             swing_has_aim: false,
-            aim_locked: false,
             steps: 0,
         }
     }
@@ -346,17 +347,26 @@ impl Step for WalkingCtrl {
                     // holds in double support instead of inventing an x. There
                     // is no fallback law: an unmeasured plant is precisely the
                     // failure the grid exists to prevent.
+                    // The command is a HIP speed (path speed), so the landing
+                    // prediction needs its HORIZONTAL component: project the
+                    // swing's path length onto the ground exactly like the
+                    // stride does. On flat this is `v_cmd` identically.
+                    let v_cmd_x = dx_liftoff / self.swing_ts_eff.max(1e-3);
+                    let pin_x = self.pin_x[1 - self.swing_leg];
+                    let pred_x = fiction.hip.x + v_cmd_x * self.swing_ts_eff;
                     let aim = pose_score::choose(
                         &fiction.terrain,
                         &ScoreInput {
-                            pin_x: self.pin_x[1 - self.swing_leg],
+                            pin_x,
+                            pin_y: self.pin_y[1 - self.swing_leg],
                             hip_x: fiction.hip.x,
                             hip_y: fiction.hip.y,
+                            depth,
                             v_hip_x: fiction.v_hip.x,
                             // Lift-off tick is `u = 0`: most of the swing is
-                            // ahead, so weight the command (`v_cmd`) more than
-                            // the instantaneous measurement.
-                            v_ref_x: v_cmd,
+                            // ahead, so weight the command more than the
+                            // instantaneous measurement.
+                            v_ref_x: v_cmd_x,
                             v_blend_w: cfg.swing_v_blend_start,
                             t_remaining: self.swing_ts_eff,
                             max_dx,
@@ -365,7 +375,9 @@ impl Step for WalkingCtrl {
                             swing_ts: self.swing_ts_eff,
                             hip_advance: Vec2::new(dx_liftoff, dy_liftoff),
                         },
-                    );
+                    )
+                    .filter(|a| ((a.x - (2.0 * pred_x - pin_x)).abs()) <= AIM_MAX_PRED_ERR);
+                    self.swing_has_aim = false;
                     if let Some(aim) = aim {
                         // Start at the foot's MEASURED offset: the actuator
                         // holds the real foot a few px off the stance pin, so
@@ -375,16 +387,16 @@ impl Step for WalkingCtrl {
                         self.swing_aim_x = aim.x;
                         self.swing_aim_y = aim.y;
                         self.swing_has_aim = true;
-                        self.aim_locked = true;
                         // Anchor the height ease at the pose y we are leaving,
                         // so `u = 0` is continuous and `u = 1` lands exactly on
                         // the new target (which may be a whole stair above).
                         self.pose_y_from = self.pose_y;
                         // How high this arc must rise, derived from the TERRAIN:
                         // clear the tallest surface between the foot's current x
-                        // and the chosen plant, plus the clearance margin, and
-                        // floored by the nominal step height so a FLAT swing still
-                        // reads as a step instead of dragging the boot.
+                        // and the chosen plant, plus the clearance margin. The
+                        // flat floor has nothing to clear, so its arc is just
+                        // the clearance — a tall stair `step_height` must not be
+                        // paid on flat swings (the foot cannot settle it in T).
                         let from_x = fiction.feet[self.swing_leg].pos.x;
                         let clearance = cfg.swing_clearance.max(0.0);
                         let need = match fiction.terrain.max_ground_between(from_x, aim.x) {
@@ -394,7 +406,7 @@ impl Step for WalkingCtrl {
                             Some(top) => (aim.y - top).max(0.0) + clearance,
                             None => clearance,
                         };
-                        self.swing_lift = need.max(self.min_lift);
+                        self.swing_lift = need.max(clearance);
                         self.phase = WalkPhase::Swing;
                         self.timer = 0.0;
                     }
@@ -402,54 +414,33 @@ impl Step for WalkingCtrl {
             }
             WalkPhase::Swing => {
                 self.timer += dt;
-                // Touchdown is a CONTACT event, not a clock event: the pin is
-                // latched when the swing foot actually collides with the floor
-                // (`FootState::touching`, the observer's raw contact flag). The
-                // swing clock only schedules the intent — the foot's height
-                // servo lags the arc by up to ~25 px, and latching on the clock
-                // alone froze a mid-air plant: the body free-fell ~36 px until
-                // the foot finally touched (the t≈3.4 s "step on air" dip).
-                // The stance leg keeps supporting while the swing finishes.
-                // Overtime backstop: a foot that never reports contact (missed
-                // trace, flicker) must not hang the gait — after a grace window
-                // latch anyway, at the TRACED surface (ground truth), never at
-                // the hovering measured y.
-                let foot = &fiction.feet[self.swing_leg];
-                // `touching` alone is not enough: a descending foot can brush
-                // the surface for one tick (the raw flag is un-debounced) while
-                // still ~7 px above it, and the latch then freezes that hover
-                // (measured at t≈8.3: pin y 304.6 vs floor 312, an 8 px mid-air
-                // stance). Require the foot to also be AT its tread — contact
-                // AND arrival — before the pin is frozen.
-                let at_tread = self.swing_has_aim
-                    && self.swing_aim_y.is_finite()
-                    && foot.pos.y >= self.swing_aim_y - 3.0;
-                let landed = foot.touching && at_tread;
-                let overtime = self.timer >= self.swing_ts_eff + 0.25;
-                if self.timer >= self.swing_ts_eff && (landed || overtime) {
-                    // Touchdown: freeze the pin at where the foot ACTUALLY
-                    // landed, not the commanded offset. The swing target is a
-                    // hip-relative prediction and the foot can plant a few px
-                    // off it; using the target as the pin makes the leg servo
-                    // drag the planted foot toward a point it is not on — a
-                    // source of stance slide. Pinning the measured x gives the
-                    // servo zero horizontal pull once loaded. The y latch
-                    // reads the TRACED surface at that x (the measured foot y
-                    // can hover a dozen px above it under servo lag — freezing
-                    // that would pin the foot in the air for the whole stance).
-                    self.pin_x[self.swing_leg] = fiction.feet[self.swing_leg].pos.x;
-                    self.pin_y[self.swing_leg] = fiction
-                        .terrain
-                        .surface_near(fiction.feet[self.swing_leg].pos.x)
-                        .unwrap_or(fiction.feet[self.swing_leg].pos.y);
-                    // On the overtime path the foot may still be descending;
-                    // the pin stays on the traced surface it is falling toward.
+                // Touchdown is the PLANNED deadline: the swing clock ends this
+                // swing at `swing_ts_eff`, and the pin is latched at the SCORED
+                // POSE's plant (the candidate `choose()` judged and the swing
+                // foot was eased to), never at the lagging/dragged particle.
+                //
+                // The old contact+height gate (`foot.pos.y >= aim_y − 3`) could
+                // not fire on flat ground: the foot particle naturally hovers
+                // ~3–7 px above the traced surface, so the gate was inside the
+                // noise floor; every swing ran 0.13–0.25 s past its clock, the
+                // torso walked past the frozen aim, and latching the dragged
+                // particle put the stance pin ~50 px behind the hip.
+                if self.timer >= self.swing_ts_eff {
+                    let leg = self.swing_leg;
+                    if self.swing_has_aim {
+                        self.pin_x[leg] = self.swing_aim_x;
+                        self.pin_y[leg] = self.swing_aim_y;
+                    } else {
+                        self.pin_x[leg] = fiction.feet[leg].pos.x;
+                        self.pin_y[leg] = fiction
+                            .terrain
+                            .surface_near(fiction.feet[leg].pos.x)
+                            .unwrap_or(fiction.feet[leg].pos.y);
+                    }
                     self.swing_leg = 1 - self.swing_leg;
                     self.phase = WalkPhase::DoubleSupport;
                     self.timer = 0.0;
                     self.steps += 1;
-                    // The next swing scores its own plan from scratch.
-                    self.aim_locked = false;
                 }
             }
         }
@@ -538,55 +529,71 @@ impl Step for WalkingCtrl {
         let dx_ground = (path_len * path_len - dy_climb * dy_climb).max(0.0).sqrt()
             * if v_cmd < 0.0 { -1.0 } else { 1.0 };
         let hip_advance = Vec2::new(dx_ground, dy_climb);
-        // Re-score the plant EVERY swing tick — never freeze it. The required
-        // hip is the midpoint of the two feet; `h_ach = hip + v·T_remaining` is
-        // where the hip is predicted to be when the swing time runs out, so
-        // under constant velocity the chosen target is stationary, and under
-        // acceleration or braking it follows the body. The last tick is special
-        // only because `T = 0` makes the prediction the measurement itself.
-        // Re-score only while the swing has no locked plan, or when the locked
-        // column is STILL MEASURED and now reads a different surface. A retired
-        // sample (the window slid past it) is not evidence the plan is wrong —
-        // `swing_aim_y` remembers the chosen tread, so the lock holds. A stable
-        // plan is what makes the foot path monotone.
-        let plan_stale = match fiction.terrain.surface_near(self.swing_aim_x) {
-            Some(y) => (y - self.swing_aim_y).abs() >= 1.0,
-            None => false,
-        };
-        let need_rescore = swing && (!self.aim_locked || plan_stale);
+        // Re-score the landing pose EVERY swing tick. The required hip is the
+        // midpoint of the stance pin and the candidate plant; `h_ach = hip +
+        // v·t_remaining` is where the hip is predicted to be when the swing
+        // clock runs out, so under the commanded velocity the plant is
+        // stationary and under acceleration/braking it follows the body. The
+        // velocity blend goes from command (early, time to change speed) to
+        // measured (late, the landing must match the real hip). The aim may
+        // only move FORWARD in the travel direction, which keeps the emitted
+        // foot path monotone even when the measured velocity ripples.
+        let v_cmd_x = dx_ground / self.swing_ts_eff.max(1e-3);
+        let need_rescore = swing;
         if need_rescore {
-            // Blend weight on the MEASURED velocity: lean on the command early
-            // (`u→0`, time to change speed) and on the measurement late
-            // (`u→1`, the landing must be honest). Linear in `u`.
             let v_blend_w =
                 cfg.swing_v_blend_start + (cfg.swing_v_blend_end - cfg.swing_v_blend_start) * u;
-            if let Some(aim) = pose_score::choose(
+            let pin_x = self.pin_x[1 - self.swing_leg];
+            let t_rem = (swing_ts - self.timer).max(0.0);
+            let pred_x =
+                fiction.hip.x + (fiction.v_hip.x * v_blend_w + v_cmd_x * (1.0 - v_blend_w)) * t_rem;
+            let ideal_x = 2.0 * pred_x - pin_x;
+            let chosen = pose_score::choose(
                 &fiction.terrain,
                 &ScoreInput {
-                    pin_x: self.pin_x[1 - self.swing_leg],
+                    pin_x,
+                    pin_y: self.pin_y[1 - self.swing_leg],
                     hip_x: fiction.hip.x,
                     hip_y: fiction.hip.y,
+                    depth,
                     v_hip_x: fiction.v_hip.x,
-                    v_ref_x: v_cmd,
+                    v_ref_x: v_cmd_x,
                     v_blend_w,
-                    t_remaining: (swing_ts - self.timer).max(0.0),
+                    t_remaining: t_rem,
                     max_dx,
                     reach: self.reach,
                     travel_sign: s,
                     swing_ts: self.swing_ts_eff,
                     hip_advance,
                 },
-            ) {
-                self.swing_aim_x = aim.x;
-                self.swing_aim_y = aim.y;
-                self.swing_has_aim = true;
+            )
+            // A gap artifact is a candidate far from this tick's predicted
+            // plant; hold the previous aim rather than jump to it.
+            .filter(|a| (a.x - ideal_x).abs() <= AIM_MAX_PRED_ERR);
+            if let Some(aim) = chosen {
+                let forward = (aim.x - self.swing_aim_x) * s;
+                if !self.swing_has_aim || forward >= -1e-3 {
+                    self.swing_aim_x = aim.x;
+                    self.swing_aim_y = aim.y;
+                    self.swing_has_aim = true;
+                }
                 if std::env::var("AIM_TRACE").is_ok() {
+                    let solid = (0..crate::terrain_grid::GRID_TRACES)
+                        .filter(|&i| {
+                            fiction
+                                .terrain
+                                .surface(fiction.terrain.trace_index(i))
+                                .is_some()
+                        })
+                        .count();
                     eprintln!(
-                        "AIM t={:.2} swing={} leg={} pin={:.1} hip={:.1},{:.1} v={:.1} -> x={:.1} y={:.1} col={}",
+                        "AIM t={:.2} swing={:.3} leg={} pin={:.1},{:.1} hip={:.1},{:.1} v={:.1} vcmd={:.1} dx={:.1} dy={:.1} w={:.2} trem={:.3} solid={} -> x={:.1} y={:.1} col={} cost={:.2}",
                         self.since, self.timer, self.swing_leg,
-                        self.pin_x[1 - self.swing_leg],
+                        self.pin_x[1 - self.swing_leg], self.pin_y[1 - self.swing_leg],
                         fiction.hip.x, fiction.hip.y, fiction.v_hip.x,
-                        aim.x, aim.y, aim.column
+                        v_cmd_x, dx_ground, dy_climb, v_blend_w,
+                        (swing_ts - self.timer).max(0.0), solid,
+                        aim.x, aim.y, aim.column, aim.cost
                     );
                 }
             }
@@ -731,7 +738,10 @@ impl Step for WalkingCtrl {
         // Ramp the horizontal plan with the squat clock so a step command
         // accelerates the body over the crouch window instead of asking for
         // an instantaneous velocity write at the command edge.
-        let v_ref_x = v_cmd * ramp;
+        // The command is the HIP speed along its path, not the horizontal
+        // component. Project it onto the ground with the swing's planned rise
+        // (`dx_ground` already carries the sign); flat keeps `v_cmd` exactly.
+        let v_ref_x = (dx_ground / self.swing_ts_eff.max(1e-3)) * ramp;
 
         // ---- Vertical: the height law is the POSE, not an impulse ----
         // `hip_target_y` (the lower of the two plant surfaces, `−depth`) used to
@@ -952,12 +962,12 @@ mod tests {
     }
 
     #[test]
-    fn the_swing_plan_is_command_led_not_measurement_led() {
-        // The stride is the controller's INTENT (v_cmd·T), never a consequence
-        // of the body's current speed: a fast-measured twin and a slow-measured
-        // twin under the SAME command must aim at the same plant. Any measured
-        // weight lets an over-speed body order a longer stride, which feeds the
-        // (98, 0) one-footed limit cycle measured on the 120 flat track.
+    fn the_swing_plan_blends_command_early_to_measurement_late() {
+        // Early in the swing the command (the moving status we are steering
+        // to) must dominate the landing prediction; the fast-measured twin
+        // and the slow-measured twin under the SAME command therefore start
+        // on the same plant. As the swing runs out the blend shifts to the
+        // measured hip velocity so the landing matches the real body.
         let low = LowerBodyConfig::default();
         let cfg = ControlConfig::default();
         let a = 0.5 * 120.0 * low.swing_duration_ts;
@@ -1005,9 +1015,17 @@ mod tests {
             !foot_is_stance(&o_fast, leg),
             "the fast twin must be in the same swing"
         );
-        // Early in the swing the ease keeps both feet near the lift-off point;
-        // step on to mid-swing, where the aims have actually diverged.
-        for _ in 0..10 {
+        // At u = 0 the blend weight is `swing_v_blend_start = 0`: both twins
+        // score the same plant from the command, regardless of measurement.
+        assert!(
+            (c_slow.swing_aim_x - c_fast.swing_aim_x).abs() < 1e-3,
+            "early swing must be command-led: slow {} vs fast {}",
+            c_slow.swing_aim_x,
+            c_fast.swing_aim_x
+        );
+        // Late in the swing the measured velocity takes over, so the
+        // over-speed twin must aim further ahead.
+        for _ in 0..200 {
             hip_x += 120.0 * DT;
             o_slow = c_slow.step(
                 &Command::walk(120.0),
@@ -1023,12 +1041,15 @@ mod tests {
                 DT,
                 1.0,
             );
+            if c_slow.timer >= 0.85 * c_slow.swing_ts {
+                break;
+            }
         }
-        let slow = foot_pos(&o_slow, leg).x;
-        let fast = foot_pos(&o_fast, leg).x;
+        let slow = c_slow.swing_aim_x;
+        let fast = c_fast.swing_aim_x;
         assert!(
-            (fast - slow).abs() < 1.0,
-            "the command, not the measured speed, must set the aim: fast {fast} vs slow {slow}"
+            fast > slow + 0.5,
+            "late swing must follow the measurement: fast {fast} vs slow {slow}"
         );
     }
 
@@ -1117,14 +1138,14 @@ mod tests {
         };
         let u = c.timer / c.swing_ts;
         let stance_line = 311.0; // the fixture's traced surface / seeded plant
-                                 // The lift is terrain-DERIVED but floored by `step_height`: flat has
-                                 // nothing to clear, so the floor is what applies and the arc still reads
-                                 // as a proper step rather than dragging the boot.
+                                 // The lift is terrain-DERIVED: flat has nothing to clear, so the
+                                 // arc is the swing clearance only (NOT the stair step_height, which
+                                 // the compliant foot cannot settle inside a 0.28 s swing).
         let bell = (std::f32::consts::PI * u).sin().powi(2);
-        let expected_y = stance_line - low.step_height * bell;
+        let expected_y = stance_line - cfg.swing_clearance * bell;
         assert!(
             (foot.y - expected_y).abs() < 1e-2,
-            "flat swing must lift the nominal step height: {} vs {}",
+            "flat swing must lift the clearance bell: {} vs {}",
             foot.y,
             expected_y
         );
