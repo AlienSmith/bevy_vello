@@ -52,19 +52,11 @@ const ORIGIN_BACKOFF: f32 = 0.5;
 /// so every acquisition resolves with the pipeline's fixed one-frame latency,
 /// the same timing contract as the keep-alive pass.
 const CCD_MARGIN: f32 = 1.0;
-/// A crossing this shallow (|dot(normal, motion)| / |motion|) is a graze, not a
-/// stance candidate: the side choice would be noise and feet must not latch to
-/// surface lips they merely brush. Reject and let the contact fallback serve.
-const GRAZE_MIN_COS: f32 = 0.2;
 /// The armed wall sits this many px ABOVE the traced surface (`GUARD_STANDOFF`).
 /// Keeps the contact plane out of the raytrace's own tie zone: a particle resting at
 /// the wall is never exactly on the curve, so hit/miss and the t≈0 boundary stay
 /// unambiguous. The rig hides the float; the contact fallback absorbs real press.
 const DEFAULT_STANDOFF: f32 = 0.5;
-/// A stance plane must face up at least this much (`normal.y >=` this, bevy
-/// space): ~0.5 ≈ 60° max slope. Rejects ceilings, walls, and underside hits —
-/// including a foot ray escaping upward through its own leg geometry.
-const MIN_UP_FACING: f32 = 0.5;
 
 fn env_f32(key: &str, default: f32) -> f32 {
     std::env::var(key)
@@ -347,7 +339,7 @@ pub fn arm_particle_guards(
         let Some((point_bevy, normal_bevy)) = resolve_hit_plane(collider, &entry.result, approach)
         else {
             reject("plane-reject", hit_len, entry.command.max_distance);
-            continue; // grazes, down-facing, and unmappable hits stand down
+            continue; // back-face and unmappable hits stand down
         };
         let slot = chosen.entry(src).or_insert((None, None));
         match kind {
@@ -581,14 +573,6 @@ fn resolve_hit_plane(
         reject("back-face");
         return None; // ray hit the back/underside of the collider
     }
-    if facing.abs() < GRAZE_MIN_COS {
-        reject("grazing");
-        return None; // grazing crossing: not a stance candidate
-    }
-    if normal.y < MIN_UP_FACING {
-        reject("not-up");
-        return None; // ceiling/wall crossing: not a stance candidate
-    }
     Some((hit, normal))
 }
 
@@ -816,15 +800,17 @@ mod tests {
     }
 
     #[test]
-    fn resolve_hit_plane_rejects_grazing() {
+    fn resolve_hit_plane_accepts_shallow_gliding_crossings() {
+        // A stance foot dragged almost horizontally along the top edge:
+        // |dot(normal, approach)| ~ 0.1. Shallow crossing is still a floor hit
+        // from the outside; only back-face hits are rejected.
         let collider = test_collider();
         let result = result_at_bevy(Vec2::new(10.0, 0.0), 0);
-        // Motion almost horizontal over the top edge: |dot(normal, approach)| ~ 0.1.
         let approach = Vec2::new(1.0, -0.1).normalize();
-        assert!(
-            resolve_hit_plane(&collider, &result, approach).is_none(),
-            "grazing crossing must not latch a plane"
-        );
+        let (point, normal) = resolve_hit_plane(&collider, &result, approach)
+            .expect("shallow outside-to-surface crossing must resolve");
+        assert!((point - Vec2::new(10.0, 0.0)).length() < 1e-3);
+        assert!(normal.dot(Vec2::Y) > 0.99, "normal stays up: {normal}");
     }
 
     #[test]
