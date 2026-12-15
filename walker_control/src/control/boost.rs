@@ -231,8 +231,7 @@ impl Step for BoostStartCtrl {
             // The boost commands no velocity: it is a held pose. Telemetry
             // reads the real forward creep only after the walking handover.
             hip_vel: Vec2::ZERO,
-            jump_impulse: 0.0,
-            torso_accel: Vec2::ZERO,
+            impulse: None,
             plan: [Vec2::new(f32::NAN, f32::NAN); 2],
             mode: LocoMode::BoostStart,
             debug: None,

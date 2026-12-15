@@ -113,8 +113,16 @@ impl KinematicWalkCtrl {
             cfg: cfg.clone(),
             hip_x_cmd: 0.0,
             legs: [
-                Leg { stance: true, t: 0.0, plant: Vec2::ZERO },
-                Leg { stance: false, t: 0.0, plant: Vec2::ZERO },
+                Leg {
+                    stance: true,
+                    t: 0.0,
+                    plant: Vec2::ZERO,
+                },
+                Leg {
+                    stance: false,
+                    t: 0.0,
+                    plant: Vec2::ZERO,
+                },
             ],
             started: false,
             lead_i: 0.0,
@@ -252,16 +260,22 @@ impl Step for KinematicWalkCtrl {
         ControlOut {
             pose: Pose {
                 hip: hip_pos,
-                left_foot: FootPose { pos: targets[0], stance: stances[0] },
-                right_foot: FootPose { pos: targets[1], stance: stances[1] },
+                left_foot: FootPose {
+                    pos: targets[0],
+                    stance: stances[0],
+                },
+                right_foot: FootPose {
+                    pos: targets[1],
+                    stance: stances[1],
+                },
                 facing,
                 upper_angle: 0.0, // the couple owns uprightness; no leg lean
                 stance_split: false,
             },
             hip_vel: Vec2::new(vx_out, 0.0),
             plan: targets,
-            jump_impulse: 0.0, // loop 2 lifts via the legs against the weld, never a hip impulse
-            torso_accel: Vec2::ZERO,
+            // loop 2 lifts via the legs against the weld, never a body impulse.
+            impulse: None,
             mode: LocoMode::Walking,
             debug: None,
         }

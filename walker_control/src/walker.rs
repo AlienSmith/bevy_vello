@@ -34,7 +34,7 @@ use walker_math::LowerBodyConfig;
 
 use crate::actuate::{ActuatorConfig, LegLive};
 use crate::control::{
-    Command, ControlConfig, ControlOut, Controller, LocoMode, LocoState, StandingCtrl,
+    Command, ControlConfig, ControlOut, Controller, Impulse, LocoMode, LocoState, StandingCtrl,
 };
 use crate::emit::{drive_legs, LegHandles};
 use crate::observe::{Fiction, ObserveConfig, Observer};
@@ -324,26 +324,6 @@ pub fn control_stage(w: &mut Walker) {
 /// It also records the IK knees it aims at, computed from the same live bone
 /// lengths the joint commands use — so `tP40`/`tP41` are a byproduct of the
 /// real actuation, not a second derivation that could disagree with it.
-/// Which impulse channel the active controller owns this tick.
-///
-/// The planned hip velocity (`hip_vel`, the plan→physics channel) and the torso
-/// acceleration (`torso_accel`, the servo/launch channel) both push the same
-/// body DOF, so exactly one may be applied per tick. That choice follows the
-/// **active controller** — otherwise one controller's channel bleeds into
-/// another mode:
-///
-/// - `Walking` (`WalkingCtrl`) owns the plan-velocity impulse: the pose-score
-///   walk drives the body through `hip_vel`, so the torso servo is suppressed;
-/// - every other controller (`SimpleJumpCtrl`'s launch drive, `BoostStartCtrl`,
-///   `StandingCtrl`, …) owns the `torso_accel` channel.
-///
-/// Returns `true` when the plan-velocity (`hip_vel`) channel is the active one
-/// (and therefore the `torso_accel` channel must be suppressed this tick).
-#[inline]
-fn walk_vel_channel(mode: LocoMode) -> bool {
-    mode == LocoMode::Walking
-}
-
 pub fn actuate_stage(
     w: &mut Walker,
     character: Entity,
@@ -427,141 +407,76 @@ pub fn actuate_stage(
     // real speed-tracking fix needs the stance foot to anchor in the world
     // (delivery), not a bigger force here — see `plans/actuator-frame-
     // divergence.md` and `plans/stance-delivery-is-the-brake.md`.
-    // --- Planned hip velocity via a FORCE (impulse), plan → physics ---
-    // `ControlOut::hip_vel` is the controller's planned root velocity. It is
-    // delivered with the *impulse* primitive (`CharacterPivotImpulseEvent` →
-    // `ExternalForce::Impulse`: mass-scaled and consumed once), NEVER with the
-    // `queue_connect_particle_velocity` overwrite. That interface sets the
-    // velocity independently of the positional solve, so any competing
-    // constraint (a moving strut/tread target, or a stair riser) turns it into
-    // an energy pump — the "chopper".
+    // --- Body impulse: the controller says, verbatim, what to push ---
+    // The producing controller already chose ONE channel and wrapped it in
+    // [`Impulse`] on [`ControlOut::impulse`], so there is no mode/config
+    // arbitration here — just deliver what it asked for. The request is a real
+    // **impulse** (`CharacterPivotImpulseEvent` → `add_connect_external_force`),
+    // NOT a `queue_connect_particle_velocity` overwrite: the solver scales it by
+    // each particle's inverse mass (`Δpos = J·inv_mass·dt`, then `v = Δpos/dt`),
+    // so a heavy torso moves less than a light limb and no energy is conjured.
+    // It is consumed once, so it can never accumulate.
     //
-    // An impulse that targets the velocity error is mass-consistent:
-    //   Δv = v_plan − v_now, and `pos += J·inv_mass·dt`, so J = Δv / inv_mass
-    // (the same J = Δv/inv_mass contract the jump launch uses). Constraints
-    // project the position afterwards, so a planted foot absorbs its share
-    // instead of being force-fed energy.
-    //
-    // `out.hip_vel` is a full 2-D plan vector (speed-controlled toward the picked
-    // pose target), so the same impulse drives BOTH axes: horizontal always, and
-    // vertical when the plan commands a climb (`v_plan.y != 0`).
-    //
-    // The walk plan-velocity and the torso-accel push the SAME body DOF, so one
-    // must be chosen per tick. The channel follows the ACTIVE controller
-    // (`out.mode`) — see [`walk_vel_channel`]. The pose-score walk (`Walking`)
-    // always uses the plan velocity; every other controller (notably
-    // `SimpleJumpCtrl`'s launch drive, whose `torso_accel.y` is its only vertical
-    // authority) uses `torso_accel`. This keeps one impulse from fighting another.
-    let plan_vel_channel = walk_vel_channel(out.mode);
-    if plan_vel_channel && out.hip_vel.length_squared() > 0.0 {
-        let v_plan = out.hip_vel;
-        let mut seen: Vec<Entity> = Vec::with_capacity(8);
-        for leg in [left, right] {
-            // Body only — waist, hip, knee (`parts[0..3]`). The foot
-            // (`parts[3]`) stays a ground contact and is dragged by the leg
-            // constraints; forcing its velocity makes it skate.
-            for part in leg.parts.iter().take(3) {
-                let part = *part;
-                if seen.contains(&part) {
-                    continue;
-                }
-                seen.push(part);
-                if let Ok(p) = p_q.get(part) {
-                    let inv_mass = p.particle.inv_mass;
-                    if inv_mass <= 0.0 {
-                        continue;
-                    }
-                    // Match the plan on x always; on y only when the plan
-                    // commands a climb, so the flat gait's y stays with
-                    // gravity/contacts (bit-identical to the horizontal drive).
-                    let mut dv = Vec2::new(v_plan.x - p.particle.velocity.x, 0.0);
-                    if v_plan.y != 0.0 {
-                        dv.y = v_plan.y - p.particle.velocity.y;
-                    }
-                    if dv.length_squared() != 0.0 {
-                        world.queue_character_external_force(&CharacterPivotImpulseEvent {
-                            character_entity: character,
-                            joint_entity: part,
-                            impulse: dv / inv_mass,
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    // Torso-accel is the fallback channel for the walk (when the plan-velocity
-    // channel is off) AND the only channel for every non-walk controller — the
-    // jump launch's vertical drive goes through here.
-    if !plan_vel_channel && out.torso_accel.length_squared() > 0.0 {
+    // The two legs SHARE their spine particles (hip = `left.particles[1]` =
+    // `right.particles[1]`, waist likewise), so every per-particle pass dedupes
+    // by entity: applying an impulse twice to a shared particle doubles it and
+    // torques the torso (measured 126 px apex for a 60 px target).
+    if let Some(impulse) = out.impulse {
         let dt = w.observer.fiction.dt.max(0.0);
-        if dt > 0.0 {
-            let mut seen: Vec<Entity> = Vec::with_capacity(8);
-            for leg in [left, right] {
-                for part in leg.parts {
-                    if seen.contains(&part) {
-                        continue;
+        let mut seen: Vec<Entity> = Vec::with_capacity(8);
+        let mut push = |part: Entity, world: &mut VelloConstraintWorld| {
+            if seen.contains(&part) {
+                return;
+            }
+            seen.push(part);
+            let Ok(p) = p_q.get(part) else { return };
+            let inv_mass = p.particle.inv_mass;
+            if inv_mass <= 0.0 {
+                return;
+            }
+            let dv = match impulse {
+                // Plan velocity: match x always; y only when a climb is
+                // commanded, so the flat gait's y stays with gravity/contacts.
+                Impulse::PlanVel(v) => {
+                    let mut dv = Vec2::new(v.x - p.particle.velocity.x, 0.0);
+                    if v.y != 0.0 {
+                        dv.y = v.y - p.particle.velocity.y;
                     }
-                    seen.push(part);
-                    if let Ok(p) = p_q.get(part) {
-                        let inv_mass = p.particle.inv_mass;
-                        if inv_mass <= 0.0 {
-                            continue;
-                        }
-                        let impulse = out.torso_accel * dt / inv_mass;
-                        world.queue_character_external_force(&CharacterPivotImpulseEvent {
-                            character_entity: character,
-                            joint_entity: part,
-                            impulse,
-                        });
+                    dv
+                }
+                // Torso acceleration: one tick of Δv = α·dt.
+                Impulse::TorsoAccel(a) => a * dt,
+                // One-shot launch speed (vertical).
+                Impulse::Launch(dv_y) => Vec2::new(0.0, dv_y),
+            };
+            if dv.length_squared() == 0.0 {
+                return;
+            }
+            world.queue_character_external_force(&CharacterPivotImpulseEvent {
+                character_entity: character,
+                joint_entity: part,
+                impulse: dv / inv_mass,
+            });
+        };
+        match impulse {
+            // Plan velocity drives the BODY only (waist, hip, knee —
+            // `parts[0..3]`): the foot is a ground contact, dragged by the leg
+            // constraints; forcing its velocity makes it skate.
+            Impulse::PlanVel(_) => {
+                for leg in [left, right] {
+                    for part in leg.parts.iter().take(3) {
+                        push(*part, world);
                     }
                 }
             }
-        }
-    }
-
-    // --- Jump launch: put the hop on the BODY, once ---
-    // `JumpCtrl` asks for this on exactly one tick (`jump_impulse` is a target
-    // Δv in px/s). The legs cannot launch the hop themselves (only ~5.5 px of
-    // extension left at standing), so it is applied to the BODY as a physics
-    // impulse on every particle of both leg assemblies (hip, knee, foot) — not
-    // `P3` alone, which would leave the floor-pinned feet to eat it in one
-    // frame.
-    //
-    // This is a real **impulse** (`CharacterPivotImpulseEvent` →
-    // `add_connect_external_force`), NOT a velocity overwrite. The solver scales
-    // it by each particle's inverse mass (`Δpos = J·inv_mass·dt`, then
-    // `v = Δpos/dt`), so a heavy torso is moved less than a light limb and no
-    // energy is conjured. To get a target Δv per particle we solve
-    // `J = Δv / inv_mass` from the live inverse mass. Idempotent: the solver
-    // consumes and removes the impulse at the next step, so it never accumulates.
-    if out.jump_impulse != 0.0 {
-        // The two legs SHARE their spine particles (hip = `left.particles[1]` =
-        // `right.particles[1]`, waist likewise), so iterating both part lists
-        // would apply the impulse to those shared particles twice: the apex
-        // doubles (measured 126 px for a 60 px target) and the uneven per-part
-        // velocities torque the torso into a lean, which then trips the fall
-        // gate mid-flight. Dedupe by entity so every body particle gets the
-        // target Δv exactly once.
-        let mut seen: Vec<Entity> = Vec::with_capacity(8);
-        for leg in [left, right] {
-            for part in leg.parts {
-                if seen.contains(&part) {
-                    continue;
-                }
-                seen.push(part);
-                if let Ok(p) = p_q.get(part) {
-                    let inv_mass = p.particle.inv_mass;
-                    if inv_mass <= 0.0 {
-                        continue;
+            // Torso accel and launch act on every particle of both assemblies
+            // (hip, knee, foot): a pure translation, so the planted feet do not
+            // eat the push in one frame.
+            Impulse::TorsoAccel(_) | Impulse::Launch(_) => {
+                for leg in [left, right] {
+                    for part in leg.parts {
+                        push(part, world);
                     }
-                    // Δv = J·inv_mass·dt / dt ⇒ J = Δv / inv_mass.
-                    let impulse = Vec2::new(0.0, out.jump_impulse) / inv_mass;
-                    world.queue_character_external_force(&CharacterPivotImpulseEvent {
-                        character_entity: character,
-                        joint_entity: part,
-                        impulse,
-                    });
                 }
             }
         }
@@ -586,6 +501,7 @@ pub fn live_leg(handles: &LegHandles, p_q: &Query<&VelloParticle>) -> LegLive {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::control::Step;
     use crate::observe::FootState;
     use glam::Vec2;
     use walker_math::LowerBodyConfig;
@@ -771,30 +687,37 @@ mod tests {
     }
 
     #[test]
-    fn each_controller_owns_its_own_impulse_channel() {
-        // The plan-velocity channel belongs to the pose-score walk, and ONLY to
-        // it: the walk drives the body through `hip_vel`.
+    fn each_controller_requests_its_own_impulse_variant() {
+        // The impulse is now carried on `ControlOut::impulse` and chosen by the
+        // producing controller, so `actuate_stage` applies exactly what it is
+        // told — no mode/config arbitration. These asserts pin the variant each
+        // controller emits so the "jumper vs walk impulse fight" cannot regress:
+        let cfg = ControlConfig::default();
+        let low = LowerBodyConfig::default();
+        let f = standing_fiction();
+
+        // The pose-score walk drives the body through PlanVel.
+        let mut walk = crate::control::WalkingCtrl::new(&low);
+        let o = walk.step(&Command::walk(120.0), &f, &cfg, 1.0 / 90.0, 1.0);
         assert!(
-            walk_vel_channel(LocoMode::Walking),
-            "the gait drives the plan velocity"
+            matches!(o.impulse, Some(Impulse::PlanVel(_))),
+            "the gait must request PlanVel, got {:?}",
+            o.impulse
         );
-        // SimpleJumpCtrl (the jump used during walking) must keep its launch
-        // drive: its `torso_accel.y` is the ONLY vertical authority it has, so it
-        // must never be routed onto the walk plan-velocity channel. This is the
-        // "jumper vs walk impulse fight" regression.
-        for mode in [
-            LocoMode::SimpleJump,
-            LocoMode::BoostStart,
-            LocoMode::Standing,
-            LocoMode::Jump,
-            LocoMode::Jumping,
-        ] {
-            assert!(
-                !walk_vel_channel(mode),
-                "{mode:?} must own the torso-accel channel (launch drive), not \
-                 the walk plan velocity"
-            );
-        }
+
+        // SimpleJumpCtrl's launch drive is a TorsoAccel, never PlanVel — even
+        // though the walk uses PlanVel. That separation is the whole fix.
+        let mut jump = crate::control::SimpleJumpCtrl::new(&low);
+        let o = jump.step(&Command::jump_vertical(120.0), &f, &cfg, 1.0 / 90.0, 1.0);
+        assert!(
+            !matches!(o.impulse, Some(Impulse::PlanVel(_))),
+            "the jump must never take the walk plan-velocity channel"
+        );
+
+        // Standing commands no body impulse at all.
+        let mut stand = crate::control::StandingCtrl::new(&low);
+        let o = stand.step(&Command::default(), &f, &cfg, 1.0 / 90.0, 1.0);
+        assert_eq!(o.impulse, None, "a hold applies no impulse");
     }
 
     #[test]

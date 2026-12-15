@@ -247,8 +247,7 @@ impl Step for SimpleJumpCtrl {
             },
             // Horizontal gait authority off; only the vertical launch drive.
             hip_vel: Vec2::ZERO,
-            jump_impulse: 0.0,
-            torso_accel: Vec2::new(0.0, alpha_y),
+            impulse: super::output::Impulse::torso_accel(Vec2::new(0.0, alpha_y)),
             plan: feet,
             mode: LocoMode::SimpleJump,
             debug: None,
@@ -402,17 +401,20 @@ mod tests {
             Vec2::new(120.0, 0.0),
         );
         let first = c.step(&Command::jump_vertical(120.0), &grounded, &cfg, DT, 1.0);
+        let first_y = match first.impulse {
+            Some(super::super::Impulse::TorsoAccel(v)) => v.y,
+            other => panic!("the torso must be driven upward at launch, got {other:?}"),
+        };
         assert!(
-            first.torso_accel.y < 0.0,
-            "the torso must be driven upward at launch, got {}",
-            first.torso_accel.y
+            first_y < 0.0,
+            "the torso must be driven upward at launch, got {first_y}"
         );
         let mut last = first;
         for _ in 0..20 {
             last = c.step(&Command::jump_vertical(120.0), &grounded, &cfg, DT, 1.0);
         }
         assert_eq!(
-            last.torso_accel.y, 0.0,
+            last.impulse, None,
             "the launch drive stops after jump_torso_ts"
         );
     }

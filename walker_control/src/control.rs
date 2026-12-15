@@ -50,7 +50,7 @@ pub use config::ControlConfig;
 pub use hop::{HopCtrl, HopPhase};
 pub use jump_gait::SimpleJumpCtrl;
 pub use machine::{Controller, LocoState};
-pub use output::ControlOut;
+pub use output::{ControlOut, Impulse};
 pub use standing::StandingCtrl;
 pub use step::{hold_pose, Step};
 pub use walk::WalkingCtrl;

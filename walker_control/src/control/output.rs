@@ -30,11 +30,69 @@ use super::command::LocoMode;
 /// Loop-3's pendulum model still needs a torso length, but that lives in
 /// [`walker_math::LowerBodyConfig::torso_len`] — a balance-law parameter, not
 /// an actuation target.
+/// The **body impulse** a controller asks [`crate::walk`]'s actuator
+/// (`actuate_stage`) to apply this tick.
+///
+/// The controllers differ in what they want to push and in what units, so the
+/// request is a small enum rather than a fixed set of optional vectors. A
+/// controller that drives the body through its pose/legs only — or is simply
+/// holding — emits [`None`](ControlOut::impulse) and no impulse is applied.
+/// Exactly one variant is delivered per tick, chosen by the *producing
+/// controller*, so `actuate_stage` needs no mode/config heuristics to arbitrate
+/// between competing channels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Impulse {
+    /// **Planned hip velocity** (px/s): servo every body particle toward this
+    /// velocity, `J = (v_plan − v_now)/inv_mass`. x is always matched; y only
+    /// when `v_plan.y != 0` (so a flat gait's vertical stays with gravity and
+    /// contacts). The pose-score walk's channel.
+    PlanVel(Vec2),
+    /// **Torso acceleration** (px/s²): applied as a per-tick impulse to every
+    /// body particle, `J = α·dt/inv_mass` — a pure translation so the upright
+    /// couple sees no error. The velocity-servo / launch channel (`SimpleJumpCtrl`).
+    TorsoAccel(Vec2),
+    /// **One-shot vertical launch speed** (Δv in px/s; vello y-down, so a jump is
+    /// negative). Applied to every body particle's y once. The hop/impulse
+    /// channel (`SimpleJumpCtrl`'s power stroke, `JumpCtrl`, the residual).
+    Launch(f32),
+}
+
+impl Impulse {
+    /// `Some(TorsoAccel(v))` when `v` is nonzero, else `None`. Convenience for a
+    /// controller whose torso servo may be idle this tick.
+    #[inline]
+    pub fn torso_accel(v: Vec2) -> Option<Self> {
+        (v.length_squared() > 0.0).then_some(Self::TorsoAccel(v))
+    }
+
+    /// `Some(PlanVel(v))` when `v` is nonzero, else `None`.
+    #[inline]
+    pub fn plan_vel(v: Vec2) -> Option<Self> {
+        (v.length_squared() > 0.0).then_some(Self::PlanVel(v))
+    }
+
+    /// `Some(Launch(dv))` when `dv` is nonzero, else `None`.
+    #[inline]
+    pub fn launch(dv: f32) -> Option<Self> {
+        (dv != 0.0).then_some(Self::Launch(dv))
+    }
+
+    /// The launch speed this `Impulse` carries, or `0.0` for other variants.
+    #[inline]
+    pub fn launch_speed(self) -> f32 {
+        match self {
+            Self::Launch(dv) => dv,
+            _ => 0.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ControlOut {
     /// Exactly what actuate consumes this tick.
     pub pose: Pose,
-    /// Root velocity target (telemetry + prediction).
+    /// Root velocity target (telemetry + prediction). This is the controller's
+    /// *plan*, not its impulse request — see [`Self::impulse`].
     pub hip_vel: Vec2,
     /// The **placement law's own swing target** per foot, as a Vello world
     /// point (same frame as [`Pose::left_foot`]); `NaN` outside `WalkingCtrl`.
@@ -46,22 +104,11 @@ pub struct ControlOut {
     /// law aimed wrong" from "the leg did not reach the aim", and lets the QA
     /// plot draw the aim on BOTH axes (x target + the plant's floor height).
     pub plan: [Vec2; 2],
-    /// Vertical launch impulse for this tick, px/s (`Δv_y` on the hip particle
-    /// `P3`). Zero everywhere except the single tick the jump's power stroke
-    /// releases; applied by `actuate_stage` as an idempotent velocity write,
-    /// exactly like the boost's `boost_hip_accel` on the horizontal axis.
-    pub jump_impulse: f32,
-    /// **Torso drive** for this tick, px/s² (Vello world x). Zero outside the
-    /// force-driven [`WalkingCtrl`].
-    ///
-    /// This is the simple gait's only horizontal authority. It is applied by
-    /// `actuate_stage` as a real per-tick XPBD impulse to **both** torso
-    /// particles (`P2` and `P3`) with the *same* `Δv`: `J = Δv / inv_mass`,
-    /// because the solver turns an impulse into `Δpos = J·inv_mass·dt`. The
-    /// pair is driven together, so the `Upright/P3_P2` couple sees no x error
-    /// and does not eat the drive as a lean. Bounded and grounded-gated by the
-    /// controller — ground friction is the only reaction.
-    pub torso_accel: Vec2,
+    /// The body impulse to apply this tick, if any — exactly one channel, chosen
+    /// by this controller. `None` when the controller drives the body only
+    /// through its pose/legs (standing, hold, a kinematic gait, a mid-flight
+    /// frame with no push). See [`Impulse`].
+    pub impulse: Option<Impulse>,
     /// Which controller produced this.
     pub mode: LocoMode,
     /// Walking-internals telemetry; `None` outside the gait controller.

@@ -416,8 +416,12 @@ impl Step for JumpResidual {
             // extension left at standing). Dropping it here is what left the
             // residual path with no hop at all.
             hip_vel: Vec2::ZERO,
-            jump_impulse: proposal_out.jump_impulse,
-            torso_accel: Vec2::ZERO,
+            // The residual commands a pose, but the launch impulse belongs to
+            // the EXPERT: forward whatever the expert asked for this tick.
+            impulse: match proposal_out.impulse {
+                Some(crate::control::Impulse::Launch(dv)) => crate::control::Impulse::launch(dv),
+                _ => None,
+            },
             plan: [Vec2::new(f32::NAN, f32::NAN); 2],
             mode: LocoMode::Jumping,
             debug: None,

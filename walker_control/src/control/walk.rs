@@ -541,8 +541,7 @@ impl Step for WalkingCtrl {
             // climb the vector points up the stairs instead of straight into the
             // riser.
             hip_vel: plan_v,
-            jump_impulse: 0.0,
-            torso_accel: Vec2::new(alpha_x, alpha_y),
+            impulse: super::output::Impulse::plan_vel(plan_v),
             plan,
             mode: LocoMode::Walking,
             debug: None,
@@ -958,7 +957,7 @@ mod tests {
                 DT,
                 1.0,
             );
-            if o.torso_accel.y.abs() > 1e-3 {
+            if matches!(o.impulse, Some(super::super::Impulse::PlanVel(v)) if v.y.abs() > 1e-3) {
                 saw_vertical = true;
                 break;
             }

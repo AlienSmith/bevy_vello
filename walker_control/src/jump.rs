@@ -439,8 +439,7 @@ impl Step for JumpCtrl {
             // No horizontal intent: the hip_vel target is zero so telemetry
             // reads the stroke as in-place.
             hip_vel: Vec2::ZERO,
-            jump_impulse,
-            torso_accel: Vec2::ZERO,
+            impulse: crate::control::Impulse::launch(jump_impulse),
             plan: [Vec2::new(f32::NAN, f32::NAN); 2],
             mode: LocoMode::Jumping,
             debug: None,

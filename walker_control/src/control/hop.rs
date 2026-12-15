@@ -481,8 +481,7 @@ impl Step for HopCtrl {
             },
             // No horizontal intent: an in-place hop.
             hip_vel: Vec2::ZERO,
-            jump_impulse,
-            torso_accel: Vec2::ZERO,
+            impulse: super::output::Impulse::launch(jump_impulse),
             plan: [Vec2::new(f32::NAN, f32::NAN); 2],
             mode: LocoMode::Jump,
             debug: None,
@@ -743,7 +742,8 @@ mod tests {
         let outs = run_hop(&mut c, &cfg, lower.jump_apex, 80);
         let fired: Vec<f32> = outs
             .iter()
-            .map(|o| o.jump_impulse)
+            .filter_map(|o| o.impulse)
+            .map(|i| i.launch_speed())
             .filter(|v| *v != 0.0)
             .collect();
         assert_eq!(
@@ -769,7 +769,7 @@ mod tests {
         let mut c = HopCtrl::new(&lower);
         let outs = run_hop(&mut c, &cfg, lower.jump_apex, 80);
         assert!(
-            outs.iter().all(|o| o.jump_impulse == 0.0),
+            outs.iter().all(|o| o.impulse.is_none()),
             "a negative knob must fire no impulse"
         );
     }
@@ -786,7 +786,8 @@ mod tests {
         let outs = run_hop(&mut c, &cfg, lower.jump_apex, 80);
         let impulse = outs
             .iter()
-            .map(|o| o.jump_impulse)
+            .filter_map(|o| o.impulse)
+            .map(|i| i.launch_speed())
             .find(|v| *v != 0.0)
             .expect("the stroke never fired the impulse");
         let full = (2.0 * lower.gravity * lower.jump_apex).sqrt();

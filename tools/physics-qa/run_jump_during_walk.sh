@@ -48,7 +48,7 @@ DEFAULTS=(
   "WIN_HIDDEN=1"
   "STEP_HEIGHT=60.0"
   "JUMP_APEX=200.0"
-  "MAP=flat"
+  "MAP=fbm"
 )
 
 echo "== jump-during-walk: tag=$TAG script=${SCRIPT:-plans/jump_during_walk_script.json}"
