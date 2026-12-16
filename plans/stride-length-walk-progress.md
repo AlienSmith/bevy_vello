@@ -11,6 +11,24 @@ next nose (`+40`), sometimes mid-tread (`+20`). That is the one-stair /
 two-stair alternation, and no value of `T` fixes it: `33.6` is not a multiple
 of `40`.
 
+## The model, in one paragraph
+
+The gait is **stride-planned in both cases**; what differs is *where the stride
+length comes from*, decided from the two ends of the same problem:
+
+- **No strict foot-placement rule** (flat, ramp, FBM) — the ground accepts a foot
+  anywhere, so the stride is derived from `velocity × time`. There is nothing to
+  fit, so `v · T` is already the honest answer.
+- **A strict foot-placement rule** (stairs) — the ground dictates where a foot may
+  go, so the stride is read off the terrain (`nose_spacing`) and the velocity is
+  not consulted at all.
+
+In **both** cases the time spent reaching the target is *not* strictly
+controlled. The swing ends when the foot arrives at its plant, the clock only
+paces the drive (ease rate, drive velocity) and times out an unreachable plan.
+The patterns stay clean because the character is *driven* toward a well-formed
+pose rather than released on a schedule.
+
 ## Result
 
 `MAP=slope_stairs`, before → after:
