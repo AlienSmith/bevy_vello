@@ -121,6 +121,91 @@ unused-import warnings cleared.
 
 Tests: **216** `walker_control`, **28** `walker_terrain`, **11** `walker_qa`.
 
+## Descent: the up-then-down hill
+
+`MAP=slope_stairs` is now a **hill**: the same slope-matched flight up, then its
+horizontal mirror about the crest, so one run tests both directions.
+`walker_terrain::UpDownStairsHeightMap` defines the descent as a genuine
+reflection, `height(2·crest − x)`, rather than building a second flight with a
+negative rise — that makes the symmetry exact by construction and puts each
+descending riser on the *left* edge of its tread automatically.
+
+Measured over the whole hill (`v = 120`, tread 40, rise 15, 12 steps each way):
+
+| | per-plant dx | per-plant dy |
+|---|---|---|
+| ascent | `40, 40, 40, 40, 40, 40, 40, 40, 40, 40` | `−15` every step |
+| descent | `40, 40, 40, 40, 40, 40` | `+15` every step |
+
+**Zero shin penetration**, double support 15.1 % (better than the ascent-only
+27.3 %, because the descent's swings have `dy` *helping* rather than competing).
+Foot plans match the terrain to within 0.3 px on the way down and 0.4 px on the
+way up.
+
+### The swing arc on a descent (found after the first hill run)
+
+The stride law got the descent's *plants* right, but the live foot lost its arc:
+it dragged along or **below** its own chord. This is a shaping bug, not a
+planning one, and it is invisible in the plant table above.
+
+`VERT_LEAD = 0.6` completes the swing's vertical ease at 60 % of the swing. That
+is an **upward** device: on a climb, the foot must be on the upper tread *before*
+its x reaches the riser face, or the ground clamp has to lift it a whole riser in
+one tick (the "kick"). On a descent the landing is *lower*, so finishing the
+height early pulls the foot **down** toward the lower tread while the lift bell
+pulls it **up**. The two cancel and the arc goes flat.
+
+Measured deviation from each swing's own chord (`+` = above the chord), one
+representative swing each way:
+
+| `u` | ascent cmd | ascent live | descent cmd | descent live |
+|---|---|---|---|---|
+| 0.37 | +23.0 | +12.5 | **+0.1** | **−3.4** |
+| 0.50 | +21.7 | +16.1 | +4.8 | −2.9 |
+| 0.63 | +14.6 | +15.0 | +8.6 | −0.4 |
+| 0.79 | +5.7 | +9.1 | **−1.4** | +1.1 |
+
+The descent commanded only 8.6 px of bulge against the ascent's 23.6 px, and the
+live foot sagged 3.4 px *below* a straight line — a drag, not a step.
+
+**Fix.** The lead is now gated on the direction of travel
+([`vertical_ease_u()`](../walker_control/src/control/walk.rs)): it applies only
+when the landing is more than `CLIMB_EPS = 1 px` above the lift-off foot. There
+is no riser face to clear on the way down.
+
+After the fix, with **every plant unchanged** (dx `80`, dy `−30` up / `+30`
+down, shin penetration `0.0`):
+
+| | ascent cmd | ascent live | descent cmd | descent live |
+|---|---|---|---|---|
+| peak bulge | +23.6 (same) | +16.1 (same) | **+8.6 → +19.8** | **+1.1 → +10.2** |
+| below-chord dip | none | none | **−3.4 → none** | |
+
+The ascent is bit-identical; the descent recovers an arc of the same shape as
+the climb. Flat is untouched (the gate is inert when `start_y == y_p`), and the
+fbm and stairs runs were re-measured against a stashed baseline: fbm
+`v = 110.1, DS 5.8 %`, stairs `DS 42.3 % → 40.3 %` (pre-existing, not caused
+here).
+
+### The one artefact: a single stride across the crest
+
+The dx sequence contains one `8` then one `112`:
+
+```
+... 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, [8], [112], 40, 40, ...
+                        ascent                    crest        descent
+```
+
+`8` is the short step onto the crest tread; `112` is the step OFF it. That 112
+is not a lunge — it is `8 + 64 + 40`: the foot plans at the crest, the body
+travels ~64 px while both feet are in double support, and the next plant is one
+tread beyond. It happens once per hill, at the single place where the profile
+changes direction and there is no nose within one tread of the pin.
+
+It is the same "no nose within a tread" case as the approach and exit of a
+flight, and the same fix applies (a penalty rather than `∞` for mid-tread when
+no nose is reachable).
+
 ## Open
 
 - Every stair plant sits at `tread + 0.25` — a constant `+10 px` phase offset.

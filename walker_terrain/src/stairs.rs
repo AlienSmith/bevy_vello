@@ -214,6 +214,165 @@ impl HeightMapSource for StairsHeightMap {
     }
 }
 
+/// A flight **up and then back down** — a ramp-shaped hill made of steps, i.e.
+/// the up-flight horizontally mirrored about its top tread.
+///
+/// # Why this exists
+///
+/// Climbing and descending are not the same problem. Ascending, the foot must be
+/// lifted over a riser; descending, the foot is stepping *off* an edge into open
+/// air, and the hazard is the opposite one — the swing can overshoot the lower
+/// tread and the shin can catch the lip behind it. A one-way flight can only ever
+/// test the first case, so this source adds the mirror image and lets the gait
+/// walk over the crest and down.
+///
+/// # Geometry
+///
+/// ```text
+///         crest
+///          ___
+///        _|   |_
+///      _|       |_
+///    _|           |_
+/// ```
+///
+/// The ascent is [`StairsHeightMap`] unchanged. The descent repeats the same
+/// tread/rise but with the step index running *down*, and its riser sits on the
+/// **left** edge of each tread instead of the right — the horizontal mirror. Both
+/// halves are `tread_w` wide and `count` steps long, so the whole hill spans
+/// `2 · tread_w · count` and its top tread is a single tread wide (the two halves
+/// share the crest column only in height, not in x).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UpDownStairsHeightMap {
+    /// World x of the first riser (the toe of the ascent).
+    pub x0: f32,
+    /// Ground line the toe sits on (y-down).
+    pub base_y: f32,
+    /// Tread depth — the run of one step, px.
+    pub tread_w: f32,
+    /// Riser height of one step, px.
+    pub rise: f32,
+    /// Number of steps in EACH half.
+    pub count: u32,
+}
+
+impl UpDownStairsHeightMap {
+    pub fn new(x0: f32, base_y: f32, tread_w: f32, rise: f32, count: u32) -> Self {
+        Self {
+            x0,
+            base_y,
+            tread_w,
+            rise,
+            count: count.max(1),
+        }
+    }
+
+    /// Width of one half, px.
+    pub fn half_run(&self) -> f32 {
+        self.tread_w * self.count as f32
+    }
+
+    /// World x of the crest (the far edge of the ascent = near edge of the
+    /// descent).
+    pub fn crest_x(&self) -> f32 {
+        self.x0 + self.half_run()
+    }
+
+    /// Far edge of the descent.
+    pub fn x1(&self) -> f32 {
+        self.x0 + 2.0 * self.half_run()
+    }
+
+    /// Surface y of the crest tread (y-down; the highest point).
+    ///
+    /// The ascent's last tread and the descent's first tread are both at this
+    /// height, so the crest is one flat tread `tread_w` wide rather than a point.
+    pub fn top_y(&self) -> f32 {
+        self.base_y - self.rise * self.count.saturating_sub(1) as f32
+    }
+
+    /// Ascending half, exactly the one-way flight.
+    pub fn up(&self) -> StairsHeightMap {
+        StairsHeightMap::new(self.x0, self.base_y, self.tread_w, self.rise, self.count)
+    }
+
+    /// Mirror `x` about the crest: the descent is `height(2·crest − x)`.
+    ///
+    /// Defining the descent as a genuine reflection — rather than building a
+    /// second one-way flight with a negative rise — makes the hill exactly
+    /// symmetric by construction, and puts each descending riser on the **left**
+    /// edge of its tread automatically.
+    fn mirror_x(&self, x: f32) -> f32 {
+        2.0 * self.crest_x() - x
+    }
+}
+
+impl HeightMapSource for UpDownStairsHeightMap {
+    fn domain(&self) -> (f32, f32) {
+        (self.x0, self.x1())
+    }
+
+    fn height(&self, x: f32) -> f32 {
+        if x <= self.crest_x() {
+            self.up().height(x)
+        } else {
+            self.up().height(self.mirror_x(x))
+        }
+    }
+
+    fn sample_step(&self) -> f32 {
+        (self.tread_w.abs() * 0.5).max(1.0)
+    }
+
+    /// The exact hill: the ascent's stair profile, then its reflection.
+    ///
+    /// Emitted as one increasing-x list so the packer sees a single closed band.
+    /// The two halves meet at `crest_x` at the same height, so the join is a plain
+    /// tread edge — no special case is needed for it. The reflection reverses the
+    /// ascent's points and flips each `x` about the crest, which is why it is
+    /// walked from the top back down to the toe.
+    fn profile(&self) -> Option<Vec<[f32; 2]>> {
+        if self.count == 0 || self.tread_w.abs() <= f32::EPSILON {
+            return None;
+        }
+        let mut points = Vec::with_capacity(4 * self.count as usize);
+        // Ascent: tread k spans [x0 + k·t, x0 + (k+1)·t] at y = base - k·r.
+        for k in 0..self.count {
+            let x = self.x0 + self.tread_w * k as f32;
+            let y = self.base_y - self.rise * k as f32;
+            points.push([x, y]);
+            points.push([x + self.tread_w, y]);
+        }
+        // Descent: reflect the ascent's points about the crest. Walking the
+        // ascent BACKWARDS and mirroring each x yields increasing x on the way
+        // down, which is the order the packer needs.
+        let ascent: Vec<[f32; 2]> = points.clone();
+        for p in ascent.iter().rev() {
+            let x = self.mirror_x(p[0]);
+            // Skip the crest point itself: it is the ascent's last point and is
+            // already in the list, so emitting it again would create a duplicate
+            // sample and a zero-width segment.
+            if (x - self.crest_x()).abs() < 1e-6 {
+                continue;
+            }
+            points.push([x, p[1]]);
+        }
+        Some(points)
+    }
+
+    fn describe(&self) -> String {
+        format!(
+            "updown(x={:.1}..{:.1},crest={:.1},tread={:.1},rise={:.1},n={})",
+            self.x0,
+            self.x1(),
+            self.crest_x(),
+            self.tread_w,
+            self.rise,
+            self.count
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,6 +411,82 @@ mod tests {
         assert_eq!(s.rise, 20.0);
         // 4 steps of 40 × 20: top tread is 3 risers up.
         assert_eq!(s.top_y(), 312.0 - 3.0 * 20.0);
+    }
+
+    /// The hill goes up and then back down, and the descent is the ascent
+    /// mirrored about the crest.
+    #[test]
+    fn the_updown_hill_rises_then_falls_symmetrically() {
+        let h = UpDownStairsHeightMap::new(460.0, 312.0, 40.0, 15.0, 12);
+        assert_eq!(h.half_run(), 480.0);
+        assert_eq!(h.crest_x(), 940.0);
+        assert_eq!(h.x1(), 1420.0);
+        assert_eq!(h.top_y(), 312.0 - 15.0 * 11.0);
+
+        // Toe on the floor, crest at the top, far end back on the floor.
+        assert_eq!(h.height(460.0), 312.0);
+        assert_eq!(h.height(939.9), 312.0 - 15.0 * 11.0);
+        assert_eq!(h.height(1419.9), 312.0);
+
+        // Every tread on the way UP is one rise higher than the last.
+        for k in 0..12 {
+            let x = 460.0 + 40.0 * k as f32 + 1.0;
+            assert!(
+                (h.height(x) - (312.0 - 15.0 * k as f32)).abs() < 1e-4,
+                "ascent tread {k} at x={x}: {}",
+                h.height(x)
+            );
+        }
+        // ...and every tread on the way DOWN is one rise LOWER than the last.
+        // Descending tread `j` spans `[crest + (j-1)·t, crest + j·t]` and sits
+        // `j-1` rises below the crest, because the crest tread itself is the
+        // ascent's last tread (j = 1 is level with it).
+        for j in 1..=12 {
+            let x = 940.0 + 40.0 * (j - 1) as f32 + 1.0;
+            let want = 312.0 - 15.0 * (11 - (j - 1)) as f32;
+            assert!(
+                (h.height(x) - want).abs() < 1e-4,
+                "descent tread {j} at x={x}: {} want {want}",
+                h.height(x)
+            );
+        }
+
+        // Symmetry: the hill is its own mirror about `crest_x`.
+        for k in 0..40 {
+            let dx = 4.0 * k as f32 + 0.5;
+            let a = h.height(h.crest_x() - dx);
+            let b = h.height(h.crest_x() + dx);
+            assert!((a - b).abs() < 1e-4, "not symmetric at +-{dx}: {a} vs {b}");
+        }
+    }
+
+    /// The descent's risers fall on the LEFT edge of each tread (the mirror),
+    /// and the whole hill packs into one band with square steps.
+    #[test]
+    fn the_updown_hill_packs_into_one_mirrored_band() {
+        let h = UpDownStairsHeightMap::new(460.0, 312.0, 40.0, 15.0, 12);
+        let policy = PackPolicy {
+            step: 0.0,
+            blob_w: (h.x1() - h.x0).abs() + 1.0,
+            seam_overlap: 0,
+            half_t: 12.0,
+            max_slope: f32::INFINITY,
+            max_quads: 256,
+            top_style: crate::TopStyle::Sharp,
+        };
+        let blobs = pack(&h, &policy).expect("the hill packs");
+        assert_eq!(blobs.blobs.len(), 1);
+        let blob = &blobs.blobs[0];
+        assert_eq!(blob.x0, h.x0);
+        assert_eq!(blob.x1, h.x1());
+
+        // 11 risers rising + 11 falling = 22 vertical segments.
+        let risers = blob
+            .top
+            .windows(2)
+            .filter(|w| (w[1][0] - w[0][0]).abs() < 1e-6 && (w[1][1] - w[0][1]).abs() > 1e-3)
+            .count();
+        assert_eq!(risers, 2 * (h.count as usize - 1), "risers: {risers}");
     }
 
     #[test]

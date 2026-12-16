@@ -184,18 +184,30 @@ impl SlopeStairs {
 }
 
 impl TerrainProvider for SlopeStairs {
-    type Source = walker_terrain::StairsHeightMap;
+    type Source = walker_terrain::UpDownStairsHeightMap;
 
-    /// The derived staircase profile, toe on the floor at `x0`.
+    /// The flight **up and then back down**: the derived staircase, then its
+    /// horizontal mirror about the crest.
+    ///
+    /// Walking down is a different problem from walking up — the foot steps off
+    /// an edge into open air instead of being lifted over a riser, so the hazard
+    /// is overshoot rather than collision. Having both in one map lets a single
+    /// run test the ascent and the descent with the same stride law.
     fn height_map(&self) -> Self::Source {
-        SlopeMatchedStairs::new(
+        let s = SlopeMatchedStairs::new(
             self.x0,
             FOOT_SURFACE_Y,
             self.tread_w,
             self.slope,
             self.count,
+        );
+        walker_terrain::UpDownStairsHeightMap::new(
+            self.x0,
+            FOOT_SURFACE_Y,
+            s.tread_w,
+            s.rise(),
+            self.count,
         )
-        .stairs()
     }
 
     /// One band over the whole flight, taken from the source's authored profile.
@@ -292,21 +304,43 @@ mod tests {
         );
     }
 
+    /// The map is now an up-then-down hill, so it packs into two bands (the
+    /// ascent and the mirrored descent) and carries twice the risers.
     #[test]
-    fn the_flight_packs_into_one_band_with_square_steps() {
+    fn the_flight_packs_into_square_steps_up_and_down() {
         let s = SlopeStairs::default();
         let blobs = walker_terrain::pack(&s.height_map(), &s.policy()).expect("the flight packs");
-        assert_eq!(blobs.blobs.len(), 1, "the flight must be one band");
-        let blob = &blobs.blobs[0];
-        assert_eq!(blob.x0, s.x0);
-        assert_eq!(blob.x1, s.x1());
+        assert_eq!(blobs.blobs.len(), 2, "ascent and descent are two bands");
+        assert_eq!(blobs.blobs[0].x0, s.x0);
+        assert_eq!(
+            blobs.blobs.last().map(|b| b.x1),
+            Some(x1_of_hill(&s)),
+            "the hill must reach its mirrored far edge"
+        );
 
-        let risers = blob
-            .top
-            .windows(2)
-            .filter(|w| (w[1][0] - w[0][0]).abs() < 1e-6 && (w[1][1] - w[0][1]).abs() > 1e-3)
-            .count();
-        assert_eq!(risers, s.count as usize - 1, "one vertical riser per step");
+        // 11 risers rising + 11 falling.
+        let risers: usize = blobs
+            .blobs
+            .iter()
+            .map(|b| {
+                b.top
+                    .windows(2)
+                    .filter(|w| {
+                        (w[1][0] - w[0][0]).abs() < 1e-6 && (w[1][1] - w[0][1]).abs() > 1e-3
+                    })
+                    .count()
+            })
+            .sum();
+        assert_eq!(
+            risers,
+            2 * (s.count as usize - 1),
+            "one vertical riser per step, each way"
+        );
+    }
+
+    /// Far edge of the whole hill: `x0 + 2 · tread · count`.
+    fn x1_of_hill(s: &SlopeStairs) -> f32 {
+        s.x0 + 2.0 * s.tread_w * s.count as f32
     }
 
     /// The slope-matched step must be inside the swing's `v·T` path budget at

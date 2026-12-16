@@ -34,6 +34,31 @@ const MIN_SWING_TS: f32 = 0.12;
 /// of the swing and holds it. Inert on flat (`start_y == y_p`).
 const VERT_LEAD: f32 = 0.6;
 
+/// How far the landing must be ABOVE the lift-off foot (smaller y in this
+/// y-down frame) before the swing counts as a CLIMB and the vertical ease earns
+/// its [`VERT_LEAD`]. Below this the arc is flat or descending: there is no
+/// riser face to clear, so completing the height early would only flatten the
+/// step (see the descent measurement in the swing block).
+const CLIMB_EPS: f32 = 1.0;
+
+/// The vertical-ease parameter for swing progress `u ∈ [0, 1]`.
+///
+/// A climb runs the ease AHEAD of the clock ([`VERT_LEAD`]) so the foot is on
+/// the upper tread before its x reaches the riser face. A descent must NOT:
+/// running it early drags the foot down toward the lower tread while the lift
+/// bell pulls it up, and the two cancel — measured on the up-then-down hill, the
+/// descent's commanded arc bulged only 8.6 px against the ascent's 23.6 px and
+/// the live foot sagged 3.4 px BELOW its own chord. Gating on direction restores
+/// a 19.8 px bulge with every plant still exactly one tread.
+fn vertical_ease_u(u: f32, start_y: f32, plant_y: Option<f32>) -> f32 {
+    let climbing = plant_y.is_some_and(|y_p| y_p < start_y - CLIMB_EPS);
+    if climbing {
+        (u / VERT_LEAD).min(1.0)
+    } else {
+        u
+    }
+}
+
 /// Minimum |hip − commanded swing foot| chord as a fraction of `depth`, px.
 ///
 /// The foot-height cap keeps the boot from being commanded above the pelvis, and
@@ -859,14 +884,26 @@ impl Step for WalkingCtrl {
                 // hip advances, which made the foot step backwards mid-swing.
                 let e = smootherstep01(u);
                 let foot_x = self.swing_from_x + (self.swing_aim_x - self.swing_from_x) * e;
-                // Vertical ease with a LEAD: `y` must reach the landing tread
-                // BEFORE `x` reaches the riser, otherwise the foot crosses the
-                // face while still at the lower tread and the ground clamp below
-                // has to lift it a full riser in one tick (the kick). Finishing
-                // the height at 60 % of the swing does that while keeping the
-                // same smooth profile and the same endpoint. On flat `start_y ==
-                // y_p`, so the lead changes nothing.
-                let e_y = smootherstep01((u / VERT_LEAD).min(1.0));
+                // Vertical ease with a LEAD, but ONLY when the swing CLIMBS:
+                // `y` must reach the landing tread BEFORE `x` reaches the riser,
+                // otherwise the foot crosses the face while still at the lower
+                // tread and the ground clamp below has to lift it a full riser in
+                // one tick (the kick). Finishing the height at 60 % of the swing
+                // does that while keeping the same smooth profile and the same
+                // endpoint. On flat `start_y == y_p`, so the lead changes nothing.
+                //
+                // On a DESCENT the lead is actively wrong. A lead is an
+                // *upward* device: it completes the height early so the foot is
+                // already on the higher tread. Going down, "early" means pulling
+                // the foot DOWN toward the lower tread while the lift bell pulls
+                // it UP — the two cancel, and the arc goes flat. Measured on the
+                // up-then-down hill (descent swing, deviation above its chord):
+                // commanded +8.6 px of bulge vs +23.6 px on the ascent, and the
+                // live foot SAGGING 3.4 px BELOW the chord mid-swing — a drag,
+                // not a step. So the lead is gated on the direction of travel:
+                // there is no face to clear on the way down.
+                let start_y = fiction.feet[i].pos.y;
+                let e_y = smootherstep01(vertical_ease_u(u, start_y, plant_y));
                 // `sin²` bell for the lift: zero slope at u=0 and u=1, unlike
                 // `sin`, which leaves/arrives with `π·step_height` of vertical
                 // speed. Measured with `sin`, the target dropped ~230 px/s into
@@ -891,7 +928,6 @@ impl Step for WalkingCtrl {
                     // so only the part of the ease that sits below the hip may be
                     // spent on the bell.
                     Some(y_p) => {
-                        let start_y = fiction.feet[i].pos.y;
                         let eased = start_y + (y_p - start_y) * e_y;
                         (eased - room_to_hip).max(0.0)
                     }
@@ -921,7 +957,6 @@ impl Step for WalkingCtrl {
                     // the next tread before its x arrives. The margin fades to
                     // zero at touchdown (`∝ sin²(πu)`) so it can still land.
                     Some(y_p) => {
-                        let start_y = fiction.feet[i].pos.y;
                         let mut y = start_y + (y_p - start_y) * e_y - lift;
                         // The vertical ease runs AHEAD of the hip (see
                         // `VERT_LEAD`), so on a tall riser the foot can reach the
@@ -1405,6 +1440,25 @@ mod tests {
             foot.y,
             expected_y
         );
+    }
+
+    #[test]
+    fn the_vertical_ease_leads_a_climb_and_not_a_descent() {
+        // Climb (tread 30 px above the foot, y-down): the ease must run AHEAD
+        // of the clock, so the foot is on the upper tread before its x reaches
+        // the face. At u = 0.6 it has already finished.
+        let climb = vertical_ease_u(0.6, 300.0, Some(270.0));
+        assert!(climb >= 1.0 - 1e-6, "climb ease at u=0.6: {climb}");
+        // Descent: no face to clear, so the ease rides the clock exactly.
+        let descent = vertical_ease_u(0.6, 270.0, Some(300.0));
+        assert!((descent - 0.6).abs() < 1e-6, "descent ease: {descent}");
+        // Flat / untraced: same as descent (the lead would change nothing on
+        // flat because `start_y == y_p`, but the ease is documented by u).
+        assert!((vertical_ease_u(0.6, 300.0, Some(300.0)) - 0.6).abs() < 1e-6);
+        assert!((vertical_ease_u(0.6, 300.0, None) - 0.6).abs() < 1e-6);
+        // Endpoints are untouched either way.
+        assert!((vertical_ease_u(0.0, 300.0, Some(270.0))).abs() < 1e-6);
+        assert!((vertical_ease_u(1.0, 300.0, Some(270.0)) - 1.0).abs() < 1e-6);
     }
 
     #[test]
