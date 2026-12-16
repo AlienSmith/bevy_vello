@@ -482,6 +482,100 @@ impl TerrainGrid {
         }
     }
 
+    /// The typical distance between consecutive **noses** (protruding columns)
+    /// in this window, px — the staircase's tread, as measured rather than
+    /// assumed.
+    ///
+    /// # Why the gait needs this
+    ///
+    /// The swing clock `T` sets how far the body advances in one swing
+    /// (`v·T`), and the tread sets how far it *should* advance to put the next
+    /// foot on a nose. Those two must agree, or the plants and the noses drift
+    /// apart: the foot lands `nose + δ`, `δ` accumulates every swing, and the
+    /// gait ends up alternating "take two treads, then one" (measured on a 40 px
+    /// tread with `v·T = 33.6`: `L own stride 60 px = 1.5 treads`).
+    ///
+    /// So the controller asks the terrain for its tread and derives
+    /// `T = tread / v` instead of being handed a `T` and hoping a staircase
+    /// exists whose tread happens to match it. That inverts the dependency the
+    /// whole stairs discussion is about: the swing time fits the stairs, not the
+    /// stairs the swing time.
+    ///
+    /// # Definition
+    ///
+    /// Returns the **median** gap between consecutive `Protruding` columns whose
+    /// height differs by more than `threshold` — i.e. real riser noses, not two
+    /// adjacent columns of the same tread that both happen to protrude. The
+    /// median is used because a window can straddle a corner at either end and
+    /// yield one short "gap"; the middle value ignores those edges.
+    ///
+    /// `None` when the window shows fewer than two distinct noses: with no
+    /// repeatable spacing there is nothing to fit, and the caller must keep its
+    /// configured swing time (flat ground, the ramp, FBM, and the very first step
+    /// of a flight all take that path).
+    pub fn nose_spacing(&self, threshold: f32) -> Option<f32> {
+        let mut noses: Vec<(f32, f32)> = Vec::new(); // (x, y)
+        for i in 0..GRID_TRACES {
+            let k = self.trace_index(i);
+            if self.plant_class(k, threshold) != PlantClass::Protruding {
+                continue;
+            }
+            let Some(y) = self.surface(k) else { continue };
+            // Keep one entry per tread: a second column of the same tread is the
+            // same nose, not a new one.
+            if let Some(&(_, ly)) = noses.last() {
+                if (y - ly).abs() <= threshold {
+                    continue;
+                }
+            }
+            noses.push((Self::column_x(k), y));
+        }
+        if noses.len() < 2 {
+            return None;
+        }
+        let mut gaps: Vec<f32> = noses
+            .windows(2)
+            .map(|w| (w[1].0 - w[0].0).abs())
+            .filter(|g| *g > 0.0)
+            .collect();
+        if gaps.is_empty() {
+            return None;
+        }
+        gaps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        Some(gaps[gaps.len() / 2])
+    }
+
+    /// Whether **any** measured column in the window shows a step — i.e. the
+    /// profile is discontinuous somewhere we can see.
+    ///
+    /// This is the gate for the corner rule. On stairs the rule should be
+    /// absolute (never stand under a riser, stand on the nose); on flat, ramp and
+    /// FBM terrain it should be *completely* inert, not merely out-voted. Asking
+    /// "is there a step at all?" is exactly that test, and it costs one pass over
+    /// the window instead of relying on a penalty that happens to cancel.
+    ///
+    /// Returns `false` when the window is not fully measured: a partial window is
+    /// not evidence that a step exists, and the ordinary plant law is always safe
+    /// on unknown ground. Use [`plant_class`](Self::plant_class) for the per-column
+    /// verdict.
+    ///
+    /// # Why this keeps the rule inert on continuous terrain
+    ///
+    /// `Neutral` everywhere ⇒ this is `false`, so no candidate is ever penalised
+    /// and the chosen column is bit-identical to the pre-corner law. The columns
+    /// that read `Protruding` are exactly the riser noses, which is where the
+    /// shin has open air around the foot; the columns that read `Blocked` are the
+    /// tread cells whose window reaches the next riser, which is the geometry that
+    /// rakes the shin through the steps.
+    pub fn has_steps(&self, threshold: f32) -> bool {
+        // The window is anchored at `trace_index(0)`, NOT at column 0 — walking
+        // `0..GRID_TRACES` would query columns far behind the window, all of which
+        // read `None`/`Neutral` and quietly report "no steps anywhere".
+        (0..GRID_TRACES)
+            .map(|i| self.plant_class(self.trace_index(i), threshold))
+            .any(|c| c != PlantClass::Neutral)
+    }
+
     /// The highest (smallest y) surface among solid traces in `[lo_x, hi_x]` —
     /// the clearance reference for a swing arc.
     pub fn max_ground_between(&self, lo_x: f32, hi_x: f32) -> Option<f32> {
@@ -863,6 +957,8 @@ mod tests {
         // The last columns under the next riser are blocked by it.
         assert_eq!(g.plant_class(10, TH), PlantClass::Blocked);
         assert_eq!(g.plant_class(6, TH), PlantClass::Blocked);
+        // Stairs: the window does show steps, so the corner rule is armed.
+        assert!(g.has_steps(TH), "a staircase must arm the corner rule");
 
         // Continuous ground is Neutral EVERYWHERE — the rule must be inert.
         let mut flat = TerrainGrid::new(0.0);
@@ -873,6 +969,10 @@ mod tests {
         assert!(
             (0..GRID_TRACES as i32).all(|k| flat.plant_class(k, TH) == PlantClass::Neutral),
             "flat ground must be neutral everywhere"
+        );
+        assert!(
+            !flat.has_steps(TH),
+            "flat ground must NOT arm the corner rule"
         );
 
         // A ramp changes only `slope·window` (≈3.8 px over 20 px here) — far under
@@ -886,8 +986,54 @@ mod tests {
             (0..GRID_TRACES as i32).all(|k| ramp.plant_class(k, TH) == PlantClass::Neutral),
             "a ramp must be neutral everywhere"
         );
+        assert!(!ramp.has_steps(TH), "a ramp must NOT arm the corner rule");
     }
 
+    /// `nose_spacing` reports the tread of a staircase, and nothing on continuous
+    /// ground — which is the whole reason the swing clock can trust it.
+    #[test]
+    fn nose_spacing_reads_the_tread_and_is_absent_on_continuous_ground() {
+        let s = GRID_SPACING;
+        const TH: f32 = 10.0;
+        // Stairs: tread 40 (4 cells), rise 15 — the slope-matched flight.
+        let mut g = TerrainGrid::new(0.0);
+        for i in 0..GRID_TRACES {
+            let x = TerrainGrid::column_x(g.trace_index(i));
+            let step = if x <= 0.0 {
+                0.0
+            } else {
+                ((x - 1e-3) / (4.0 * s)).floor() + 1.0
+            };
+            g.sample(x, Some(312.0 - 15.0 * step));
+        }
+        assert_eq!(
+            g.nose_spacing(TH),
+            Some(40.0),
+            "the measured tread must be one 40 px step"
+        );
+
+        // Flat and ramp have no repeated noses, so there is nothing to fit and
+        // the configured swing clock must stand.
+        let mut flat = TerrainGrid::new(0.0);
+        let mut ramp = TerrainGrid::new(0.0);
+        for i in 0..GRID_TRACES {
+            let x = TerrainGrid::column_x(flat.trace_index(i));
+            flat.sample(x, Some(312.0));
+            ramp.sample(x, Some(312.0 - 0.375 * x));
+        }
+        assert_eq!(flat.nose_spacing(TH), None);
+        assert_eq!(ramp.nose_spacing(TH), None);
+
+        // A single step is one nose, not a repeatable tread.
+        let mut one = TerrainGrid::new(0.0);
+        for i in 0..GRID_TRACES {
+            let x = TerrainGrid::column_x(one.trace_index(i));
+            one.sample(x, Some(if x > 100.0 { 297.0 } else { 312.0 }));
+        }
+        assert_eq!(one.nose_spacing(TH), None);
+    }
+
+    #[test]
     fn max_ground_between_returns_the_highest_surface_in_the_span() {
         let mut g = TerrainGrid::new(0.0);
         for i in 0..GRID_TRACES {

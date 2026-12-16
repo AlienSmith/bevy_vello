@@ -98,6 +98,77 @@ impl PoseScorer for FeetReach {
     }
 }
 
+/// The **stride-length law**: the imagined step must be one stride, measured on
+/// the ground between the stance foot and the imagined plant.
+///
+/// # Why this replaces a velocity law on terrain
+///
+/// [`HipVelocityDivergence`] asks "will the hip be where the velocity says it will
+/// be *when the swing clock expires*". That makes the step a function of `v · T`:
+/// with `v = 120` and `T = 0.28` the allowed step is `33.6 px`, so on a `40 px`
+/// tread the plant is a *rounding of 33.6* onto the 10 px lattice — sometimes
+/// `+20` (mid-tread), sometimes `+40` (the next nose). That is why the gait
+/// alternates between one-stair and two-stair steps, and no amount of tuning `T`
+/// fixes it: `33.6` is not a multiple of `40`.
+///
+/// A stride law removes the clock from the *plan*. The step is a length, so the
+/// scorer can ask the only question that matters on stairs: **is this plant one
+/// tread ahead?** The clock is then a derived quantity — how fast the foot must
+/// travel to reach that plant before the body outruns it — not an input.
+///
+/// # The cost
+///
+/// ```text
+/// error = (ahead − stride) / stride
+/// cost  = error²
+/// ```
+///
+/// where `ahead = |plant.x − pin.x|` on the ground and `stride` is one tread
+/// (measured) or one commanded stride (fallback). `error` is *relative*, so the
+/// same formula reads sensibly for a `40 px` stair tread and a `67 px` flat
+/// stride.
+///
+/// It deliberately does **not** read `t`: ignoring time is the point. Turning the
+/// current state into the target pose is no longer scored, only whether the
+/// target pose is the right *distance* away.
+#[derive(Debug, Clone, Copy)]
+pub struct StrideLength {
+    /// The step length this gait is trying to take, px — one tread on stairs, one
+    /// commanded stride otherwise.
+    pub stride: f32,
+    /// World x of the planted (stance) foot. The step is measured FROM here,
+    /// because a stride is a distance between two plants.
+    pub pin_x: f32,
+    /// `+1` / `−1`. The step must be ahead of the pin in this direction; a plant
+    /// behind it is rejected.
+    pub travel_sign: f32,
+}
+
+impl PoseScorer for StrideLength {
+    fn score(&self, _now: PoseState, _t: f32, end: PoseState) -> f32 {
+        // The imagined plant: the foot of the swing leg in `end`. `pose_score`
+        // puts the candidate plant in both feet slots together with the pin, so
+        // take the one that is not the pin.
+        let plant_x = {
+            let a = end.feet[0].x;
+            let b = end.feet[1].x;
+            if (a - self.pin_x).abs() >= (b - self.pin_x).abs() {
+                a
+            } else {
+                b
+            }
+        };
+        let s = if self.travel_sign < 0.0 { -1.0 } else { 1.0 };
+        let ahead = (plant_x - self.pin_x) * s;
+        if ahead <= 0.0 {
+            return f32::INFINITY;
+        }
+        let stride = self.stride.max(crate::terrain_grid::GRID_SPACING);
+        let err = (ahead - stride) / stride;
+        err * err
+    }
+}
+
 /// Stored selector for the active scoring rule(s).
 ///
 /// `Copy` and allocation-free, so a controller can hold one without generics
@@ -110,6 +181,8 @@ pub enum Scorer {
     HipVelocityDivergence,
     /// The over-extension reject.
     FeetReach(FeetReach),
+    /// The stride-length law — time-free; see [`StrideLength`].
+    StrideLength(StrideLength),
 }
 
 impl PoseScorer for Scorer {
@@ -117,6 +190,7 @@ impl PoseScorer for Scorer {
         match self {
             Self::HipVelocityDivergence => HipVelocityDivergence.score(now, t, end),
             Self::FeetReach(r) => r.score(now, t, end),
+            Self::StrideLength(r) => r.score(now, t, end),
         }
     }
 }
@@ -187,6 +261,50 @@ mod tests {
             ..state(0.0, 0.0)
         };
         assert!(reach.score(now, 0.1, outside).is_infinite());
+    }
+
+    /// The stride law: zero cost exactly when the plant is one stride from the
+    /// pin, independent of `t`, and `∞` behind the pin.
+    #[test]
+    fn the_stride_law_measures_the_step_and_ignores_time() {
+        let mut end = state(0.0, 0.0);
+        end.feet = [Vec2::new(300.0, 0.0), Vec2::new(260.0, 0.0)]; // plant 300, pin 260
+        let law = StrideLength {
+            stride: 40.0,
+            pin_x: 260.0,
+            travel_sign: 1.0,
+        };
+
+        // One tread ahead: perfect, at ANY `t` — time is not an input.
+        assert_eq!(law.score(state(280.0, 120.0), 0.0, end), 0.0);
+        assert_eq!(law.score(state(280.0, 120.0), 0.28, end), 0.0);
+        assert_eq!(law.score(state(280.0, 120.0), 5.0, end), 0.0);
+
+        // A mid-tread plant (20 px) is a HALF stride: (20-40)/40 = -0.5 => 0.25.
+        let mut half = end;
+        half.feet = [Vec2::new(280.0, 0.0), Vec2::new(260.0, 0.0)];
+        assert!((law.score(state(0.0, 0.0), 0.0, half) - 0.25).abs() < 1e-6);
+
+        // Two treads (80 px) is equally wrong: (80-40)/40 = 1.0 => 1.0.
+        let mut two = end;
+        two.feet = [Vec2::new(340.0, 0.0), Vec2::new(260.0, 0.0)];
+        assert!((law.score(state(0.0, 0.0), 0.0, two) - 1.0).abs() < 1e-6);
+
+        // Behind the pin is not a plant.
+        let mut behind = end;
+        behind.feet = [Vec2::new(220.0, 0.0), Vec2::new(260.0, 0.0)];
+        assert!(law.score(state(0.0, 0.0), 0.0, behind).is_infinite());
+
+        // Backward travel mirrors.
+        let back = StrideLength {
+            stride: 40.0,
+            pin_x: 260.0,
+            travel_sign: -1.0,
+        };
+        let mut bwd = end;
+        bwd.feet = [Vec2::new(220.0, 0.0), Vec2::new(260.0, 0.0)];
+        assert_eq!(back.score(state(0.0, 0.0), 0.0, bwd), 0.0);
+        assert!(back.score(state(0.0, 0.0), 0.0, end).is_infinite());
     }
 
     #[test]

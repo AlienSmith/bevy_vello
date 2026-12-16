@@ -54,6 +54,41 @@ const MIN_SWING_CHORD_FRAC: f32 = 0.55;
 /// subtracted on top). Flat never trips it (measured: 0 ticks); terrain does.
 const FOOT_ABOVE_HIP_MAX: f32 = 6.0;
 
+/// How far past its deadline a swing may run while waiting for the physical foot
+/// to converge, as a multiple of `swing_ts_eff`.
+///
+/// The swing clock is a *schedule*, not a fact: on stairs the body moves ~15 %
+/// slower than commanded, so a rigid `T` ends the swing while the foot is still
+/// short of its plant. This lets the swing over-run until the foot actually
+/// arrives (see [`WalkingCtrl::swing_ready_to_land`]). The cap keeps a bad plan
+/// from stalling the gait forever — at `1.6` a nominal `0.28 s` swing may run to
+/// `0.45 s`.
+const SWING_OVERDRAFT_MAX: f32 = 1.6;
+
+/// The physical foot must be within this distance of its planned plant (in x)
+/// before the swing may land, px.
+///
+/// # Stride length IS the plan
+///
+/// The scorer builds its target as `plant = 2·hip_land − pin`: the swing foot
+/// travels **twice** the distance the hip does, so that after the step the hip
+/// sits exactly midway between the two feet. That relationship, not a clock, is
+/// what defines how far a step goes — which means the foot must actually ARRIVE
+/// at that plant, not merely approach it.
+///
+/// A loose tolerance (a full grid column, `10 px`) therefore shortens every
+/// stride by up to 10 px: the swing lands, the pin latches short, and the next
+/// plant is built off the short pin. Measured on flat with a 10 px tolerance:
+/// `67.3 → 59.4 px per step`, a 12 % loss. So the tolerance is a fraction of a
+/// cell — tight enough that arriving means arriving, loose enough that the
+/// servo's own jitter (measured ~1–2 px) cannot deadlock the swing.
+const LAND_X_TOLERANCE: f32 = 0.35 * crate::terrain_grid::GRID_SPACING;
+
+/// And within this vertical distance of the planned tread, px. The foot particle
+/// naturally hovers a few px above the surface, so the band must exceed that
+/// hover (measured 3–7 px) without accepting a foot still a riser above.
+const LAND_Y_TOLERANCE: f32 = 8.0;
+
 /// How far the chosen plant may sit from this tick's predicted midpoint plant
 /// before the aim is treated as a terrain-grid gap artifact instead of a plan.
 ///
@@ -228,6 +263,96 @@ impl WalkingCtrl {
         t_reach.clamp(MIN_SWING_TS, self.swing_ts)
     }
 
+    /// Swing duration that makes the body advance **one tread** per swing, or
+    /// `None` when the terrain shows no repeatable tread.
+    ///
+    /// # The law
+    ///
+    /// A swing advances the body by `v · T` (path speed × swing time). To put the
+    /// next foot on the next nose, that advance must equal the tread:
+    ///
+    /// ```text
+    /// T = tread / v
+    /// ```
+    ///
+    /// With a tread of `40 px` at `v = 120 px/s` that is `T = 0.333 s`; on flat
+    /// ground a stride of `67 px` would ask for `0.56 s`, which is why the law is
+    /// gated on a *measured* tread and never applied there.
+    ///
+    /// # Why this is a correction, not a preference
+    ///
+    /// Measured on the 40 px flight with a fixed `T = 0.28` (`v·T = 33.6 px`), the
+    /// per-plant advance was `30.7 px` and each leg's own stride `60 px` — i.e.
+    /// **1.5 treads per swing**. A half tread cannot be split between two legs,
+    /// so the gait alternates "two treads, then one": the foot lands `nose + δ`,
+    /// `δ` accumulates, and when it reaches a tread the leg skips one. That is the
+    /// pattern this law removes — not by tuning the staircase, but by letting the
+    /// swing clock read the staircase it is walking on.
+    ///
+    /// # Bounds
+    ///
+    /// The duration is the law's own `tread / v` — it is NOT clamped to the
+    /// configured `swing_ts`, because that value is only a default for terrain
+    /// with no tread to read. Capping it there would make the law fire only when
+    /// the staircase happened to be short enough to fit a constant, which is the
+    /// original "staircase must fit the swing time" coupling in disguise.
+    ///
+    /// The real bound is physical: the step must still be within the leg's
+    /// half-stride, `0.5 · v · T · SWING_STRIDE_SAFE <= max_dx`. A tread that
+    /// fails that is simply too long for the leg at this speed, so `None` is
+    /// returned and the caller keeps the reach-budgeted clock.
+    /// Has the swing achieved the pose it was scored against?
+    ///
+    /// # The clock is an estimate, not a deadline
+    ///
+    /// The controller scores a pose and then drives the body at it. `swing_ts` is
+    /// only the *estimate* used to size that drive — the velocity it divides by,
+    /// the ease it parameterises. It was never a fact about how long a step takes:
+    /// the physics decides that, and on stairs it takes longer than the estimate
+    /// says (measured body speed 102 px/s against a 120 px/s command).
+    ///
+    /// So the swing ends when the **pose is reached**, not when the clock runs out:
+    ///
+    /// - the physical foot is within [`LAND_X_TOLERANCE`] of the planned plant, and
+    /// - within [`LAND_Y_TOLERANCE`] of the planned tread.
+    ///
+    /// Earlier or later than the estimate are both fine. That is the point: better
+    /// control of the trajectory, and the clock degrades to a guide.
+    ///
+    /// # The safety valve
+    ///
+    /// A plan that cannot be achieved must not stall the gait forever, so a
+    /// timeout at [`SWING_OVERDRAFT_MAX`] × the estimate lands the swing wherever
+    /// the foot is. It is a safety net for a bad plan, not the normal path.
+    ///
+    /// `None` plan (no aim scored): there is no pose to achieve, so the estimate
+    /// stands alone, exactly as before.
+    fn swing_pose_reached(&self, fiction: &Fiction, timer: f32) -> bool {
+        if !self.swing_has_aim {
+            return timer >= self.swing_ts_eff;
+        }
+        // Safety valve: never wait on an unreachable plan indefinitely.
+        if timer >= self.swing_ts_eff * SWING_OVERDRAFT_MAX {
+            return true;
+        }
+        let foot = fiction.feet[self.swing_leg].pos;
+        (foot.x - self.swing_aim_x).abs() <= LAND_X_TOLERANCE
+            && (foot.y - self.swing_aim_y).abs() <= LAND_Y_TOLERANCE
+    }
+
+    fn tread_swing_ts(&self, v_cmd: f32, max_dx: f32, tread: f32) -> Option<f32> {
+        let v = v_cmd.abs();
+        if v < 1.0 || !tread.is_finite() || tread <= 0.0 {
+            return None;
+        }
+        let t = tread / v;
+        // Half the advance must fit the leg.
+        if 0.5 * tread * SWING_STRIDE_SAFE > max_dx {
+            return None;
+        }
+        Some(t.max(MIN_SWING_TS))
+    }
+
     /// Travel sign from the command, falling back to facing.
     fn travel_sign(cmd: &Command, facing: f32) -> f32 {
         let vx = cmd.vx();
@@ -327,6 +452,29 @@ impl Step for WalkingCtrl {
                     // would ask for a half-stride the leg cannot span, so the
                     // duration is shortened until `v_cmd·T/2` fits `max_dx`.
                     self.swing_ts_eff = self.swing_ts_for(v_cmd, max_dx);
+                    // TERRAIN-FIRST CLOCK: if the ground in view has a repeatable
+                    // tread, the swing lasts exactly long enough for the body to
+                    // advance one tread (`T = tread / v`). This is what keeps the
+                    // plants on the noses; see [`Self::tread_swing_ts`]. On flat,
+                    // ramp and FBM there is no tread measured, so the configured
+                    // clock above stands unchanged.
+                    if let Some(tread) = fiction
+                        .terrain
+                        .nose_spacing(pose_score::CORNER_STEP_THRESHOLD)
+                    {
+                        // Fitted to the COMMANDED speed, deliberately. The
+                        // landing prediction in `pose_score` is
+                        // `2·(hip + v_cmd·T) − pin`, so the clock has to be the
+                        // inverse of that same `v` or the two disagree and the
+                        // plant is scored against a hip position the stride never
+                        // delivers. (Fitting the measured `v_hip` instead was
+                        // tried and measurably worse: per-plant 33.8 → 35.8 px,
+                        // shin-inside-solid 0 → 25 ticks. The terrain's speed loss
+                        // is real, but it belongs in the prediction, not here.)
+                        if let Some(t) = self.tread_swing_ts(v_cmd, max_dx, tread) {
+                            self.swing_ts_eff = t;
+                        }
+                    }
                     // Lift-off stride budget, projected on the ground. There is
                     // no chosen plant yet, so the height law's `low_y` at this
                     // instant is the lower of the two STANCE pins (both feet are
@@ -376,40 +524,71 @@ impl Step for WalkingCtrl {
                         // the shin out of the steps. Inert on flat/ramp, which
                         // classify `Neutral` everywhere.
                         prefer_corners: true,
+                        // STRIDE-LENGTH LAW — used whenever the terrain has a
+                        // measurable tread. The step is then a LENGTH from the pin,
+                        // so a stair step is exactly one stair and `T` never sizes
+                        // it.
+                        //
+                        // Continuous ground keeps the time law, and that is a
+                        // measured decision, not a shortcut. Forcing a stride
+                        // target with `dx` as the fallback regressed every metric
+                        // there (flat step 66.9 → 71.4 px; stair double support
+                        // 16.6 % → 39.5 %) because open ground has no discrete
+                        // plant to aim at — `v·T` is already the honest stride
+                        // there, and the velocity law is what keeps it tracking.
+                        // Where the geometry IS discrete, the length law is
+                        // dramatically better: every step exactly 40 px, 0 px shin
+                        // penetration.
+                        //
+                        // Time-based scoring is retained for reactive recovery (a
+                        // hit must find a support step NOW, not a stride ahead).
+                        stride_len: fiction
+                            .terrain
+                            .nose_spacing(pose_score::CORNER_STEP_THRESHOLD),
                     };
-                    // The corner preference is used ONLY when a real corner is
-                    // available. A stair corner is often further ahead than the
-                    // flat column the velocity law would choose, so demanding one
-                    // unconditionally could leave the gait with no liftoff at all
-                    // — it would freeze in double support waiting for a corner it
-                    // can never accept. So:
+                    // Score once. On discontinuous terrain the scorer now
+                    // INVALIDATES the wrong places outright (`Blocked` costs `∞`,
+                    // a mid-tread `Neutral` pays a large penalty, only a nose is
+                    // free), so the winner is already a corner when one is
+                    // reachable — no post-filter on `plant_class` is needed. On
+                    // continuous ground `has_steps` is false, nothing is
+                    // penalised, and this is bit-identical to the old law.
                     //
-                    // 1. score with corners preferred; accept it only if the
-                    //    chosen column really is `Protruding`;
-                    // 2. otherwise score normally — bit-identical to the law
-                    //    before corners existed, and what every flat, ramp and
-                    //    single-step fixture takes.
+                    // The prediction window is a GAP-ARTIFACT guard: it rejects a
+                    // column far from where `2·(hip + v·T) − pin` says the plant
+                    // should be, which happens when grid samples age out and only
+                    // a distant freshly-probed column survives.
+                    //
+                    // It is, however, itself a TIME-based test (`pred_x` contains
+                    // `v·T`), so it must not veto a stride-length plan — the whole
+                    // point of the stride law is that the plant is one *length*
+                    // ahead, which need not be where `v·T` lands. With `v = 120`,
+                    // `T = 0.28` and `stride = 80` the two differ by ~23 px, i.e.
+                    // the window rejected every legitimate stride plant and the
+                    // gait never lifted a foot (7 tests: "never observed a swing
+                    // tick").
+                    //
+                    // So the window is widened to accept anything a stride plan
+                    // could produce, and the gap guard is kept at its original
+                    // strictness only when there is no stride target.
                     let ideal_x = 2.0 * pred_x - pin_x;
-                    let within =
-                        |a: &pose_score::PoseScore| (a.x - ideal_x).abs() <= AIM_MAX_PRED_ERR;
-                    let corner = pose_score::choose(&fiction.terrain, &base)
+                    let window = match base.stride_len {
+                        Some(s) => AIM_MAX_PRED_ERR + s,
+                        None => AIM_MAX_PRED_ERR,
+                    };
+                    let within = |a: &pose_score::PoseScore| (a.x - ideal_x).abs() <= window;
+                    let aim = pose_score::choose(&fiction.terrain, &base)
                         .filter(&within)
-                        .filter(|a| {
-                            fiction
-                                .terrain
-                                .plant_class(a.column, pose_score::CORNER_STEP_THRESHOLD)
-                                == crate::terrain_grid::PlantClass::Protruding
+                        .or_else(|| {
+                            pose_score::choose(
+                                &fiction.terrain,
+                                &ScoreInput {
+                                    prefer_corners: false,
+                                    ..base
+                                },
+                            )
+                            .filter(&within)
                         });
-                    let aim = corner.or_else(|| {
-                        pose_score::choose(
-                            &fiction.terrain,
-                            &ScoreInput {
-                                prefer_corners: false,
-                                ..base
-                            },
-                        )
-                        .filter(&within)
-                    });
                     self.swing_has_aim = false;
                     if let Some(aim) = aim {
                         // Start at the foot's MEASURED offset: the actuator
@@ -458,7 +637,16 @@ impl Step for WalkingCtrl {
                 // noise floor; every swing ran 0.13–0.25 s past its clock, the
                 // torso walked past the frozen aim, and latching the dragged
                 // particle put the stance pin ~50 px behind the hip.
-                if self.timer >= self.swing_ts_eff {
+                //
+                // That is why the clock, not contact, ended the swing. But the
+                // clock is an ESTIMATE, not a deadline: `swing_pose_reached` ends
+                // the swing when the foot has actually arrived at the plant the
+                // swing was scored against, earlier or later than the estimate.
+                // The estimate only sizes the drive.
+                //
+                // The pin is still latched from the PLAN (`swing_aim_*`), never
+                // from the particle — the pose decides WHEN, never WHERE.
+                if self.swing_pose_reached(fiction, self.timer) {
                     let leg = self.swing_leg;
                     if self.swing_has_aim {
                         self.pin_x[leg] = self.swing_aim_x;
@@ -572,7 +760,13 @@ impl Step for WalkingCtrl {
         // only move FORWARD in the travel direction, which keeps the emitted
         // foot path monotone even when the measured velocity ripples.
         let v_cmd_x = dx_ground / self.swing_ts_eff.max(1e-3);
-        let need_rescore = swing;
+        // Re-score only while the swing is still on schedule. Once the clock has
+        // expired the rest of the swing is an OVERDRAFT: the plan is committed and
+        // we are merely waiting for the foot to arrive
+        // (`swing_ready_to_land`). Continuing to re-score there would let the
+        // landed plan creep forward after the body has stopped aiming for it,
+        // which is exactly the "feet ahead of the hips" drift.
+        let need_rescore = swing && self.timer < self.swing_ts_eff;
         if need_rescore {
             let v_blend_w =
                 cfg.swing_v_blend_start + (cfg.swing_v_blend_end - cfg.swing_v_blend_start) * u;
@@ -581,29 +775,51 @@ impl Step for WalkingCtrl {
             let pred_x =
                 fiction.hip.x + (fiction.v_hip.x * v_blend_w + v_cmd_x * (1.0 - v_blend_w)) * t_rem;
             let ideal_x = 2.0 * pred_x - pin_x;
-            let chosen = pose_score::choose(
-                &fiction.terrain,
-                &ScoreInput {
-                    pin_x,
-                    pin_y: self.pin_y[1 - self.swing_leg],
-                    hip_x: fiction.hip.x,
-                    hip_y: fiction.hip.y,
-                    depth,
-                    v_hip_x: fiction.v_hip.x,
-                    v_ref_x: v_cmd_x,
-                    v_blend_w,
-                    t_remaining: t_rem,
-                    max_dx,
-                    reach: self.reach,
-                    travel_sign: s,
-                    swing_ts: self.swing_ts_eff,
-                    hip_advance,
-                    prefer_corners: true,
-                },
-            )
-            // A gap artifact is a candidate far from this tick's predicted
-            // plant; hold the previous aim rather than jump to it.
-            .filter(|a| (a.x - ideal_x).abs() <= AIM_MAX_PRED_ERR);
+            let rescore = ScoreInput {
+                pin_x,
+                pin_y: self.pin_y[1 - self.swing_leg],
+                hip_x: fiction.hip.x,
+                hip_y: fiction.hip.y,
+                depth,
+                v_hip_x: fiction.v_hip.x,
+                v_ref_x: v_cmd_x,
+                v_blend_w,
+                t_remaining: t_rem,
+                max_dx,
+                reach: self.reach,
+                travel_sign: s,
+                swing_ts: self.swing_ts_eff,
+                hip_advance,
+                prefer_corners: true,
+                // Same contract as liftoff: a measured tread makes the plant a
+                // length; continuous ground keeps the time law.
+                stride_len: fiction
+                    .terrain
+                    .nose_spacing(pose_score::CORNER_STEP_THRESHOLD),
+            };
+            // Same two-pass contract as liftoff: the corner rule invalidates
+            // everything that is not a nose, so if no nose is inside the window
+            // this tick, retry without it rather than freeze the aim. A gap
+            // artifact (a candidate far from this tick's predicted plant) is
+            // rejected in both passes — hold the previous aim, do not jump.
+            // Widened exactly like liftoff: the gap guard is time-based
+            // (`pred_x` holds `v·T`) and must not veto a stride-length plan.
+            let window = match rescore.stride_len {
+                Some(s) => AIM_MAX_PRED_ERR + s,
+                None => AIM_MAX_PRED_ERR,
+            };
+            let chosen = pose_score::choose(&fiction.terrain, &rescore)
+                .filter(|a| (a.x - ideal_x).abs() <= window)
+                .or_else(|| {
+                    pose_score::choose(
+                        &fiction.terrain,
+                        &ScoreInput {
+                            prefer_corners: false,
+                            ..rescore
+                        },
+                    )
+                    .filter(|a| (a.x - ideal_x).abs() <= window)
+                });
             if let Some(aim) = chosen {
                 let forward = (aim.x - self.swing_aim_x) * s;
                 if !self.swing_has_aim || forward >= -1e-3 {
@@ -1061,14 +1277,16 @@ mod tests {
         // over-speed twin must aim further ahead.
         for _ in 0..200 {
             hip_x += 120.0 * DT;
-            o_slow = c_slow.step(
+            // Only the driven state matters for the assertion below (the aim),
+            // so the outputs are not bound.
+            c_slow.step(
                 &Command::walk(120.0),
                 &moving_fic(hip_x, a, 0.0),
                 &cfg,
                 DT,
                 1.0,
             );
-            o_fast = c_fast.step(
+            c_fast.step(
                 &Command::walk(120.0),
                 &moving_fic(hip_x, a, 400.0),
                 &cfg,
@@ -1081,6 +1299,10 @@ mod tests {
         }
         let slow = c_slow.swing_aim_x;
         let fast = c_fast.swing_aim_x;
+        // This fixture is FLAT ground: `nose_spacing` finds no tread, so
+        // `stride_len` is `None` and the time law (with its velocity blend) is
+        // still the active rule here. The blend must therefore keep working —
+        // which is exactly the behaviour that is preserved on continuous terrain.
         assert!(
             fast > slow + 0.5,
             "late swing must follow the measurement: fast {fast} vs slow {slow}"
@@ -1559,6 +1781,79 @@ mod tests {
         assert!((c.swing_ts_for(30.0, max_dx) - 0.5).abs() < 1e-6);
         // Hold / reverse-free stop keeps it too (division guard).
         assert!((c.swing_ts_for(0.0, max_dx) - 0.5).abs() < 1e-6);
+    }
+
+    /// The swing ends on the POSE, not the clock: earlier and later than the
+    /// estimate are both legal, and only an unreachable plan hits the timeout.
+    #[test]
+    fn the_swing_ends_when_the_pose_is_reached_not_when_the_clock_expires() {
+        let low = LowerBodyConfig::default();
+        let cfg = ControlConfig::default();
+        let mut c = WalkingCtrl::new(&low);
+        let mut fic = moving_fic(0.0, 0.0, 120.0);
+        c.step(&Command::walk(120.0), &fic, &cfg, DT, 1.0);
+        c.swing_ts_eff = 0.28;
+
+        // With a plan, a foot already at the plant lands BEFORE the estimate.
+        c.swing_has_aim = true;
+        c.swing_aim_x = 100.0;
+        c.swing_aim_y = 311.0;
+        c.swing_leg = 0;
+        fic.feet[0].pos = Vec2::new(100.0, 311.0);
+        assert!(
+            c.swing_pose_reached(&fic, 0.10),
+            "an achieved pose must land early"
+        );
+
+        // A foot still short of the plant keeps swinging PAST the estimate.
+        fic.feet[0].pos = Vec2::new(60.0, 311.0);
+        assert!(
+            !c.swing_pose_reached(&fic, 0.28),
+            "the estimate is a guide, not a deadline"
+        );
+        assert!(!c.swing_pose_reached(&fic, 0.30));
+
+        // ...but the safety valve still fires, so a bad plan cannot stall.
+        assert!(
+            c.swing_pose_reached(&fic, 0.28 * SWING_OVERDRAFT_MAX),
+            "an unreachable plan must time out"
+        );
+    }
+
+    /// The terrain-first clock: `T = tread / v`, gated so it never fires on a
+    /// terrain with no measurable tread and never books a lunge.
+    #[test]
+    fn the_swing_clock_fits_the_measured_tread() {
+        let c = WalkingCtrl::new(&LowerBodyConfig::default());
+        let max_dx = 55.0;
+
+        // A 40 px tread at 120 px/s ⇒ 0.333 s per swing, which is what puts the
+        // next foot on the next nose.
+        let t = c
+            .tread_swing_ts(120.0, max_dx, 40.0)
+            .expect("a 40 px tread fits");
+        assert!((t - 40.0 / 120.0).abs() < 1e-5, "T {t}");
+
+        // Direction does not matter — the law is on the path speed.
+        assert_eq!(c.tread_swing_ts(-120.0, max_dx, 40.0), Some(t));
+
+        // The law is not capped by the configured swing time: a 60 px tread needs
+        // 0.5 s and that IS the correct answer at 120 px/s.
+        let long = c
+            .tread_swing_ts(120.0, max_dx, 60.0)
+            .expect("60 px fits at 120");
+        assert!((long - 0.5).abs() < 1e-5, "T {long}");
+
+        // A tread too long for the leg's half-stride is refused outright.
+        assert_eq!(c.tread_swing_ts(120.0, max_dx, 200.0), None);
+
+        // Nothing measured / no motion ⇒ no override.
+        assert_eq!(c.tread_swing_ts(0.0, max_dx, 40.0), None);
+        assert_eq!(c.tread_swing_ts(120.0, max_dx, 0.0), None);
+        assert_eq!(c.tread_swing_ts(120.0, max_dx, f32::NAN), None);
+
+        // The floor still applies.
+        assert!(c.tread_swing_ts(120.0, max_dx, 0.5).unwrap() >= MIN_SWING_TS);
     }
 
     #[test]

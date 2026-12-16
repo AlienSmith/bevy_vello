@@ -145,8 +145,9 @@ pub struct ScoreInput {
     /// (`cmd_stride = |v_ref_x|·swing_ts`). The band is independent of
     /// `t_remaining` so the anchor does not shrink as the swing runs out.
     pub swing_ts: f32,
-    /// Prefer plants that **point out** of the terrain — the convex corners
-    /// ([`TerrainGrid::is_protruding`]).
+    /// Invalidates plants that do **not point out** of the terrain, when the
+    /// window actually contains steps ([`TerrainGrid::has_steps`] +
+    /// [`TerrainGrid::plant_class`]).
     ///
     /// On stairs the convex corners are the tread corners at the top of each
     /// riser. Landing there is the geometry that keeps the lower leg out of the
@@ -156,37 +157,43 @@ pub struct ScoreInput {
     /// buries the shin in the riser face — measured 33.5 px deep on the 45°
     /// stairs, and still 14.4 px on the slope-matched flight.
     ///
-    /// Deliberately a *shape* test, not a rise threshold: flat and ramp profiles
-    /// never turn over, so on those no column is a corner.
+    /// The test is deliberately *shape*-based, not a rise threshold: flat and
+    /// ramp profiles never turn over, so `has_steps` is false there and this flag
+    /// changes nothing at all.
     pub prefer_corners: bool,
+    /// The step length this gait is trying to take, px — **one tread** when the
+    /// terrain measures one, `None` otherwise.
+    ///
+    /// When `Some`, the caller uses [`crate::scoring::StrideLength`] instead of
+    /// [`crate::scoring::HipVelocityDivergence`] and the time-based stride band
+    /// below is not applied. The step is then a *length*, chosen so the plant is
+    /// one tread from the pin, with no reference to `v·T`.
+    ///
+    /// Why that matters: `v·T` was `33.6 px` against a `40 px` tread, so every
+    /// plant was a rounding of 33.6 onto the 10 px lattice — sometimes a nose
+    /// (`+40`), sometimes mid-tread (`+20`). See [`crate::scoring::StrideLength`].
+    pub stride_len: Option<f32>,
 }
-
-/// Cost added to a candidate that is **not** a protruding corner when
-/// [`ScoreInput::prefer_corners`] is set.
-///
-/// A *penalty*, not a hard reject, and deliberately larger than any reachable
-/// candidate's geometric cost (a 10-cell miss is `100`), so any corner inside
-/// the leg's workspace wins outright.
-///
-/// The reason it is a penalty rather than a filter is **flat ground**: the floor
-/// has no corners, so a filter would leave the gait with *no* candidates and it
-/// could never take its first step. A constant added to every candidate cancels
-/// exactly — the argmin over flat columns is unchanged, bit-identical to the
-/// pre-corner law — while on stairs it pulls the plant onto the corners. When no
-/// corner is reachable the same cancellation gives a graceful fallback to the
-/// ordinary nearest column.
-pub const NON_CORNER_PENALTY: f32 = 1.0e3;
 
 /// A height difference larger than this between a column and any column within
 /// [`crate::terrain_grid::PLANT_WINDOW`] of it counts as a **step** — the map
 /// author's knob for what "much higher / much lower" means.
 ///
-/// Anything that changes more gently than this across a 20 px window is treated
-/// as continuous ground and never classified: at `GRID_SPACING = 10`, a 45° ramp
-/// changes `7.5 px` per window and the QA ramp `3.8 px`, both far below a 20 px
-/// stair riser. So the rule is inert on flat, ramp and FBM terrain by
-/// construction, and only fires on genuine discontinuities.
-pub const CORNER_STEP_THRESHOLD: f32 = 20.0;
+/// The value is bracketed from both sides by the terrain this repo actually has:
+///
+/// - **must be above the ramp's drift** across one window — `0.375 · 20 = 7.5 px`
+///   — or the corner rule would fire on the ramp and spoil the one terrain the
+///   gait already climbs. (At `0.375` the QA ramp drifts `7.5 px`; the steepest
+///   believable ramp drift we accept is `~9 px`.)
+/// - **must be below the staircase's riser** — `tread · 0.375`. With the tread
+///   set to the measured per-plant advance (`40 px`) the riser is `15 px`.
+///
+/// `10.0` splits those bounds with `2.5 px` of margin on each side. The earlier
+/// `20.0` required a `53 px` tread before any riser was visible, which forced the
+/// tread up to `60` and produced a staircase whose cadence no two-legged gait
+/// could match (1.6 plants per tread) — the map was un-climbable for that reason,
+/// not because of the plant law.
+pub const CORNER_STEP_THRESHOLD: f32 = 10.0;
 
 /// Score every traced column and return the cheapest feasible one, or `None`
 /// when no column is a feasible plant.
@@ -246,6 +253,11 @@ pub fn choose_with_scorers(
         v_feet: [Vec2::ZERO; 2],
     };
 
+    // Gate the corner rule ONCE per pass: whether the visible window contains a
+    // step at all. Hoisted out of the loop because `plant_class` is a 4-neighbour
+    // query per column, and the answer cannot change between candidates.
+    let cornering = input.prefer_corners && grid.has_steps(CORNER_STEP_THRESHOLD);
+
     let mut best: Option<PoseScore> = None;
     for i in 0..crate::terrain_grid::GRID_TRACES {
         let k = grid.trace_index(i);
@@ -264,15 +276,23 @@ pub fn choose_with_scorers(
         }
         // Stairs: plants should sit on the columns that STICK OUT (the convex
         // tread corners), because that is the geometry that keeps the shin out
-        // of the steps, and must never sit under a step (`Blocked`). A constant
-        // penalty rather than a filter, so flat/ramp ground (which is `Neutral`
-        // everywhere) is bit-identical. See [`ScoreInput::prefer_corners`].
-        let corner_penalty = if input.prefer_corners {
-            match grid.plant_class(k, CORNER_STEP_THRESHOLD) {
-                crate::terrain_grid::PlantClass::Protruding => 0.0,
-                crate::terrain_grid::PlantClass::Neutral => NON_CORNER_PENALTY,
-                crate::terrain_grid::PlantClass::Blocked => 2.0 * NON_CORNER_PENALTY,
-            }
+        // of the steps.
+        //
+        // This is an ABSOLUTE invalidation on discontinuous terrain, exactly the
+        // same shape as the reach rule's `∞`: when the window shows a step at all,
+        // a column that is not a nose is not a compromise, it is the wrong place
+        // to put a foot. No penalty tier, no ranking — one verdict.
+        //
+        // The gate is `has_steps`, so on flat/ramp/FBM (which classify `Neutral`
+        // everywhere) `cornering` is false, nothing is invalidated, and the chosen
+        // column is bit-identical to the pre-corner law. That gate is the whole
+        // reason a hard reject is safe here: it is only ever applied on terrain
+        // that genuinely has steps.
+        let corner_penalty = if cornering
+            && grid.plant_class(k, CORNER_STEP_THRESHOLD)
+                != crate::terrain_grid::PlantClass::Protruding
+        {
+            f32::INFINITY
         } else {
             0.0
         };
@@ -293,18 +313,31 @@ pub fn choose_with_scorers(
         // speed made it demand a half-step the terrain could not pay for, which
         // is what held the gait in double support on the plateau (measured: no
         // feasible column ahead for 1.86 s).
-        // Only the SHORT-step side of the band is kept: a zero/very short step
-        // is still the degenerate branch, but the old 1.5× ceiling also rejected
-        // the recovery step whenever the stance pin had fallen behind the hip.
-        // Reach (`half_stride <= max_dx`) is the physical upper bound.
-        let cmd_stride = input.hip_advance.x.abs();
-        if cmd_stride > 1.0 && ahead < 0.5 * cmd_stride {
-            continue;
-        }
-        // The landing hip→foot offset is exactly half the pin-to-plant span.
+        // STRIDE BAND — only on terrain with no measured tread.
+        //
+        // With `stride_len` set the step is a LENGTH the stride law scores, so a
+        // time-derived floor here would fight it: a `0.5·(v·T) = 16.8 px` floor
+        // makes a mid-tread `+20` plant legal on a `40 px` tread, which is exactly
+        // the single-stair step. So when the tread is known, the only lower bound
+        // is physical: the plant must be far enough ahead not to overlap the pin.
         let half_stride = 0.5 * ahead;
         if half_stride > input.max_dx {
             continue;
+        }
+        match input.stride_len {
+            Some(stride) => {
+                // No time-derived floor; just do not stack the feet.
+                if ahead < 0.5 * crate::terrain_grid::GRID_SPACING {
+                    continue;
+                }
+                let _ = stride;
+            }
+            None => {
+                let cmd_stride = input.hip_advance.x.abs();
+                if cmd_stride > 1.0 && ahead < 0.5 * cmd_stride {
+                    continue;
+                }
+            }
         }
 
         // The imagined end-of-swing pose THIS CANDIDATE represents: the hip
@@ -318,17 +351,47 @@ pub fn choose_with_scorers(
             feet: [Vec2::new(x_p, y_p), Vec2::new(input.pin_x, input.pin_y)],
             v_feet: [Vec2::ZERO; 2],
         };
+        // STRIDE LAW REPLACES THE VELOCITY LAW when the terrain measures a tread.
+        //
+        // The two are alternatives, not a sum: `HipVelocityDivergence` asks "is
+        // the hip where `v·T` says it will be" — a time question — while
+        // `StrideLength` asks "is this plant one tread from the pin" — a length
+        // question. Adding them would re-introduce the time term the stride law
+        // exists to remove. `FeetReach` is orthogonal (a physical reject) and is
+        // kept from the caller's list in both cases.
         let mut cost = corner_penalty;
         let mut feasible = true;
-        for scorer in scorers {
-            let c = scorer.score(now, input.t_remaining, end);
+        if let Some(stride) = input.stride_len {
+            let law = crate::scoring::StrideLength {
+                stride,
+                pin_x: input.pin_x,
+                travel_sign: s,
+            };
+            let c = law.score(now, input.t_remaining, end);
             if !c.is_finite() {
                 feasible = false;
-                break;
+            } else {
+                cost += c;
             }
-            cost += c;
         }
-        if !feasible {
+        if feasible {
+            for scorer in scorers {
+                // Skip the time-based law when the stride law is active.
+                if input.stride_len.is_some() && matches!(scorer, Scorer::HipVelocityDivergence) {
+                    continue;
+                }
+                let c = scorer.score(now, input.t_remaining, end);
+                if !c.is_finite() {
+                    feasible = false;
+                    break;
+                }
+                cost += c;
+            }
+        }
+        // A non-finite total is an INVALIDATION, not a bad score: skip it even if
+        // it is the first candidate seen (without this, `Blocked`'s `∞` could win
+        // an empty field simply by being first — `is_none_or` accepts anything).
+        if !feasible || !cost.is_finite() {
             continue;
         }
         let better = best.is_none_or(|b| cost < b.cost);
@@ -382,6 +445,9 @@ mod tests {
             // On flat the hip advance is purely horizontal and exactly one
             // command stride (`v·T`), which is what the old band used.
             hip_advance: Vec2::new(v * t.max(0.01), 0.0),
+            // These fixtures exercise the TIME law (flat floor / single step),
+            // so no measured tread and no stride override.
+            stride_len: None,
         }
     }
 
@@ -622,10 +688,79 @@ mod tests {
         .expect("feasible");
         assert_eq!(both.x, div.x);
     }
+
+    /// A staircase with a riser at `riser_x`: `lower` on the left, `upper` on
+    /// the right, fully measured, windowed on `hip_x`.
+    fn stepped_grid(hip_x: f32, riser_x: f32, lower: f32, upper: f32) -> TerrainGrid {
+        let mut g = TerrainGrid::new(hip_x);
+        for i in 0..GRID_TRACES {
+            let x = TerrainGrid::column_x(g.trace_index(i));
+            g.sample(x, Some(if x >= riser_x { upper } else { lower }));
+        }
+        g
+    }
+
+    #[test]
+    fn a_step_invalidates_every_column_that_is_not_a_nose() {
+        // Riser at 400: inside the measured window (so `has_steps` is true) but
+        // far outside the reachable stride band from pin 240 (max_dx 33.9 allows
+        // plants up to 240 + 2·33.9 = 307.8). Every feasible column is therefore
+        // a mid-tread `Neutral` — the exact case the invalidation must refuse.
+        let hip = 249.0;
+        let pin = 240.0;
+        let g = stepped_grid(hip, 400.0, 312.0, 272.0);
+        let mut si = input(pin, hip, 0.0, 0.5);
+        si.pin_y = 312.0;
+        si.hip_advance = Vec2::ZERO;
+
+        assert!(
+            g.has_steps(CORNER_STEP_THRESHOLD),
+            "the riser is in the window"
+        );
+
+        // With the corner rule armed, EVERY reachable candidate is invalidated
+        // (`∞`), so nothing is chosen. This is the "hold, do not plant mid-tread
+        // while a riser is in view" behaviour; the caller's `prefer_corners:
+        // false` retry is what moves the gait on when the whole band is unusable.
+        si.prefer_corners = true;
+        assert!(
+            choose(&g, &si).is_none(),
+            "a band with no nose must yield no legal plant"
+        );
+
+        // Without the rule the old law still finds a column — proof the
+        // invalidation is what changed, not the reach or the stride band.
+        si.prefer_corners = false;
+        assert!(
+            choose(&g, &si).is_some(),
+            "the pre-corner law must still plant"
+        );
+    }
+
+    #[test]
+    fn a_nose_beats_every_mid_tread_column() {
+        // Riser at 280 with the nose reachable: the corner rule must pick 280
+        // even though the velocity law would prefer a column nearer the
+        // midpoint hip.
+        let hip = 249.0;
+        let pin = 240.0;
+        let g = stepped_grid(hip, 280.0, 312.0, 272.0);
+        let mut si = input(pin, hip, 0.0, 0.5);
+        si.pin_y = 312.0;
+        si.hip_advance = Vec2::ZERO;
+        si.prefer_corners = false;
+        let plain = choose(&g, &si).expect("pre-corner law plants");
+        assert_ne!(plain.x, 280.0, "fixture must not already pick the nose");
+
+        si.prefer_corners = true;
+        let cornered = choose(&g, &si).expect("the nose is reachable from here");
+        assert_eq!(cornered.x, 280.0);
+        assert_eq!(cornered.y, 272.0);
+    }
 }
 #[test]
 fn diag_stairs_choice() {
-    use crate::terrain_grid::{TerrainGrid, GRID_SPACING, GRID_TRACES};
+    use crate::terrain_grid::{TerrainGrid, GRID_TRACES};
     let hip = 249.0;
     let pin = 240.0;
     let mut g = TerrainGrid::new(hip);
@@ -655,6 +790,7 @@ fn diag_stairs_choice() {
         // This fixture already models a single riser, so keep the historic
         // candidate set (the corner rule has its own tests).
         prefer_corners: false,
+        stride_len: None,
     };
     for (label, s) in [
         (

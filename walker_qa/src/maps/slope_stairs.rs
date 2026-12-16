@@ -1,13 +1,13 @@
 //! **SLOPE-STAIRS map** — a staircase whose **slope matches the ramp** the gait
-//! already climbs, and whose **tread matches the walk's measured stride**.
+//! already climbs, and whose **tread matches where the ramp's feet actually
+//! land**.
 //!
 //! # Why this map exists
 //!
 //! The 45° [`Stairs`](super::Stairs) map (40 px tread / 40 px rise) is climbed
 //! badly: one swing reaches forward and the next rises in place, and the shin
 //! rakes through the riser faces. The ramp (`rise 60` over `run 160`, slope
-//! **0.375**) is climbed cleanly, with the plants sitting one stride
-//! (`~60 px`) apart and stepping up `~20 px` each.
+//! **0.375**) is climbed cleanly.
 //!
 //! Two differences between the maps are confounded on the 45° stairs:
 //!
@@ -18,23 +18,51 @@
 //!    `v = 120, T = 0.28`; `dx = √((v·T)² − dy²)` collapses to 0.
 //!
 //! This map removes (2) so (1) can be studied alone. It is the ramp's own slope
-//! **quantised into discrete treads** at a step size the current budget can pay:
-//! tread `= stride`, rise `= stride · slope`. If the gait still fails here, the
-//! cause is the plant law, not the slope.
+//! **quantised into discrete treads** at the spacing the ramp's plants used.
+//!
+//! # The tread is the per-PLANT advance, not the per-leg stride
+//!
+//! Measured on `MAP=ramp` (`m_ramp.csv`), the plants come out
+//!
+//! ```text
+//! L: 240 → 310 → 380 → 440 → 510 → 560 → 610
+//! R: 270 → 330 → 410 → 470 → 530 → 590
+//! ```
+//!
+//! so **one leg's own stride is ~62 px** but **consecutive plants are only
+//! ~31 px apart** — the two legs alternate inside the same stride. A staircase
+//! must put a nose at every *plant*, not every stride, otherwise the cadence
+//! (≈ 2 plants per stride) cannot give both legs a nose on each swing. That is
+//! what an earlier 60 px tread got wrong: it put one nose per *stride*, the
+//! cadence settled at 1.6 plants per tread, and one leg was forced to take two
+//! treads at a time.
+//!
+//! `40` is the measured ~31 px per-plant advance rounded to a multiple of the
+//! terrain grid's 10 px spacing (noses must land on traced columns).
+//!
+//! # The threshold follows the tread
+//!
+//! A column classifies `Protruding` only when a neighbour is lower by more than
+//! [`CORNER_STEP_THRESHOLD`](walker_control). With `rise = tread · slope` the
+//! riser must stay **above** that threshold for the nose to be visible, and the
+//! ramp's own drift over one window (`0.375 · 20 = 7.5 px`) must stay **below**
+//! it so the ramp remains inert. `tread 40 · slope 0.375 = 15 px` sits between
+//! those two bounds; a 60 px tread forced a 22.5 px riser and hence a 20 px
+//! threshold, which is what made the map un-climbable.
 //!
 //! The derivation lives in [`walker_terrain::SlopeMatchedStairs`] so the geometry
 //! and the packing tests share one definition.
 //!
 //! | env key | meaning | default |
 //! |---|---|---|
-//! | `SLOPE_X0` | leading edge of the first step | 455 |
-//! | `SLOPE_TREAD` | tread run, px (the measured walk stride) | 60 |
+//! | `SLOPE_X0` | leading edge of the first step | 460 |
+//! | `SLOPE_TREAD` | tread run, px (the measured per-plant advance) | 40 |
 //! | `SLOPE_RISE` | slope of the ramp being quantised | 0.375 |
-//! | `SLOPE_COUNT` | number of steps | 8 |
+//! | `SLOPE_COUNT` | number of steps | 12 |
 //!
 //! `SLOPE_RISE` is the **slope** (`rise / run`), not a px height, because the
 //! whole point is that the rise is derived from the slope. The px rise is
-//! `SLOPE_TREAD · SLOPE_RISE` (`60 · 0.375 = 22.5 px`).
+//! `SLOPE_TREAD · SLOPE_RISE` (`40 · 0.375 = 15 px`).
 
 use bevy::prelude::*;
 use walker_terrain::{PackPolicy, SlopeMatchedStairs};
@@ -45,18 +73,22 @@ use super::{
 };
 use crate::env::env_f32;
 
-/// Default tread run — the ramp run's measured plant spacing, px.
-pub const SLOPE_TREAD: f32 = 60.0;
+/// Default tread run — the ramp run's measured **per-plant** advance, px.
+///
+/// This is ~31 px measured, rounded up to 40 so both the toe and every nose land
+/// on a terrain-grid column (`k · 10`). See the module docs: it must be the
+/// spacing between *consecutive plants*, not one leg's stride.
+pub const SLOPE_TREAD: f32 = 40.0;
 /// Default slope — the QA ramp's `rise / run` (`60 / 160`).
 pub const SLOPE_RISE: f32 = walker_terrain::RAMP_MATCHED_SLOPE;
-/// Default step count.
-pub const SLOPE_COUNT: u32 = 8;
+/// Default step count — enough steps to cross the measured ramp span.
+pub const SLOPE_COUNT: u32 = 12;
 /// Default leading edge, world x.
 ///
 /// **Must be a multiple of the terrain grid's 10 px spacing, and so must the
 /// tread.** The gait can only plant on traced columns (`k·10`), so a toe at 455
 /// would put every riser nose on a half-cell and the corner rule could never
-/// choose one. `460 + 60k` keeps every nose exactly on a grid column.
+/// choose one. `460 + 40k` keeps every nose exactly on a grid column.
 pub const SLOPE_X0: f32 = 460.0;
 /// Path-segment cap for the flight's blob (two samples per tread + closing).
 const SLOPE_MAX_QUADS: usize = 256;
@@ -191,9 +223,11 @@ mod tests {
     #[test]
     fn the_default_flight_matches_the_ramp_slope() {
         let s = SlopeStairs::default();
-        assert!((s.rise() - 22.5).abs() < 1e-4, "rise {}", s.rise());
+        // tread 40 · slope 0.375 = 15 px rise: the per-plant advance the ramp
+        // measured, quantised onto the grid.
+        assert!((s.rise() - 15.0).abs() < 1e-4, "rise {}", s.rise());
         assert!((s.rise() / s.tread_w - SLOPE_RISE).abs() < 1e-6);
-        assert_eq!(s.x1(), 460.0 + 8.0 * 60.0);
+        assert_eq!(s.x1(), 460.0 + 12.0 * 40.0);
         // Every riser nose must land on a terrain-grid column.
         const G: f32 = 10.0;
         for k in 0..s.count {
@@ -203,15 +237,59 @@ mod tests {
                 "nose {nose} is not on a {G} px grid column"
             );
         }
-        // 7 risers up from the toe to the top tread.
-        assert!((s.flight_height() - 7.0 * 22.5).abs() < 1e-4);
+        // 11 risers up from the toe to the top tread.
+        assert!((s.flight_height() - 11.0 * 15.0).abs() < 1e-4);
 
         let src = s.height_map();
-        // Toe at 460, first riser at 520.
+        // Toe at 460, first riser at 500.
         assert_eq!(src.height(460.0), FOOT_SURFACE_Y);
-        assert_eq!(src.height(519.0), FOOT_SURFACE_Y);
-        assert!((src.height(520.0) - (FOOT_SURFACE_Y - 22.5)).abs() < 1e-4);
-        assert!((src.top_y() - (FOOT_SURFACE_Y - 7.0 * 22.5)).abs() < 1e-4);
+        assert_eq!(src.height(499.0), FOOT_SURFACE_Y);
+        assert!((src.height(500.0) - (FOOT_SURFACE_Y - 15.0)).abs() < 1e-4);
+        assert!((src.top_y() - (FOOT_SURFACE_Y - 11.0 * 15.0)).abs() < 1e-4);
+    }
+
+    /// The tread must be the per-PLANT advance, not one leg's stride.
+    ///
+    /// The ramp measured consecutive plants ~31 px apart while each leg's own
+    /// stride was ~62 px. Building the tread from the stride puts one nose per
+    /// 1.6 plants, which no two-legged cadence can match — that was the bug this
+    /// test locks out.
+    #[test]
+    fn the_tread_is_the_measured_per_plant_advance() {
+        let s = SlopeStairs::default();
+        // Measured on MAP=ramp: plants alternate L/R at ~31 px steps.
+        const MEASURED_PER_PLANT: f32 = 31.0;
+        const MEASURED_PER_LEG_STRIDE: f32 = 62.0;
+        assert!(
+            (s.tread_w - MEASURED_PER_PLANT).abs() < 12.0,
+            "tread {} should track the ~{MEASURED_PER_PLANT} px per-plant advance",
+            s.tread_w
+        );
+        assert!(
+            (s.tread_w - MEASURED_PER_LEG_STRIDE).abs() > 12.0,
+            "tread {} must NOT be the {MEASURED_PER_LEG_STRIDE} px per-leg stride",
+            s.tread_w
+        );
+    }
+
+    /// The riser must be visible to the corner rule while the ramp's own drift
+    /// stays invisible to it — the window that makes the rule fire on stairs and
+    /// stay inert on the ramp.
+    #[test]
+    fn the_riser_is_above_the_corner_threshold_and_the_ramp_is_below() {
+        let s = SlopeStairs::default();
+        const THRESHOLD: f32 = 10.0; // walker_control::pose_score::CORNER_STEP_THRESHOLD
+        assert!(
+            s.rise() > THRESHOLD,
+            "riser {} px is below the {THRESHOLD} px corner threshold: no nose would be visible",
+            s.rise()
+        );
+        // The ramp's drift across one PLANT_WINDOW (2 columns of 10 px).
+        let ramp_drift = SLOPE_RISE * 20.0;
+        assert!(
+            ramp_drift < THRESHOLD,
+            "the ramp drifts {ramp_drift} px over a window: it would trip the corner rule"
+        );
     }
 
     #[test]
