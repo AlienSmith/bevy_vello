@@ -121,7 +121,40 @@ unused-import warnings cleared.
 
 Tests: **216** `walker_control`, **28** `walker_terrain`, **11** `walker_qa`.
 
-## Descent: the up-then-down hill
+## Descent: the up-then-down-up walk
+
+`MAP=slope_stairs` is now **`up, down, up`**: the slope-matched flight, its
+horizontal mirror about the crest, then a second identical ascent. The geometry
+is one generic source, [`MultiFlightHeightMap`](../walker_terrain/src/stairs.rs),
+which takes a leg list (`&[true, false, true]`) and walks it; each leg is a
+[`StairsHeightMap`] read forwards (`up`) or reflected inside its own leg
+(`down`). Because every leg has the same width and the same endpoint heights, a
+leg boundary is always a plain tread edge — `every_leg_join_is_continuous` locks
+that in, so the gait is never handed a phantom ledge between legs.
+
+`UpDownStairsHeightMap` is kept as the two-leg wrapper and now **delegates** to
+the generic map; `the_updown_wrapper_is_the_two_leg_multiflight` asserts the two
+are the same surface, height for height and point for point, so they cannot
+drift.
+
+Measured over the whole walk (`v = 120`, tread 40, rise 15, 12 steps per leg,
+`SCRIPT=plans/walk_updownup_script.json`):
+
+| leg | per-plant dy |
+|---|---|
+| 1 climb | `−30` every step |
+| 2 descend | `+30` every step |
+| 3 climb | `−30` every step |
+
+**Zero foot-below-surface over all 84 samples**, double support 14.7 % — better
+than the two-leg hill's 15.1 %, because the third climb no longer ends the run
+with the body still descending.
+
+The `up,down` pairing was the original test shape, so this section keeps its
+earlier name in the code and history; the numbers above supersede the two-leg
+table below.
+
+### The two-leg hill (previous shape)
 
 `MAP=slope_stairs` is now a **hill**: the same slope-matched flight up, then its
 horizontal mirror about the crest, so one run tests both directions.

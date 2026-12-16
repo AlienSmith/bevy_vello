@@ -242,6 +242,10 @@ impl HeightMapSource for StairsHeightMap {
 /// halves are `tread_w` wide and `count` steps long, so the whole hill spans
 /// `2 · tread_w · count` and its top tread is a single tread wide (the two halves
 /// share the crest column only in height, not in x).
+///
+/// This is the two-leg case of [`MultiFlightHeightMap`], kept as a named type
+/// because most callers want exactly up-then-down. Use the multi-flight map
+/// directly for anything longer (up-down-up, a staircase terrace, …).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct UpDownStairsHeightMap {
     /// World x of the first riser (the toe of the ascent).
@@ -305,6 +309,18 @@ impl UpDownStairsHeightMap {
     fn mirror_x(&self, x: f32) -> f32 {
         2.0 * self.crest_x() - x
     }
+
+    /// The same geometry as a multi-flight source: one `up` leg, one `down` leg.
+    pub fn legs(&self) -> MultiFlightHeightMap {
+        MultiFlightHeightMap::new(
+            self.x0,
+            self.base_y,
+            self.tread_w,
+            self.rise,
+            self.count,
+            &[true, false],
+        )
+    }
 }
 
 impl HeightMapSource for UpDownStairsHeightMap {
@@ -326,38 +342,10 @@ impl HeightMapSource for UpDownStairsHeightMap {
 
     /// The exact hill: the ascent's stair profile, then its reflection.
     ///
-    /// Emitted as one increasing-x list so the packer sees a single closed band.
-    /// The two halves meet at `crest_x` at the same height, so the join is a plain
-    /// tread edge — no special case is needed for it. The reflection reverses the
-    /// ascent's points and flips each `x` about the crest, which is why it is
-    /// walked from the top back down to the toe.
+    /// The geometry lives in [`MultiFlightHeightMap`]; this delegates so the two
+    /// cannot drift apart.
     fn profile(&self) -> Option<Vec<[f32; 2]>> {
-        if self.count == 0 || self.tread_w.abs() <= f32::EPSILON {
-            return None;
-        }
-        let mut points = Vec::with_capacity(4 * self.count as usize);
-        // Ascent: tread k spans [x0 + k·t, x0 + (k+1)·t] at y = base - k·r.
-        for k in 0..self.count {
-            let x = self.x0 + self.tread_w * k as f32;
-            let y = self.base_y - self.rise * k as f32;
-            points.push([x, y]);
-            points.push([x + self.tread_w, y]);
-        }
-        // Descent: reflect the ascent's points about the crest. Walking the
-        // ascent BACKWARDS and mirroring each x yields increasing x on the way
-        // down, which is the order the packer needs.
-        let ascent: Vec<[f32; 2]> = points.clone();
-        for p in ascent.iter().rev() {
-            let x = self.mirror_x(p[0]);
-            // Skip the crest point itself: it is the ascent's last point and is
-            // already in the list, so emitting it again would create a duplicate
-            // sample and a zero-width segment.
-            if (x - self.crest_x()).abs() < 1e-6 {
-                continue;
-            }
-            points.push([x, p[1]]);
-        }
-        Some(points)
+        self.legs().profile()
     }
 
     fn describe(&self) -> String {
@@ -369,6 +357,193 @@ impl HeightMapSource for UpDownStairsHeightMap {
             self.tread_w,
             self.rise,
             self.count
+        )
+    }
+}
+
+/// A staircase walked through several **legs** of the same tread and rise —
+/// `up, down, up, …` — as one height map.
+///
+/// Each leg is `tread_w · count` wide and is a [`StairsHeightMap`] seen either
+/// forwards (`up`) or mirrored (`down`). Because every leg has the same width and
+/// the same endpoint heights, a leg boundary is always a plain tread edge on the
+/// ground: the profile never jumps, so the packer sees a continuous surface and
+/// the gait sees no ledge where there is none.
+///
+/// ```text
+///  up    down   up
+///    ___      _
+///  _|   |_   | |_
+/// |       |_ |   |_
+/// ```
+///
+/// The `up, down` case is exposed as [`UpDownStairsHeightMap`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct MultiFlightHeightMap {
+    /// World x of the first riser (the toe).
+    pub x0: f32,
+    /// Ground line the toe sits on (y-down).
+    pub base_y: f32,
+    /// Tread depth — the run of one step, px.
+    pub tread_w: f32,
+    /// Riser height of one step, px.
+    pub rise: f32,
+    /// Number of steps in EACH leg.
+    pub count: u32,
+    /// One entry per leg: `true` climbs, `false` descends.
+    pub legs: Vec<bool>,
+}
+
+impl MultiFlightHeightMap {
+    pub fn new(x0: f32, base_y: f32, tread_w: f32, rise: f32, count: u32, legs: &[bool]) -> Self {
+        Self {
+            x0,
+            base_y,
+            tread_w,
+            rise,
+            count: count.max(1),
+            // An empty leg list is not a hill; one ascending leg is.
+            legs: if legs.is_empty() {
+                vec![true]
+            } else {
+                legs.to_vec()
+            },
+        }
+    }
+
+    /// Width of one leg, px.
+    pub fn leg_run(&self) -> f32 {
+        self.tread_w * self.count as f32
+    }
+
+    /// Far edge of the whole walk, px.
+    pub fn x1(&self) -> f32 {
+        self.x0 + self.leg_run() * self.legs.len() as f32
+    }
+
+    /// Number of legs.
+    pub fn leg_count(&self) -> usize {
+        self.legs.len()
+    }
+
+    /// Vertical span of one leg, px — the same for `up` and `down`.
+    ///
+    /// An `up` leg climbs `span` from its start; a `down` leg drops `span`. So
+    /// `up,down` returns to the toe height and `up,down,up` ends `span` higher.
+    pub fn span(&self) -> f32 {
+        self.count.saturating_sub(1) as f32 * self.rise
+    }
+
+    /// Surface y at the START of `leg` (`local == 0`).
+    ///
+    /// Walks the legs from the toe: an `up` leg gains `span`, a `down` leg loses
+    /// it. y-down, so "higher" is a smaller y.
+    pub fn leg_start_y(&self, leg: usize) -> f32 {
+        let mut y = self.base_y;
+        for k in 0..leg {
+            y += if self.legs[k] {
+                -self.span()
+            } else {
+                self.span()
+            };
+        }
+        y
+    }
+
+    /// The base line to hand [`StairsHeightMap`] for `leg` — the LOW end of that
+    /// leg's flight, which is where `StairsHeightMap` measures from.
+    fn base_y_for_leg(&self, leg: usize) -> f32 {
+        if self.legs[leg] {
+            self.leg_start_y(leg)
+        } else {
+            self.leg_start_y(leg) + self.span()
+        }
+    }
+
+    /// Height of the surface at `x` via the leg it falls in.
+    fn leg_y_at(&self, x: f32) -> f32 {
+        let run = self.leg_run();
+        let raw = ((x - self.x0) / run).floor();
+        let idx = (raw.max(0.0) as usize).min(self.legs.len() - 1);
+        let leg_x0 = self.x0 + run * idx as f32;
+        let local = x - leg_x0;
+        let flight = StairsHeightMap::new(
+            leg_x0,
+            self.base_y_for_leg(idx),
+            self.tread_w,
+            self.rise,
+            self.count,
+        );
+        if self.legs[idx] {
+            flight.height(leg_x0 + local)
+        } else {
+            // The descent is the ascent mirrored inside this leg.
+            flight.height(leg_x0 + (run - local))
+        }
+    }
+}
+
+impl HeightMapSource for MultiFlightHeightMap {
+    fn domain(&self) -> (f32, f32) {
+        (self.x0, self.x1())
+    }
+
+    fn height(&self, x: f32) -> f32 {
+        self.leg_y_at(x)
+    }
+
+    fn sample_step(&self) -> f32 {
+        (self.tread_w.abs() * 0.5).max(1.0)
+    }
+
+    /// One increasing-x point list for the whole walk.
+    fn profile(&self) -> Option<Vec<[f32; 2]>> {
+        if self.count == 0 || self.tread_w.abs() <= f32::EPSILON {
+            return None;
+        }
+        let run = self.leg_run();
+        let mut points: Vec<[f32; 2]> =
+            Vec::with_capacity(4 * self.count as usize * self.legs.len());
+        for (idx, &up) in self.legs.iter().enumerate() {
+            let leg_x0 = self.x0 + run * idx as f32;
+            let base = self.base_y_for_leg(idx);
+            let flight = StairsHeightMap::new(leg_x0, base, self.tread_w, self.rise, self.count);
+            let pts = flight.profile()?;
+            // The descent is the ascent reflected inside its own leg.
+            let mut leg_pts: Vec<[f32; 2]> = if up {
+                pts
+            } else {
+                pts.iter()
+                    .rev()
+                    .map(|p| [leg_x0 + (run - (p[0] - leg_x0)), p[1]])
+                    .collect()
+            };
+            // Drop a leading point that duplicates the previous leg's last one,
+            // which happens whenever two adjacent legs meet at the same height.
+            if let (Some(last), Some(first)) = (points.last(), leg_pts.first()) {
+                if (last[0] - first[0]).abs() < 1e-6 && (last[1] - first[1]).abs() < 1e-6 {
+                    leg_pts.remove(0);
+                }
+            }
+            points.extend(leg_pts);
+        }
+        Some(points)
+    }
+
+    fn describe(&self) -> String {
+        let dirs: String = self
+            .legs
+            .iter()
+            .map(|&u| if u { 'u' } else { 'd' })
+            .collect();
+        format!(
+            "multiflight(x={:.1}..{:.1},tread={:.1},rise={:.1},n={},legs={})",
+            self.x0,
+            self.x1(),
+            self.tread_w,
+            self.rise,
+            self.count,
+            dirs
         )
     }
 }
@@ -600,6 +775,76 @@ mod tests {
             !top.windows(2).any(|w| (w[1][0] - w[0][0]).abs() < 1e-6),
             "sampled stair can never be vertical"
         );
+    }
+
+    /// The two-leg wrapper and the generic multi-flight map must be the SAME
+    /// surface, height for height and point for point. Without this they can
+    /// drift, and `MAP=slope_stairs` would quietly stop testing what the
+    /// generic code does.
+    #[test]
+    fn the_updown_wrapper_is_the_two_leg_multiflight() {
+        let up = UpDownStairsHeightMap::new(460.0, 312.0, 40.0, 15.0, 12);
+        let multi = MultiFlightHeightMap::new(460.0, 312.0, 40.0, 15.0, 12, &[true, false]);
+        assert_eq!(up.legs(), multi);
+        assert_eq!(up.x1(), multi.x1());
+        let mut x = up.x0;
+        while x <= up.x1() {
+            assert!(
+                (up.height(x) - multi.height(x)).abs() < 1e-4,
+                "heights differ at x={x}: {} vs {}",
+                up.height(x),
+                multi.height(x)
+            );
+            x += 1.0;
+        }
+        assert_eq!(up.profile(), multi.profile());
+    }
+
+    /// `up, down, up` returns to the toe height after the descent and then
+    /// climbs a third flight. This is the shape `MAP=slope_stairs` walks now.
+    #[test]
+    fn the_three_leg_walk_goes_up_down_up() {
+        let h = MultiFlightHeightMap::new(460.0, 312.0, 40.0, 15.0, 12, &[true, false, true]);
+        let run = h.leg_run();
+        let span = h.span();
+        assert_eq!(run, 480.0);
+        assert!((span - 165.0).abs() < 1e-4); // 11 risers of 15
+        assert_eq!(h.leg_count(), 3);
+        assert_eq!(h.x1(), 460.0 + 3.0 * 480.0);
+
+        // Leg starts: floor, crest, floor.
+        assert_eq!(h.leg_start_y(0), 312.0);
+        assert!((h.leg_start_y(1) - (312.0 - span)).abs() < 1e-4);
+        assert_eq!(h.leg_start_y(2), 312.0);
+
+        // The third ascent ends one span above the floor again.
+        let end = h.height(h.x1() - 1e-3);
+        assert!((end - (312.0 - span)).abs() < 1e-4, "far end {end}");
+
+        // Each leg moves the way its flag says it does.
+        let at = |leg: usize, frac: f32| h.height(460.0 + run * (leg as f32 + frac));
+        assert!(at(0, 0.9) < at(0, 0.1), "leg 0 must climb");
+        assert!(at(1, 0.9) > at(1, 0.1), "leg 1 must descend");
+        assert!(at(2, 0.9) < at(2, 0.1), "leg 2 must climb");
+        // ...and the two climbs reach the same crest height.
+        assert!((at(0, 0.99) - at(2, 0.99)).abs() < 1e-4);
+    }
+
+    /// The joins between legs are plain tread edges — the surface never jumps,
+    /// so the gait is never handed a phantom ledge at a leg boundary.
+    #[test]
+    fn every_leg_join_is_continuous() {
+        let h = MultiFlightHeightMap::new(460.0, 312.0, 40.0, 15.0, 12, &[true, false, true]);
+        let run = h.leg_run();
+        for leg in 1..h.leg_count() {
+            let x = h.x0 + run * leg as f32;
+            let before = h.height(x - 1e-2);
+            let after = h.height(x + 1e-2);
+            assert!(
+                (before - after).abs() < 1e-2,
+                "leg {leg} join at x={x} jumps {before} -> {after}"
+            );
+        }
     }
 
     /// `TopStyle::Sharp` must give a true polyline: a quad-rounded riser would

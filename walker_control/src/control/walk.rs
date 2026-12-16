@@ -361,6 +361,13 @@ impl WalkingCtrl {
             return true;
         }
         let foot = fiction.feet[self.swing_leg].pos;
+        // ARRIVED is judged on POSITION only. A velocity term was tried and
+        // rejected: a foot that has genuinely landed is stationary in the WORLD
+        // while the body keeps moving, so `|v_foot − v_body| ≈ v_cmd` at a GOOD
+        // landing and near zero only while the foot is still sweeping with the
+        // hip — the sign is inverted, and gating on it holds every correct swing
+        // open to the safety valve (the `the_swing_ends_when_the_pose_is_reached`
+        // test fails on exactly that fixture). Do not re-add it.
         (foot.x - self.swing_aim_x).abs() <= LAND_X_TOLERANCE
             && (foot.y - self.swing_aim_y).abs() <= LAND_Y_TOLERANCE
     }

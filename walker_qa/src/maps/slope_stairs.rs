@@ -93,8 +93,9 @@ pub const SLOPE_X0: f32 = 460.0;
 /// Path-segment cap for the flight's blob (two samples per tread + closing).
 const SLOPE_MAX_QUADS: usize = 256;
 
-/// A slope-matched flight of steps on the floor.
-#[derive(Debug, Clone, Copy)]
+/// A slope-matched flight of steps on the floor, repeated over several legs:
+/// `up, down, up` by default.
+#[derive(Debug, Clone)]
 pub struct SlopeStairs {
     /// Leading edge of the first step, world x.
     pub x0: f32,
@@ -102,8 +103,10 @@ pub struct SlopeStairs {
     pub tread_w: f32,
     /// Slope of the ramp this staircase quantises (`rise / tread`).
     pub slope: f32,
-    /// Number of steps.
+    /// Number of steps **per leg**.
     pub count: u32,
+    /// One entry per leg: `true` climbs, `false` descends.
+    pub legs: Vec<bool>,
 }
 
 impl Default for SlopeStairs {
@@ -113,6 +116,8 @@ impl Default for SlopeStairs {
             tread_w: SLOPE_TREAD,
             slope: SLOPE_RISE,
             count: SLOPE_COUNT,
+            // Up, back down, and up again.
+            legs: vec![true, false, true],
         }
     }
 }
@@ -165,9 +170,10 @@ impl SlopeStairs {
 
         let source = self.height_map();
         info!(
-            "slope_stairs: x {:.0}..{:.0}, {} steps of {:.0}x{:.1} px ({:.1} px flight), slope {:.3} ({:.1} deg), floor y {:.0} -> top y {:.0}",
+            "slope_stairs: x {:.0}..{:.0}, {} legs x {} steps of {:.0}x{:.1} px ({:.1} px flight), slope {:.3} ({:.1} deg), floor y {:.0}, crest y {:.0}",
             self.x0,
-            self.x1(),
+            source.x1(),
+            source.leg_count(),
             self.count,
             self.tread_w,
             self.rise(),
@@ -175,7 +181,7 @@ impl SlopeStairs {
             self.slope,
             self.slope.atan().to_degrees(),
             FOOT_SURFACE_Y,
-            source.top_y()
+            FOOT_SURFACE_Y - self.flight_height()
         );
         if spawn_terrain(commands, self) == 0 {
             error!("slope_stairs: the height map produced no blobs (see the pack errors above)");
@@ -184,15 +190,17 @@ impl SlopeStairs {
 }
 
 impl TerrainProvider for SlopeStairs {
-    type Source = walker_terrain::UpDownStairsHeightMap;
+    type Source = walker_terrain::MultiFlightHeightMap;
 
-    /// The flight **up and then back down**: the derived staircase, then its
-    /// horizontal mirror about the crest.
+    /// The flight **up, back down, and up again**: the derived staircase, its
+    /// horizontal mirror about the crest, then a second ascent.
     ///
     /// Walking down is a different problem from walking up — the foot steps off
     /// an edge into open air instead of being lifted over a riser, so the hazard
-    /// is overshoot rather than collision. Having both in one map lets a single
-    /// run test the ascent and the descent with the same stride law.
+    /// is overshoot rather than collision. A third leg adds the transition back:
+    /// the gait has to leave a descent and immediately climb again, which is
+    /// where a stale descent state (a lead ease, a latched aim, a hip height
+    /// carried over) would show up.
     fn height_map(&self) -> Self::Source {
         let s = SlopeMatchedStairs::new(
             self.x0,
@@ -201,12 +209,13 @@ impl TerrainProvider for SlopeStairs {
             self.slope,
             self.count,
         );
-        walker_terrain::UpDownStairsHeightMap::new(
+        walker_terrain::MultiFlightHeightMap::new(
             self.x0,
             FOOT_SURFACE_Y,
             s.tread_w,
             s.rise(),
             self.count,
+            &self.legs,
         )
     }
 
@@ -257,7 +266,12 @@ mod tests {
         assert_eq!(src.height(460.0), FOOT_SURFACE_Y);
         assert_eq!(src.height(499.0), FOOT_SURFACE_Y);
         assert!((src.height(500.0) - (FOOT_SURFACE_Y - 15.0)).abs() < 1e-4);
-        assert!((src.top_y() - (FOOT_SURFACE_Y - 11.0 * 15.0)).abs() < 1e-4);
+        // The crest of the FIRST leg is the flight's top tread.
+        assert!(
+            (src.height(s.x0 + s.tread_w * s.count as f32 - 1.0) - (FOOT_SURFACE_Y - 11.0 * 15.0))
+                .abs()
+                < 1e-4
+        );
     }
 
     /// The tread must be the per-PLANT advance, not one leg's stride.
@@ -304,21 +318,26 @@ mod tests {
         );
     }
 
-    /// The map is now an up-then-down hill, so it packs into two bands (the
-    /// ascent and the mirrored descent) and carries twice the risers.
+    /// The map is an up-down-up walk, so it packs into one band per leg and
+    /// carries `(legs) · (count − 1)` risers.
     #[test]
-    fn the_flight_packs_into_square_steps_up_and_down() {
+    fn the_flight_packs_into_square_steps_up_down_up() {
         let s = SlopeStairs::default();
-        let blobs = walker_terrain::pack(&s.height_map(), &s.policy()).expect("the flight packs");
-        assert_eq!(blobs.blobs.len(), 2, "ascent and descent are two bands");
+        let src = s.height_map();
+        let blobs = walker_terrain::pack(&src, &s.policy()).expect("the flight packs");
+        assert_eq!(
+            blobs.blobs.len(),
+            s.legs.len(),
+            "one band per leg (up, down, up)"
+        );
         assert_eq!(blobs.blobs[0].x0, s.x0);
         assert_eq!(
             blobs.blobs.last().map(|b| b.x1),
-            Some(x1_of_hill(&s)),
-            "the hill must reach its mirrored far edge"
+            Some(src.x1()),
+            "the walk must reach its far edge"
         );
 
-        // 11 risers rising + 11 falling.
+        // Every riser in every leg: `count - 1` per leg.
         let risers: usize = blobs
             .blobs
             .iter()
@@ -333,14 +352,9 @@ mod tests {
             .sum();
         assert_eq!(
             risers,
-            2 * (s.count as usize - 1),
-            "one vertical riser per step, each way"
+            s.legs.len() * (s.count as usize - 1),
+            "one vertical riser per step, per leg"
         );
-    }
-
-    /// Far edge of the whole hill: `x0 + 2 · tread · count`.
-    fn x1_of_hill(s: &SlopeStairs) -> f32 {
-        s.x0 + 2.0 * s.tread_w * s.count as f32
     }
 
     /// The slope-matched step must be inside the swing's `v·T` path budget at

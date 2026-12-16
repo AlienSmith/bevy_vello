@@ -65,7 +65,7 @@ pub const FLOOR_HALF_LEN: f32 = 2400.0;
 pub const FLOOR_CHUNK_HALF_LEN: f32 = 300.0;
 
 /// Which level the scene spawns.
-#[derive(Debug, Clone, Copy, Resource)]
+#[derive(Debug, Clone, Resource)]
 pub enum Map {
     /// One full-width floor slab (the default).
     Flat(FlatGround),
