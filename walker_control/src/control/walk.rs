@@ -354,29 +354,62 @@ impl Step for WalkingCtrl {
                     let v_cmd_x = dx_liftoff / self.swing_ts_eff.max(1e-3);
                     let pin_x = self.pin_x[1 - self.swing_leg];
                     let pred_x = fiction.hip.x + v_cmd_x * self.swing_ts_eff;
-                    let aim = pose_score::choose(
-                        &fiction.terrain,
-                        &ScoreInput {
-                            pin_x,
-                            pin_y: self.pin_y[1 - self.swing_leg],
-                            hip_x: fiction.hip.x,
-                            hip_y: fiction.hip.y,
-                            depth,
-                            v_hip_x: fiction.v_hip.x,
-                            // Lift-off tick is `u = 0`: most of the swing is
-                            // ahead, so weight the command more than the
-                            // instantaneous measurement.
-                            v_ref_x: v_cmd_x,
-                            v_blend_w: cfg.swing_v_blend_start,
-                            t_remaining: self.swing_ts_eff,
-                            max_dx,
-                            reach: self.reach,
-                            travel_sign: s,
-                            swing_ts: self.swing_ts_eff,
-                            hip_advance: Vec2::new(dx_liftoff, dy_liftoff),
-                        },
-                    )
-                    .filter(|a| ((a.x - (2.0 * pred_x - pin_x)).abs()) <= AIM_MAX_PRED_ERR);
+                    let base = ScoreInput {
+                        pin_x,
+                        pin_y: self.pin_y[1 - self.swing_leg],
+                        hip_x: fiction.hip.x,
+                        hip_y: fiction.hip.y,
+                        depth,
+                        v_hip_x: fiction.v_hip.x,
+                        // Lift-off tick is `u = 0`: most of the swing is ahead,
+                        // so weight the command more than the measurement.
+                        v_ref_x: v_cmd_x,
+                        v_blend_w: cfg.swing_v_blend_start,
+                        t_remaining: self.swing_ts_eff,
+                        max_dx,
+                        reach: self.reach,
+                        travel_sign: s,
+                        swing_ts: self.swing_ts_eff,
+                        hip_advance: Vec2::new(dx_liftoff, dy_liftoff),
+                        // Prefer the points that stick OUT of the terrain (the
+                        // convex tread corners): that is the geometry that keeps
+                        // the shin out of the steps. Inert on flat/ramp, which
+                        // classify `Neutral` everywhere.
+                        prefer_corners: true,
+                    };
+                    // The corner preference is used ONLY when a real corner is
+                    // available. A stair corner is often further ahead than the
+                    // flat column the velocity law would choose, so demanding one
+                    // unconditionally could leave the gait with no liftoff at all
+                    // — it would freeze in double support waiting for a corner it
+                    // can never accept. So:
+                    //
+                    // 1. score with corners preferred; accept it only if the
+                    //    chosen column really is `Protruding`;
+                    // 2. otherwise score normally — bit-identical to the law
+                    //    before corners existed, and what every flat, ramp and
+                    //    single-step fixture takes.
+                    let ideal_x = 2.0 * pred_x - pin_x;
+                    let within =
+                        |a: &pose_score::PoseScore| (a.x - ideal_x).abs() <= AIM_MAX_PRED_ERR;
+                    let corner = pose_score::choose(&fiction.terrain, &base)
+                        .filter(&within)
+                        .filter(|a| {
+                            fiction
+                                .terrain
+                                .plant_class(a.column, pose_score::CORNER_STEP_THRESHOLD)
+                                == crate::terrain_grid::PlantClass::Protruding
+                        });
+                    let aim = corner.or_else(|| {
+                        pose_score::choose(
+                            &fiction.terrain,
+                            &ScoreInput {
+                                prefer_corners: false,
+                                ..base
+                            },
+                        )
+                        .filter(&within)
+                    });
                     self.swing_has_aim = false;
                     if let Some(aim) = aim {
                         // Start at the foot's MEASURED offset: the actuator
@@ -565,6 +598,7 @@ impl Step for WalkingCtrl {
                     travel_sign: s,
                     swing_ts: self.swing_ts_eff,
                     hip_advance,
+                    prefer_corners: true,
                 },
             )
             // A gap artifact is a candidate far from this tick's predicted

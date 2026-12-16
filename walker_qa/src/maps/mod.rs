@@ -13,6 +13,7 @@ mod fbm;
 mod flat;
 mod one_platform;
 mod ramp;
+mod slope_stairs;
 mod stairs;
 
 pub use blobs::{spawn_terrain, TerrainProvider};
@@ -20,6 +21,7 @@ pub use fbm::FbmTerrain;
 pub use flat::FlatGround;
 pub use one_platform::OnePlatform;
 pub use ramp::Ramp;
+pub use slope_stairs::SlopeStairs;
 pub use stairs::Stairs;
 
 use bevy::prelude::*;
@@ -73,6 +75,9 @@ pub enum Map {
     Ramp(Ramp),
     /// A flight of ~40×40 px steps for climb work.
     Stairs(Stairs),
+    /// A staircase whose slope matches the ramp and whose tread matches the
+    /// walk's measured stride — the ramp's slope quantised into discrete steps.
+    SlopeStairs(SlopeStairs),
     /// A procedural FBM heightfield spawned as quad-Bezier bands.
     Fbm(FbmTerrain),
 }
@@ -87,6 +92,9 @@ impl Map {
             "platforms" | "platform" | "one_platform" => Map::Platform(OnePlatform::from_env()),
             "ramp" | "tilt" | "slope" | "tilted_platform" => Map::Ramp(Ramp::from_env()),
             "stairs" | "stair" | "steps" | "step" => Map::Stairs(Stairs::from_env()),
+            "slope_stairs" | "slope_stair" | "ramp_stairs" | "slopestairs" => {
+                Map::SlopeStairs(SlopeStairs::from_env())
+            }
             "fbm" | "noise" | "terrain" | "hills" => Map::Fbm(FbmTerrain::from_env()),
             "flat" | "flat_ground" => Map::Flat(FlatGround::new()),
             "" if env_flag("PLATFORMS") => Map::Platform(OnePlatform::from_env()),
@@ -105,6 +113,7 @@ impl Map {
             Map::Platform(map) => map.name(),
             Map::Ramp(map) => map.name(),
             Map::Stairs(map) => map.name(),
+            Map::SlopeStairs(map) => map.name(),
             Map::Fbm(map) => map.name(),
         }
     }
@@ -116,6 +125,7 @@ impl Map {
             Map::Platform(map) => map.spawn(commands),
             Map::Ramp(map) => map.spawn(commands),
             Map::Stairs(map) => map.spawn(commands),
+            Map::SlopeStairs(map) => map.spawn(commands),
             Map::Fbm(map) => map.spawn(commands),
         }
     }

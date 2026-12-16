@@ -112,6 +112,14 @@ pub const GRID_TRACES: usize = GRID_CELLS + 1;
 /// cast when a column is missing, never on a timer.
 pub const GRID_HOLD_TICKS: u8 = 45;
 
+/// Columns on each side compared by [`TerrainGrid::plant_class`] — the window
+/// that decides whether a column protrudes, is blocked, or is neutral.
+///
+/// Two on each side (a `±20 px` window at `GRID_SPACING = 10`) is enough to see
+/// a stair riser *and* the tread top beyond it, while staying local enough that
+/// a normal tread middle does not see the next riser two steps away.
+pub const PLANT_WINDOW: usize = 2;
+
 /// How far **above the hip** the probe ray starts, px. Kept small — the ray is
 /// cast from *about hip height* — because the gait stands on ground that is
 /// always *below* the hip, so the trace only ever has to look down. A small
@@ -281,6 +289,24 @@ impl Cell {
 /// `Copy` by design: it is meant to ride in `observe::Fiction` as measured
 /// input, so the controller never has to reach for a resource (Law 2), and
 /// telemetry can snapshot it for free.
+/// How a column relates to the ground in a small window around it — the verdict
+/// of [`TerrainGrid::plant_class`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlantClass {
+    /// The ground around this column is within the threshold of it — flat, a
+    /// ramp, or gentle noise. Safe to stand on; the ordinary plant law.
+    Neutral,
+    /// Nothing in the window is much higher than this column, and something is
+    /// much lower: this column **sticks out** of the terrain. On stairs these
+    /// are the tread corners at the top of each riser, and they are the best
+    /// places to plant — the leg has open air around the foot.
+    Protruding,
+    /// Something in the window is much higher than this column. The foot would
+    /// sit in the shadow of a wall or a riser, which is exactly the geometry
+    /// that rakes the shin through the steps. Avoid.
+    Blocked,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TerrainGrid {
     /// Grid index of the cell containing the hip: `floor(hip_x / SPACING)`.
@@ -398,6 +424,62 @@ impl TerrainGrid {
             self.cell(self.trace_index(0).saturating_add(i as i32))
                 .expect("in window")
         })
+    }
+
+    /// Classify the column at grid index `k` against its neighbours, comparing
+    /// heights directly — a standalone rule that needs no slope model.
+    ///
+    /// # The rule
+    ///
+    /// Look at the [`PLANT_WINDOW`] columns on each side. In a y-down field a
+    /// *smaller* `y` is higher ground, so:
+    ///
+    /// - **Blocked** if any neighbour is higher than us by more than `threshold`
+    ///   (`neighbour.y < here.y − threshold`) — there is a step/riser right above
+    ///   this spot, so a foot here sits under an overhang of terrain.
+    /// - **Protruding** if none is higher and at least one is lower by more than
+    ///   `threshold` (`neighbour.y > here.y + threshold`) — we are the top of a
+    ///   step, standing proud of the ground around us.
+    /// - **Neutral** otherwise.
+    ///
+    /// # Why this is safe on continuous terrain
+    ///
+    /// The threshold is a *height* comparison, so a surface that changes only a
+    /// few px per column (flat, ramp, FBM) never trips it:
+    ///
+    /// - **flat** — every neighbour equals us ⇒ `Neutral` everywhere;
+    /// - **ramp** — a 10 px column rises `slope·10` (e.g. `3.75 px`), far under
+    ///   any sane threshold ⇒ `Neutral` everywhere;
+    /// - **stairs** — a riser is one whole step in a single column, so the tread
+    ///   above a riser reads `Protruding` and the last columns below it read
+    ///   `Blocked`, and the tread middles read `Neutral`.
+    ///
+    /// Returns `Neutral` when the window is not fully measured — an unknown
+    /// neighbour is not evidence of a step.
+    pub fn plant_class(&self, k: i32, threshold: f32) -> PlantClass {
+        let Some(here) = self.surface(k) else {
+            return PlantClass::Neutral;
+        };
+        let mut lower = false;
+        for d in 1..=PLANT_WINDOW {
+            for kk in [k - d as i32, k + d as i32] {
+                let Some(y) = self.surface(kk) else {
+                    // Unknown neighbour: not evidence of anything.
+                    continue;
+                };
+                if y < here - threshold {
+                    return PlantClass::Blocked;
+                }
+                if y > here + threshold {
+                    lower = true;
+                }
+            }
+        }
+        if lower {
+            PlantClass::Protruding
+        } else {
+            PlantClass::Neutral
+        }
     }
 
     /// The highest (smallest y) surface among solid traces in `[lo_x, hi_x]` —
@@ -754,7 +836,58 @@ mod tests {
         assert_eq!(tread.ground(1.0), Some(292.0));
     }
 
+    /// `plant_class` marks the tread tops `Protruding`, the columns under a
+    /// riser `Blocked`, the tread middles `Neutral` — and is `Neutral`
+    /// everywhere on continuous ground.
     #[test]
+    fn plant_class_marks_only_real_steps() {
+        let s = GRID_SPACING;
+        const TH: f32 = 20.0; // the map author's "much higher" threshold
+                              // Stairs sampled on the grid: treads of 50 px (5 cells), risers of 40 px,
+                              // so the sampled profile is 312 (k≤6) | 272 (7..11) | 232 (12..16) | 192.
+        let mut g = TerrainGrid::new(0.0);
+        for i in 0..GRID_TRACES {
+            let x = TerrainGrid::column_x(g.trace_index(i));
+            let step = if x < 7.0 * s {
+                0.0
+            } else {
+                ((x - 7.0 * s) / (5.0 * s)).floor() + 1.0
+            };
+            g.sample(x, Some(312.0 - 40.0 * step));
+        }
+        // The top of the first riser sticks out.
+        assert_eq!(g.plant_class(7, TH), PlantClass::Protruding);
+        assert_eq!(g.plant_class(12, TH), PlantClass::Protruding);
+        // Mid-tread is neutral: no step within the window on either side.
+        assert_eq!(g.plant_class(9, TH), PlantClass::Neutral);
+        // The last columns under the next riser are blocked by it.
+        assert_eq!(g.plant_class(10, TH), PlantClass::Blocked);
+        assert_eq!(g.plant_class(6, TH), PlantClass::Blocked);
+
+        // Continuous ground is Neutral EVERYWHERE — the rule must be inert.
+        let mut flat = TerrainGrid::new(0.0);
+        for i in 0..GRID_TRACES {
+            let x = TerrainGrid::column_x(flat.trace_index(i));
+            flat.sample(x, Some(312.0));
+        }
+        assert!(
+            (0..GRID_TRACES as i32).all(|k| flat.plant_class(k, TH) == PlantClass::Neutral),
+            "flat ground must be neutral everywhere"
+        );
+
+        // A ramp changes only `slope·window` (≈3.8 px over 20 px here) — far under
+        // any stair threshold, so it never trips the rule.
+        let mut ramp = TerrainGrid::new(0.0);
+        for i in 0..GRID_TRACES {
+            let x = TerrainGrid::column_x(ramp.trace_index(i));
+            ramp.sample(x, Some(312.0 - 0.375 * x));
+        }
+        assert!(
+            (0..GRID_TRACES as i32).all(|k| ramp.plant_class(k, TH) == PlantClass::Neutral),
+            "a ramp must be neutral everywhere"
+        );
+    }
+
     fn max_ground_between_returns_the_highest_surface_in_the_span() {
         let mut g = TerrainGrid::new(0.0);
         for i in 0..GRID_TRACES {

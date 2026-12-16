@@ -29,6 +29,88 @@ pub const DEFAULT_RISE: f32 = 40.0;
 /// Default number of steps.
 pub const DEFAULT_COUNT: u32 = 8;
 
+// ---------------------------------------------------------------------------
+// Slope-matched geometry: a staircase derived from a ramp the walk already climbs
+// ---------------------------------------------------------------------------
+
+/// The slope (rise / tread) of a staircase that a walk gait can climb with the
+/// same per-swing budget it spends on a ramp.
+///
+/// # Why a slope instead of an authored rise
+///
+/// The ramp walk plants once per swing at roughly one command stride apart. On
+/// the QA ramp (`rise 60` over `run 160`, slope **0.375**) the measured plants
+/// sit `~60 px` apart and step up `~20 px`, i.e. `dy ≈ 10 px` per swing against
+/// a `v·T = 33.6 px` path budget at `v = 120, T = 0.28`. The horizontal share
+/// `dx = √((v·T)² − dy²)` therefore stays large, so the swing always advances.
+///
+/// A *45°* staircase (40/40) asks the one swing that crosses a riser to carry
+/// `dy = 40`, which is **larger than the whole 33.6 px budget** — `dx` collapses
+/// to 0 and the swing rises in place. That is the measured `hipd = (−3, −27)`
+/// alternation, and it is a *budget* failure, not a reach failure (the leg's
+/// chord at that geometry is only 56–77 px against a 110 px reach).
+///
+/// So the honest first staircase is one whose **slope matches the ramp** and
+/// whose **tread matches the walk stride**, both of which the ramp run has
+/// already proven. That isolates the *discretization* from the *budget*: if such
+/// a staircase still fails, the failure is the plant law, not the geometry.
+pub const RAMP_MATCHED_SLOPE: f32 = 60.0 / 160.0; // 0.375, the QA ramp's rise/run
+
+/// A staircase whose geometry is derived so its slope matches a ramp the gait
+/// already climbs, and whose tread matches the walk's measured stride.
+///
+/// Both numbers come from the ramp run, not from guesswork:
+///
+/// - **tread** = one stride, the spacing the ramp's plants actually used
+///   (`~60 px` measured: `470 → 530 → 590`);
+/// - **rise** = `tread · slope`, so the step-up per tread equals the ramp's
+///   climb over the same run (`60 · 0.375 = 22.5 px`).
+///
+/// The result is a staircase that is the ramp's own slope *quantised* into
+/// discrete treads — the "discrete ramp" the climb discussion asked for — at a
+/// step size the current `v·T` budget can already pay for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SlopeMatchedStairs {
+    /// World x of the first riser (the toe), where the flight begins.
+    pub x0: f32,
+    /// Ground line the toe sits on (y-down).
+    pub base_y: f32,
+    /// One tread's run, px — the walk's measured stride spacing.
+    pub tread_w: f32,
+    /// The ramp slope the staircase is quantising (`rise / tread`).
+    pub slope: f32,
+    /// Number of steps.
+    pub count: u32,
+}
+
+impl SlopeMatchedStairs {
+    /// Derive a flight from a ramp's slope and the walk's measured stride.
+    ///
+    /// `stride` is the plant spacing the ramp run measured (a tread), `slope` is
+    /// the ramp's `rise / run`. One arithmetic step (`rise = stride · slope`)
+    /// ties the two, so a tread is exactly as tall as the ramp would be over the
+    /// same run.
+    pub fn new(x0: f32, base_y: f32, stride: f32, slope: f32, count: u32) -> Self {
+        Self {
+            x0,
+            base_y,
+            tread_w: stride.max(1.0),
+            slope,
+            count: count.max(1),
+        }
+    }
+
+    /// Riser height implied by the tread and the slope, px.
+    pub fn rise(&self) -> f32 {
+        self.tread_w * self.slope
+    }
+
+    /// The exact staircase this derivation produces.
+    pub fn stairs(&self) -> StairsHeightMap {
+        StairsHeightMap::new(self.x0, self.base_y, self.tread_w, self.rise(), self.count)
+    }
+}
+
 /// A flight of steps rising along +x.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StairsHeightMap {
@@ -133,6 +215,36 @@ mod tests {
 
     fn stairs() -> StairsHeightMap {
         StairsHeightMap::new(455.0, 312.0, 40.0, 40.0, 8)
+    }
+
+    /// The derived staircase has the ramp's slope: `rise / tread == slope`.
+    #[test]
+    fn the_slope_matched_stairs_has_the_ramp_slope() {
+        // The QA ramp: rise 60 over run 160 ⇒ slope 0.375, measured stride 60.
+        let sm = SlopeMatchedStairs::new(455.0, 312.0, 60.0, RAMP_MATCHED_SLOPE, 8);
+        assert_eq!(sm.tread_w, 60.0);
+        assert!((sm.rise() - 22.5).abs() < 1e-5, "rise {}", sm.rise());
+        assert!((sm.rise() / sm.tread_w - RAMP_MATCHED_SLOPE).abs() < 1e-6);
+
+        let s = sm.stairs();
+        assert_eq!(s.tread_w, 60.0);
+        assert!((s.rise - 22.5).abs() < 1e-5);
+        assert_eq!(s.count, 8);
+        // The quantised line tracks the ramp: over one tread the height drops by
+        // exactly `tread · slope`, which is the ramp's drop over the same run.
+        let ramp_drop = 60.0 * RAMP_MATCHED_SLOPE;
+        assert!((s.height(455.0) - s.height(515.0) - ramp_drop).abs() < 1e-5);
+    }
+
+    /// A stride and slope that are not the ramp's still obey `rise = tread·slope`.
+    #[test]
+    fn the_derivation_is_stride_times_slope() {
+        let sm = SlopeMatchedStairs::new(0.0, 312.0, 40.0, 0.5, 4);
+        assert_eq!(sm.rise(), 20.0);
+        let s = sm.stairs();
+        assert_eq!(s.rise, 20.0);
+        // 4 steps of 40 × 20: top tread is 3 risers up.
+        assert_eq!(s.top_y(), 312.0 - 3.0 * 20.0);
     }
 
     #[test]

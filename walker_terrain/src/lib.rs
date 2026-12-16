@@ -42,7 +42,7 @@ pub mod stairs;
 pub use fbm::{FbmHeightMap, NoiseKind};
 pub use flat::{FlatHeightMap, PieceHeightMap};
 pub use ramp::RampHeightMap;
-pub use stairs::StairsHeightMap;
+pub use stairs::{SlopeMatchedStairs, StairsHeightMap, RAMP_MATCHED_SLOPE};
 
 /// Current blob-file version (`TerrainBlobs::version`).
 pub const BLOB_VERSION: u32 = 1;

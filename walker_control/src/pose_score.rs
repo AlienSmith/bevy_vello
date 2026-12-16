@@ -145,7 +145,48 @@ pub struct ScoreInput {
     /// (`cmd_stride = |v_ref_x|·swing_ts`). The band is independent of
     /// `t_remaining` so the anchor does not shrink as the swing runs out.
     pub swing_ts: f32,
+    /// Prefer plants that **point out** of the terrain — the convex corners
+    /// ([`TerrainGrid::is_protruding`]).
+    ///
+    /// On stairs the convex corners are the tread corners at the top of each
+    /// riser. Landing there is the geometry that keeps the lower leg out of the
+    /// steps: a corner is the most exposed point of the profile, so a shin that
+    /// stays clear of a corner-placed foot also stays clear of the tread behind
+    /// it (the tread is a cave under the corner line). Landing mid-tread instead
+    /// buries the shin in the riser face — measured 33.5 px deep on the 45°
+    /// stairs, and still 14.4 px on the slope-matched flight.
+    ///
+    /// Deliberately a *shape* test, not a rise threshold: flat and ramp profiles
+    /// never turn over, so on those no column is a corner.
+    pub prefer_corners: bool,
 }
+
+/// Cost added to a candidate that is **not** a protruding corner when
+/// [`ScoreInput::prefer_corners`] is set.
+///
+/// A *penalty*, not a hard reject, and deliberately larger than any reachable
+/// candidate's geometric cost (a 10-cell miss is `100`), so any corner inside
+/// the leg's workspace wins outright.
+///
+/// The reason it is a penalty rather than a filter is **flat ground**: the floor
+/// has no corners, so a filter would leave the gait with *no* candidates and it
+/// could never take its first step. A constant added to every candidate cancels
+/// exactly — the argmin over flat columns is unchanged, bit-identical to the
+/// pre-corner law — while on stairs it pulls the plant onto the corners. When no
+/// corner is reachable the same cancellation gives a graceful fallback to the
+/// ordinary nearest column.
+pub const NON_CORNER_PENALTY: f32 = 1.0e3;
+
+/// A height difference larger than this between a column and any column within
+/// [`crate::terrain_grid::PLANT_WINDOW`] of it counts as a **step** — the map
+/// author's knob for what "much higher / much lower" means.
+///
+/// Anything that changes more gently than this across a 20 px window is treated
+/// as continuous ground and never classified: at `GRID_SPACING = 10`, a 45° ramp
+/// changes `7.5 px` per window and the QA ramp `3.8 px`, both far below a 20 px
+/// stair riser. So the rule is inert on flat, ramp and FBM terrain by
+/// construction, and only fires on genuine discontinuities.
+pub const CORNER_STEP_THRESHOLD: f32 = 20.0;
 
 /// Score every traced column and return the cheapest feasible one, or `None`
 /// when no column is a feasible plant.
@@ -221,6 +262,20 @@ pub fn choose_with_scorers(
         if ahead <= 0.0 {
             continue;
         }
+        // Stairs: plants should sit on the columns that STICK OUT (the convex
+        // tread corners), because that is the geometry that keeps the shin out
+        // of the steps, and must never sit under a step (`Blocked`). A constant
+        // penalty rather than a filter, so flat/ramp ground (which is `Neutral`
+        // everywhere) is bit-identical. See [`ScoreInput::prefer_corners`].
+        let corner_penalty = if input.prefer_corners {
+            match grid.plant_class(k, CORNER_STEP_THRESHOLD) {
+                crate::terrain_grid::PlantClass::Protruding => 0.0,
+                crate::terrain_grid::PlantClass::Neutral => NON_CORNER_PENALTY,
+                crate::terrain_grid::PlantClass::Blocked => 2.0 * NON_CORNER_PENALTY,
+            }
+        } else {
+            0.0
+        };
         // STRIDE ANCHOR: the step advances the support base by one command
         // stride, not by whatever the hip-to-pin geometry mirrors. Without this
         // the touchdown-midpoint contract is stride-degenerate — any (S₁, S₂)
@@ -263,7 +318,7 @@ pub fn choose_with_scorers(
             feet: [Vec2::new(x_p, y_p), Vec2::new(input.pin_x, input.pin_y)],
             v_feet: [Vec2::ZERO; 2],
         };
-        let mut cost = 0.0;
+        let mut cost = corner_penalty;
         let mut feasible = true;
         for scorer in scorers {
             let c = scorer.score(now, input.t_remaining, end);
@@ -322,6 +377,8 @@ mod tests {
             travel_sign: 1.0,
             // Stride anchor clock: the fixture's swing duration.
             swing_ts: 0.28,
+            // Flat: no corners, so the corner rule is inert here by design.
+            prefer_corners: false,
             // On flat the hip advance is purely horizontal and exactly one
             // command stride (`v·T`), which is what the old band used.
             hip_advance: Vec2::new(v * t.max(0.01), 0.0),
@@ -595,6 +652,9 @@ fn diag_stairs_choice() {
         // Purely horizontal here: this fixture is a single step onto a riser,
         // whose height law still reports the LOWER plant (no rise yet).
         hip_advance: Vec2::ZERO,
+        // This fixture already models a single riser, so keep the historic
+        // candidate set (the corner rule has its own tests).
+        prefer_corners: false,
     };
     for (label, s) in [
         (

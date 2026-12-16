@@ -1,0 +1,256 @@
+//! **SLOPE-STAIRS map** — a staircase whose **slope matches the ramp** the gait
+//! already climbs, and whose **tread matches the walk's measured stride**.
+//!
+//! # Why this map exists
+//!
+//! The 45° [`Stairs`](super::Stairs) map (40 px tread / 40 px rise) is climbed
+//! badly: one swing reaches forward and the next rises in place, and the shin
+//! rakes through the riser faces. The ramp (`rise 60` over `run 160`, slope
+//! **0.375**) is climbed cleanly, with the plants sitting one stride
+//! (`~60 px`) apart and stepping up `~20 px` each.
+//!
+//! Two differences between the maps are confounded on the 45° stairs:
+//!
+//! 1. **discontinuity** — treads joined by vertical risers instead of a smooth
+//!    line, and
+//! 2. **budget** — a 40 px riser asks the riser-crossing swing to carry
+//!    `dy = 40`, which is larger than the whole `v·T = 33.6 px` path budget at
+//!    `v = 120, T = 0.28`; `dx = √((v·T)² − dy²)` collapses to 0.
+//!
+//! This map removes (2) so (1) can be studied alone. It is the ramp's own slope
+//! **quantised into discrete treads** at a step size the current budget can pay:
+//! tread `= stride`, rise `= stride · slope`. If the gait still fails here, the
+//! cause is the plant law, not the slope.
+//!
+//! The derivation lives in [`walker_terrain::SlopeMatchedStairs`] so the geometry
+//! and the packing tests share one definition.
+//!
+//! | env key | meaning | default |
+//! |---|---|---|
+//! | `SLOPE_X0` | leading edge of the first step | 455 |
+//! | `SLOPE_TREAD` | tread run, px (the measured walk stride) | 60 |
+//! | `SLOPE_RISE` | slope of the ramp being quantised | 0.375 |
+//! | `SLOPE_COUNT` | number of steps | 8 |
+//!
+//! `SLOPE_RISE` is the **slope** (`rise / run`), not a px height, because the
+//! whole point is that the rise is derived from the slope. The px rise is
+//! `SLOPE_TREAD · SLOPE_RISE` (`60 · 0.375 = 22.5 px`).
+
+use bevy::prelude::*;
+use walker_terrain::{PackPolicy, SlopeMatchedStairs};
+
+use super::{
+    spawn_floor, spawn_terrain, TerrainProvider, FLOOR_HALF_LEN, FOOT_SURFACE_Y,
+    SLAB_HALF_THICKNESS,
+};
+use crate::env::env_f32;
+
+/// Default tread run — the ramp run's measured plant spacing, px.
+pub const SLOPE_TREAD: f32 = 60.0;
+/// Default slope — the QA ramp's `rise / run` (`60 / 160`).
+pub const SLOPE_RISE: f32 = walker_terrain::RAMP_MATCHED_SLOPE;
+/// Default step count.
+pub const SLOPE_COUNT: u32 = 8;
+/// Default leading edge, world x.
+///
+/// **Must be a multiple of the terrain grid's 10 px spacing, and so must the
+/// tread.** The gait can only plant on traced columns (`k·10`), so a toe at 455
+/// would put every riser nose on a half-cell and the corner rule could never
+/// choose one. `460 + 60k` keeps every nose exactly on a grid column.
+pub const SLOPE_X0: f32 = 460.0;
+/// Path-segment cap for the flight's blob (two samples per tread + closing).
+const SLOPE_MAX_QUADS: usize = 256;
+
+/// A slope-matched flight of steps on the floor.
+#[derive(Debug, Clone, Copy)]
+pub struct SlopeStairs {
+    /// Leading edge of the first step, world x.
+    pub x0: f32,
+    /// Tread run, px.
+    pub tread_w: f32,
+    /// Slope of the ramp this staircase quantises (`rise / tread`).
+    pub slope: f32,
+    /// Number of steps.
+    pub count: u32,
+}
+
+impl Default for SlopeStairs {
+    fn default() -> Self {
+        Self {
+            x0: SLOPE_X0,
+            tread_w: SLOPE_TREAD,
+            slope: SLOPE_RISE,
+            count: SLOPE_COUNT,
+        }
+    }
+}
+
+impl SlopeStairs {
+    /// Layout from env; every key falls back to the defaults above.
+    pub fn from_env() -> Self {
+        let mut s = Self::default();
+        if let Some(v) = env_f32("SLOPE_X0") {
+            s.x0 = v;
+        }
+        if let Some(v) = env_f32("SLOPE_TREAD") {
+            s.tread_w = v.max(1.0);
+        }
+        if let Some(v) = env_f32("SLOPE_RISE") {
+            s.slope = v.max(0.01);
+        }
+        if let Some(v) = env_f32("SLOPE_COUNT") {
+            s.count = (v as u32).max(1);
+        }
+        s
+    }
+
+    pub fn name(&self) -> &'static str {
+        "slope_stairs"
+    }
+
+    /// Riser height implied by the tread and the slope, px.
+    pub fn rise(&self) -> f32 {
+        self.tread_w * self.slope
+    }
+
+    /// Far edge of the top step (where the flight's wall drops to the floor).
+    pub fn x1(&self) -> f32 {
+        self.x0 + self.tread_w * self.count as f32
+    }
+
+    /// Height of the flight above the floor, px.
+    pub fn flight_height(&self) -> f32 {
+        self.rise() * self.count.saturating_sub(1) as f32
+    }
+
+    pub fn spawn(&self, commands: &mut Commands) {
+        spawn_floor(
+            commands,
+            FLOOR_HALF_LEN,
+            FOOT_SURFACE_Y,
+            SLAB_HALF_THICKNESS,
+        );
+
+        let source = self.height_map();
+        info!(
+            "slope_stairs: x {:.0}..{:.0}, {} steps of {:.0}x{:.1} px ({:.1} px flight), slope {:.3} ({:.1} deg), floor y {:.0} -> top y {:.0}",
+            self.x0,
+            self.x1(),
+            self.count,
+            self.tread_w,
+            self.rise(),
+            self.flight_height(),
+            self.slope,
+            self.slope.atan().to_degrees(),
+            FOOT_SURFACE_Y,
+            source.top_y()
+        );
+        if spawn_terrain(commands, self) == 0 {
+            error!("slope_stairs: the height map produced no blobs (see the pack errors above)");
+        }
+    }
+}
+
+impl TerrainProvider for SlopeStairs {
+    type Source = walker_terrain::StairsHeightMap;
+
+    /// The derived staircase profile, toe on the floor at `x0`.
+    fn height_map(&self) -> Self::Source {
+        SlopeMatchedStairs::new(
+            self.x0,
+            FOOT_SURFACE_Y,
+            self.tread_w,
+            self.slope,
+            self.count,
+        )
+        .stairs()
+    }
+
+    /// One band over the whole flight, taken from the source's authored profile.
+    ///
+    /// Square corners like the 45° stairs: a rounded riser is not a step, and a
+    /// foot plan scored against a tread must see the tread's own height.
+    fn policy(&self) -> PackPolicy {
+        PackPolicy {
+            step: 0.0,
+            blob_w: (self.x1() - self.x0).abs() + 1.0,
+            seam_overlap: 0,
+            half_t: SLAB_HALF_THICKNESS,
+            max_slope: f32::INFINITY,
+            max_quads: SLOPE_MAX_QUADS,
+            top_style: walker_terrain::TopStyle::Sharp,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use walker_terrain::HeightMapSource;
+
+    #[test]
+    fn the_default_flight_matches_the_ramp_slope() {
+        let s = SlopeStairs::default();
+        assert!((s.rise() - 22.5).abs() < 1e-4, "rise {}", s.rise());
+        assert!((s.rise() / s.tread_w - SLOPE_RISE).abs() < 1e-6);
+        assert_eq!(s.x1(), 460.0 + 8.0 * 60.0);
+        // Every riser nose must land on a terrain-grid column.
+        const G: f32 = 10.0;
+        for k in 0..s.count {
+            let nose = s.x0 + s.tread_w * k as f32;
+            assert!(
+                (nose / G - (nose / G).round()).abs() < 1e-3,
+                "nose {nose} is not on a {G} px grid column"
+            );
+        }
+        // 7 risers up from the toe to the top tread.
+        assert!((s.flight_height() - 7.0 * 22.5).abs() < 1e-4);
+
+        let src = s.height_map();
+        // Toe at 460, first riser at 520.
+        assert_eq!(src.height(460.0), FOOT_SURFACE_Y);
+        assert_eq!(src.height(519.0), FOOT_SURFACE_Y);
+        assert!((src.height(520.0) - (FOOT_SURFACE_Y - 22.5)).abs() < 1e-4);
+        assert!((src.top_y() - (FOOT_SURFACE_Y - 7.0 * 22.5)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn the_flight_packs_into_one_band_with_square_steps() {
+        let s = SlopeStairs::default();
+        let blobs = walker_terrain::pack(&s.height_map(), &s.policy()).expect("the flight packs");
+        assert_eq!(blobs.blobs.len(), 1, "the flight must be one band");
+        let blob = &blobs.blobs[0];
+        assert_eq!(blob.x0, s.x0);
+        assert_eq!(blob.x1, s.x1());
+
+        let risers = blob
+            .top
+            .windows(2)
+            .filter(|w| (w[1][0] - w[0][0]).abs() < 1e-6 && (w[1][1] - w[0][1]).abs() > 1e-3)
+            .count();
+        assert_eq!(risers, s.count as usize - 1, "one vertical riser per step");
+    }
+
+    /// The slope-matched step must be inside the swing's `v·T` path budget at
+    /// the tuned walk speed — that is the whole reason this map exists. The
+    /// 45° stairs (rise 40) are *not*; this test guards against someone raising
+    /// `SLOPE_RISE`/`SLOPE_TREAD` back into the impossible regime.
+    #[test]
+    fn the_step_fits_the_default_swing_budget() {
+        let s = SlopeStairs::default();
+        // Tuned defaults from run_jump_during_walk.sh: v=120, T=0.28 ⇒ 33.6 px.
+        let path = 120.0 * 0.28;
+        let rise = s.rise();
+        let arg = path * path - rise * rise;
+        assert!(
+            arg > 0.0,
+            "rise {rise} px eats the whole {path} px budget: no horizontal advance left"
+        );
+        // And a real horizontal step survives (the ramp measured ~25-30 px).
+        let dx = arg.sqrt();
+        assert!(
+            dx >= 20.0,
+            "only {dx} px of horizontal advance in the riser swing"
+        );
+    }
+}
