@@ -29,6 +29,8 @@ import matplotlib.pyplot as plt
 
 def load(path, targets):
     t, hip, lft, rft, gl, gr = [], [], [], [], [], []
+    gnd = []  # `grounded`: 1 = the physics reports support, 0 = none
+    has_gnd = False
     lt, rt = [], []  # commanded foot targets (x, y) if wanted
     plan_l, plan_r = [], []  # the placement LAW's swing target x (planLx/planRx)
     has_plan = False
@@ -58,6 +60,9 @@ def load(path, targets):
                 plan_r.append((float(row.get("planRx") or "nan"), -float(row.get("planRy") or "nan")))
             gl.append(int(row["gait_l"]))
             gr.append(int(row["gait_r"]))
+            if "grounded" in row:
+                has_gnd = True
+                gnd.append(int(float(row.get("grounded") or 0)))
     hip = np.array(hip)
     lft = np.array(lft)
     rft = np.array(rft)
@@ -76,6 +81,7 @@ def load(path, targets):
         np.array(vcmd),
         np.array(v_filt) if has_filt else None,
         np.array(v_des) if has_filt else None,
+        np.array(gnd) if has_gnd else None,
     )
 
 
@@ -168,6 +174,7 @@ def main():
         vcmd,
         v_filt,
         v_des,
+        gnd,
     ) = load(path, targets)
 
     # Optional window: everything below (curves, shading, summary) sees only
@@ -187,6 +194,7 @@ def main():
         lt, rt = win(lt), win(rt)
         plan_l, plan_r = win(plan_l), win(plan_r)
         vx, vcmd, v_filt, v_des = win(vx), win(vcmd), win(v_filt), win(v_des)
+        gnd = win(gnd)
 
     # Three time-domain panels share the time axis; the optional terrain-profile
     # panel is spatial (world x, not time), so it gets its own, independent axis.
@@ -198,14 +206,49 @@ def main():
     ax3 = fig.add_subplot(gs[2], sharex=ax1)
     ax_terrain = fig.add_subplot(gs[3]) if terrain is not None else None
 
-    def shade(ax):
-        for sig, c in ((gl, "#ffc2d1"), (gr, "#bfd4ff")):
-            d = np.diff(np.concatenate(([0], sig, [0])))
-            for a, b in zip(np.where(d == 1)[0], np.where(d == -1)[0]):
-                ax.axvspan(t[a], t[min(b, len(t) - 1)], color=c, alpha=0.35, lw=0)
+    # Phase shading. A tick can be in exactly one of three states, and they must
+    # be DISTINGUISHABLE at a glance — the old plot only drew the two swing
+    # signals, so everything else was blank and "double support" (normal, 6 % of
+    # a flat walk) looked identical to "no support at all" (a real fault):
+    #
+    #   left swing   pink
+    #   right swing  blue
+    #   DOUBLE SUPPORT  grey      — both feet down, the normal handover seam
+    #   NO SUPPORT      red hatch — physics reports `grounded == 0` while a gait
+    #                               phase is still assigned: the foot is not
+    #                               holding the ground
+    #
+    # The swing fills go down first, then double support, then the fault layer on
+    # top, so a no-support tick inside a double-support run still reads as red.
+    def spans(ax, sig, color, alpha, hatch=None):
+        d = np.diff(np.concatenate(([0], sig, [0])))
+        for a, b in zip(np.where(d == 1)[0], np.where(d == -1)[0]):
+            ax.axvspan(
+                t[a], t[min(b, len(t) - 1)], color=color, alpha=alpha, lw=0, hatch=hatch
+            )
+
+    def shade(ax, legend=False):
+        spans(ax, gl, "#ffc2d1", 0.35)
+        spans(ax, gr, "#bfd4ff", 0.35)
+        spans(ax, ((gl == 0) & (gr == 0)).astype(int), "#adb5bd", 0.55)
+        if gnd is not None:
+            spans(ax, (gnd == 0).astype(int), "#e03131", 0.55, hatch="///")
+        if legend:
+            from matplotlib.patches import Patch
+
+            handles = [
+                Patch(facecolor="#ffc2d1", alpha=0.6, label="left swing"),
+                Patch(facecolor="#bfd4ff", alpha=0.6, label="right swing"),
+                Patch(facecolor="#adb5bd", alpha=0.8, label="double support"),
+            ]
+            if gnd is not None:
+                handles.append(
+                    Patch(facecolor="#e03131", alpha=0.6, hatch="///", label="no support")
+                )
+            ax.legend(handles=handles, loc="lower left", fontsize=7, ncol=4, framealpha=0.85)
 
     def curves(ax, col, ylab, title=None):
-        shade(ax)  # bands first, so the curves draw on top
+        shade(ax, legend=(col == 1))  # bands first, so the curves draw on top
         ax.plot(t, hip[:, col], lw=1.4, color="k", label="hip P3")
         ax.plot(t, lft[:, col], lw=1.0, color="#d6336c", label="L foot (physics)")
         ax.plot(t, rft[:, col], lw=1.0, color="#1971c2", label="R foot (physics)")

@@ -11,6 +11,24 @@ tools/physics-qa/run_jump_during_walk.sh jumpwalk
 `plot_p3.py`, but the CSV is plain text — open it with `csv.DictReader` and you
 have the controller's own signals.
 
+## Reading the phase shading in `*.hips_feet.png`
+
+Four states, all distinguishable — the plot legends them under the y panel:
+
+| colour | meaning |
+| --- | --- |
+| pink | left foot swinging |
+| blue | right foot swinging |
+| **grey** | **double support** — both feet in stance. Normal: ~6 % of a flat walk, and the handover seam is one tick wide |
+| **red hatch** | **no support** — `grounded == 0` while a gait phase is still assigned. A fault trace: a foot is supposed to be carrying the body and is not |
+
+White means none of the above (outside the gait controller, e.g. standing).
+
+The distinction matters because a *wide* grey band and a red band look alike if
+the plot only draws the two swing signals. On flat the grey is 32 runs of median
+1 tick; on `MAP=slope_stairs` it is 42 runs of median 6 ticks, which is the
+visible "white between the steps". Red is the one to worry about.
+
 ## Frame: Vello **y-down**
 
 Everything is in the physics world frame:
