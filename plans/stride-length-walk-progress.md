@@ -142,6 +142,66 @@ Measured over the whole hill (`v = 120`, tread 40, rise 15, 12 steps each way):
 Foot plans match the terrain to within 0.3 px on the way down and 0.4 px on the
 way up.
 
+### The little circle at touchdown (open — diagnosed, not fixed)
+
+The rendered foot path draws a small loop where it lands, most obvious going
+down. It is real, it is in the telemetry, and it is **not** a planning error:
+the plant is right and the foot gets there.
+
+**What the loop is.** The swing ends on the pose gate, while the physical foot
+is still moving forward at 190–220 px/s. The stance command is then pinned at
+`plan_x` — *behind* the foot. Because the gesture is over, the foot is no longer
+driven forward, but its momentum carries it anyway; the stance servo then drags
+it back to the pin. One handover, printed tick by tick:
+
+```
+  t      gait_l cmd_x    foot_x   vx     plan_x
+ 4.622  1      659.4     654.2   256.1   659.4
+ 4.633  0      660.0     656.9   219.1   660.0   <- swing cut here
+ 4.644  0      660.0     665.8   495.9   660.0   <- +8.9 px in ONE tick
+ 4.667  0      660.0     667.9    45.3   660.0
+ 4.678  0      660.0     667.4     2.3   660.0   <- dragged back
+ 4.700  0      660.0     666.5    24.9   660.0
+```
+
+Forward, overshoot, back. Mean pull-back after the peak: **1.0 px (left) and
+1.3 px (right)** on the hill, against **0.1–0.4 px** on flat.
+
+**Why the descent is worse.** The overshoot itself is universal and harmless —
+fbm overshoots its plan by +7.0 px and stairs by +6.0. What differs is the
+*pull-back*: flat barely has one, terrain does, and the hill has the most. On a
+descent the foot is still descending at handover (`dy` is ~+27 px over the
+swing), so the leg's momentum has a downward component to convert as well.
+
+**Why the swing is cut early.** The pose gate is
+`|foot.x − aim.x| ≤ 3.5 && |foot.y − aim.y| ≤ 8.0` ([`LAND_X_TOLERANCE`],
+[`LAND_Y_TOLERANCE`]). Only **one** plant in the whole run was ended by the
+`1.6×` safety valve (t=7.84); every other swing ended **inside** those
+tolerances. So the gate fires as soon as the foot is merely *close* — with the
+foot still carrying full speed. It has no notion of whether the foot is still
+moving.
+
+**The fix to try (not implemented).** Make the pose gate require arrival, not
+proximity: also require the foot's **speed relative to the body** to be small,
+e.g. `|v_foot − v_body| < ~0.3·v_cmd`. That quantity separates the cases:
+
+| map | median `\|v_foot − v_body\|` at handover | pull-back |
+|---|---|---|
+| fbm | 26.4 | 0.1–0.4 px |
+| hill | 102.5 | 1.0–1.3 px |
+| stairs | 33.9 (p90 335.8) | 1.6–1.8 px |
+
+Flat is already quiet by that measure, so the gate would leave it alone and
+catch the terrain handovers. Absolute foot speed is the wrong signal — flat
+carries ~144 px/s at handover too, so gating on `|v_foot|` would disturb the
+validated flat gait.
+
+The blocker is the safety valve: a speed gate means a foot that *cannot* settle
+would run until the `1.6×` timeout on every step instead of most steps, so the
+valve's margin probably needs to grow alongside it. That is why this is left as
+a documented diagnosis rather than a change: the flat gait is the baseline every
+other measurement here is compared against.
+
 ### The swing arc on a descent (found after the first hill run)
 
 The stride law got the descent's *plants* right, but the live foot lost its arc:
