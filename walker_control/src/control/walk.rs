@@ -79,6 +79,26 @@ const MIN_SWING_CHORD_FRAC: f32 = 0.55;
 /// subtracted on top). Flat never trips it (measured: 0 ticks); terrain does.
 const FOOT_ABOVE_HIP_MAX: f32 = 6.0;
 
+/// How fast the swing foot may still be moving **vertically** when the pose gate
+/// is allowed to end the swing, px/s — disabled.
+///
+/// `f32::INFINITY` means "position only", which is the validated behaviour.
+/// A finite limit was measured and made things WORSE, so it is recorded here so
+/// the idea is not retried blind:
+///
+/// - `MAP=slope_stairs` `grounded == 0` went from 4.8 % of walking ticks to
+///   **17.6 %** (descent 16.0 % -> 38.7 %), and the plant cadence broke
+///   (`80, 80, 80, …` became `79.9, 78.5, 62.0, 129.7, …`).
+/// - The reason is that the foot barely passes through the position box with
+///   `|v_y| ≤ 40`: the commanded arc is bent up by the lift bell and then eased
+///   down to the tread, and the physical particle lags that, so nearly every
+///   swing sat in the box still moving and ran to the `1.6x` safety valve.
+///   Holding the swing open longer made the body leave without support.
+///
+/// The white gaps are real (`grounded` flickering during stance on a descent is
+/// a physical settle problem, not a gate problem) but this is not the lever.
+const ARRIVAL_VY: f32 = f32::INFINITY;
+
 /// How far past its deadline a swing may run while waiting for the physical foot
 /// to converge, as a multiple of `swing_ts_eff`.
 ///
@@ -360,16 +380,26 @@ impl WalkingCtrl {
         if timer >= self.swing_ts_eff * SWING_OVERDRAFT_MAX {
             return true;
         }
-        let foot = fiction.feet[self.swing_leg].pos;
-        // ARRIVED is judged on POSITION only. A velocity term was tried and
-        // rejected: a foot that has genuinely landed is stationary in the WORLD
-        // while the body keeps moving, so `|v_foot − v_body| ≈ v_cmd` at a GOOD
-        // landing and near zero only while the foot is still sweeping with the
-        // hip — the sign is inverted, and gating on it holds every correct swing
-        // open to the safety valve (the `the_swing_ends_when_the_pose_is_reached`
-        // test fails on exactly that fixture). Do not re-add it.
-        (foot.x - self.swing_aim_x).abs() <= LAND_X_TOLERANCE
-            && (foot.y - self.swing_aim_y).abs() <= LAND_Y_TOLERANCE
+        let foot = fiction.feet[self.swing_leg];
+        // ARRIVED is judged on POSITION only.
+        //
+        // Two velocity terms have been tried and both rejected:
+        //
+        // - HORIZONTAL (`|v_x − v_body.x|`): inverted. A foot that has really
+        //   landed is stationary in the WORLD while the body keeps moving, so
+        //   the quantity is ~`v_cmd` at a GOOD landing and ~0 only while the foot
+        //   still sweeps with the hip.
+        // - VERTICAL (`|v_y| ≤ 40`): made contact loss worse, 4.8 % -> 17.6 % of
+        //   ticks ungrounded, because the foot rarely crosses the position box
+        //   already slowed to 40 px/s and every swing then ran to the safety
+        //   valve. See [`ARRIVAL_VY`].
+        //
+        // The real signal would be "the physics has settled this foot", which is
+        // a contact fact, not a kinematic one — the actuator does not expose it
+        // here.
+        (foot.pos.x - self.swing_aim_x).abs() <= LAND_X_TOLERANCE
+            && (foot.pos.y - self.swing_aim_y).abs() <= LAND_Y_TOLERANCE
+            && foot.vel.y.abs() <= ARRIVAL_VY
     }
 
     fn tread_swing_ts(&self, v_cmd: f32, max_dx: f32, tread: f32) -> Option<f32> {

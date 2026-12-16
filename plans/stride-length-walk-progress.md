@@ -175,6 +175,47 @@ Measured over the whole hill (`v = 120`, tread 40, rise 15, 12 steps each way):
 Foot plans match the terrain to within 0.3 px on the way down and 0.4 px on the
 way up.
 
+### The white gaps on a descent (open — diagnosed, two fixes tried and rejected)
+
+In the foot plot the swing bands (blue = right, red = left) are separated by
+thin **white** gaps. White means neither gait flag is set, which should only
+happen mid-air. It does happen mid-air, but not for the reason it looks like:
+
+| leg | ticks | `grounded == 0` | foot vertical speed at handover |
+|---|---|---|---|
+| climb 1 | 666 | 0.8 % | 21 px/s |
+| **descend** | 387 | **16.0 %** | **163 px/s** |
+| climb 3 | 394 | 0.5 % | 2 px/s |
+
+There is **no flight** — `gait_l` and `gait_r` are never both `1`. The physics
+loses contact *during stance* on the descent, one to five ticks at a time, and
+the plot's `grounded`-derived white shows through. Going down, the swing is
+handed over while the foot is still falling at a median 163 px/s, so it lands
+onto the tread moving and the solver needs a few ticks to settle it.
+
+**Two fixes tried, both rejected — do not retry blind:**
+
+1. **Horizontal arrival gate** (`|v_x − v_body.x|` small). Inverted: a foot that
+   has genuinely landed is stationary in the *world* while the body keeps moving,
+   so the quantity is ≈`v_cmd` at a GOOD landing. It would hold every correct
+   swing open to the safety valve; the existing
+   `the_swing_ends_when_the_pose_is_reached_not_when_the_clock_expires` test
+   fails on exactly that fixture.
+
+2. **Vertical arrival gate** (`|v_y| ≤ 40`). Measured *worse*:
+   `grounded == 0` went **4.8 % → 17.6 %** (descent 16.0 % → 38.7 %) and the
+   plant cadence broke (`80, 80, 80 …` → `79.9, 78.5, 62.0, 129.7 …`). The foot
+   rarely crosses the position box already slowed to 40 px/s — the arc is bent up
+   by the lift bell then eased down, and the particle lags that — so nearly every
+   swing ran to the `1.6×` safety valve, leaving the body unsupported longer.
+
+The lever that is *left* is the settle itself: a descent lands with `|v_y| ≈ 163`
+because the vertical ease now rides the clock (`VERT_LEAD` is off going down, see
+the section below). Leading the descent's vertical ease *slightly* — enough to
+reach the tread early and flatten the last third, but not so far that it cancels
+the lift bell — would reduce the landing speed without touching the gate. That is
+untested.
+
 ### The little circle at touchdown (open — diagnosed, not fixed)
 
 The rendered foot path draws a small loop where it lands, most obvious going
