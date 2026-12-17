@@ -294,7 +294,7 @@ fn main() {
             ),
         )
         .add_systems(Update, perf_report)
-        .add_systems(FixedUpdate, (perf_count_sim, log_arms))
+        .add_systems(FixedUpdate, (perf_count_sim, log_arms, log_foot_guards))
         .add_systems(OnEnter(WalkerState::Game), spawn_character)
         .run();
 }
@@ -389,6 +389,15 @@ fn apply_control_env(cfg: &mut walker_control::control::ControlConfig) {
     }
     if let Some(v) = env_f32("MOCAP_SPEED") {
         cfg.mocap_speed = v;
+    }
+    if let Ok(v) = std::env::var("MOCAP_PIN") {
+        cfg.mocap_pin = v.trim() != "0";
+    }
+    if let Ok(v) = std::env::var("MOCAP_HOLD") {
+        cfg.mocap_hold = v.trim() != "0";
+    }
+    if let Ok(v) = std::env::var("MOCAP_HANDS") {
+        cfg.mocap_hands = v.trim() != "0";
     }
     if let Some(v) = env_f32("MOCAP_ARM_LEN") {
         cfg.mocap_arm_len = v;
@@ -986,6 +995,37 @@ fn log_arms(
             format!("sh=({:.1},{:.1}) el=({:.1},{:.1}) hd=({:.1},{:.1})", sh.x, sh.y, el.x, el.y, hd.x, hd.y)
         };
         info!("ARM t={:.3} L {} R {}", time.elapsed_secs(), fmt(&l.particles), fmt(&r.particles));
+    }
+}
+
+/// `GUARD_LOG=1`: print each foot's joint-guard state every 3rd fixed tick as
+/// `GUARD t=.. L armed=0/1 disabled=0/1 R ...`. `armed` = the line-trace guard is
+/// welding that foot to the ground this tick; `disabled` = a controller released it.
+fn log_foot_guards(
+    time: Res<Time<Fixed>>,
+    mut tick: Local<u32>,
+    on: Local<Option<bool>>,
+    legs: Query<(&LeftLegController, &RightLegController)>,
+    p_q: Query<&bevy_vello::integrations::physics::VelloParticle>,
+) {
+    let mut on = on;
+    let enabled = *on.get_or_insert_with(|| std::env::var("GUARD_LOG").map_or(false, |v| v == "1"));
+    if !enabled {
+        return;
+    }
+    *tick += 1;
+    if *tick % 3 != 0 {
+        return;
+    }
+    for (l, r) in &legs {
+        let st = |e: Entity| {
+            p_q.get(e)
+                .map(|p| (p.guard_armed as u8, p.guard_disabled as u8, p.particle.contact_guarded as u8))
+                .unwrap_or((9, 9, 9))
+        };
+        let (la, ld, lg) = st(l.particles[3]);
+        let (ra, rd, rg) = st(r.particles[3]);
+        info!("GUARD t={:.3} L armed={la} disabled={ld} marked={lg} R armed={ra} disabled={rd} marked={rg}", time.elapsed_secs());
     }
 }
 

@@ -59,6 +59,13 @@ pub struct MocapCtrl {
     /// itself backwards through the floor friction (measured on a synthetic
     /// squat: 170 px of drift and a foot lifted 40 px).
     pin_x: [f32; 2],
+    /// Each foot's WORLD y at entry (the floor under it). A planted foot is pinned
+    /// here too: the squat is a lower HIP over fixed feet, never a foot that
+    /// chases the live hip up and down (measured: a planted foot commanded 6 px
+    /// off the floor, and 11 px off it physically, as the hip rose).
+    pin_y: [f32; 2],
+    /// The hip's world y at entry; the commanded hip height is this plus the drop.
+    hip0_y: f32,
     /// The hip's world x at entry, which the horizontal hold servos toward.
     hold_x: f32,
     /// The clip's first frame (the reference the deltas are taken from).
@@ -79,6 +86,8 @@ impl MocapCtrl {
             seeded: false,
             entry_off: [Vec2::ZERO; 2],
             pin_x: [0.0; 2],
+            pin_y: [0.0; 2],
+            hip0_y: 0.0,
             hold_x: 0.0,
             f0,
             entry_lean: 0.0,
@@ -112,7 +121,9 @@ impl Step for MocapCtrl {
             for i in 0..2 {
                 self.entry_off[i] = fiction.feet[i].pos - fiction.hip;
                 self.pin_x[i] = fiction.feet[i].pos.x;
+                self.pin_y[i] = fiction.feet[i].pos.y;
             }
+            self.hip0_y = fiction.hip.y;
             self.entry_lean = fiction.lean;
             self.hold_x = fiction.hip.x;
         }
@@ -134,24 +145,46 @@ impl Step for MocapCtrl {
         // A foot the clip raises well above its lower foot is in the air: free
         // (swing) and hip-relative, not pinned. The lower one stays planted.
         let lowest = s.feet[0][1].max(s.feet[1][1]);
+        let lifted = [0, 1].map(|i| (lowest - s.feet[i][1]) > cfg.mocap_lift_thresh * self.reach);
+        let dy = [0, 1].map(|i| s.feet[i][1] - s0.feet[i][1]);
+
+        // The squat is the HIP going down over feet that stay put: the commanded
+        // hip height is its entry height plus the clip's mean foot-to-hip change
+        // of the planted feet (never above entry — the entry leg is fully
+        // extended — and never more than `mocap_max_drop` below it). The leg IK
+        // and the strut then read their chord from this hip and the pinned foot.
+        let planted: Vec<usize> = (0..2).filter(|&i| !lifted[i]).collect();
+        let mean_dy = if planted.is_empty() {
+            (dy[0] + dy[1]) * 0.5
+        } else {
+            planted.iter().map(|&i| dy[i]).sum::<f32>() / planted.len() as f32
+        };
+        let drop = (-mean_dy).clamp(0.0, cfg.mocap_max_drop.max(0.0));
+        // With `mocap_pin` off the hip target is the live hip and planted feet are
+        // hip-relative (the older behaviour, kept for A/B QA).
+        let hip_t = if cfg.mocap_pin {
+            Vec2::new(fiction.hip.x, self.hip0_y + drop)
+        } else {
+            fiction.hip
+        };
+
         let mut feet = [Vec2::ZERO; 2];
         let mut stance = [true; 2];
         for i in 0..2 {
-            let lifted = (lowest - s.feet[i][1]) > cfg.mocap_lift_thresh * self.reach;
-            stance[i] = !lifted;
-            let dx = (s.feet[i][0] - s0.feet[i][0]) * if lifted { 1.0 } else { cfg.mocap_x_follow } * fwd;
-            let dy = s.feet[i][1] - s0.feet[i][1];
-            // x: the world pin (plus the clip's fore-aft change, default none)
-            // expressed from the CURRENT hip, so the hip drifting restores itself.
-            // A lifted foot follows the clip relative to the hip instead.
-            let x = if lifted {
-                self.entry_off[i].x + dx
+            stance[i] = !lifted[i];
+            let dx = (s.feet[i][0] - s0.feet[i][0]) * if lifted[i] { 1.0 } else { cfg.mocap_x_follow } * fwd;
+            let rel_y = (self.entry_off[i].y + dy[i]).max(self.entry_off[i].y - cfg.mocap_max_drop);
+            let mut off = if lifted[i] {
+                // A swing foot follows the clip relative to the hip.
+                Vec2::new(self.entry_off[i].x + dx, rel_y)
+            } else if cfg.mocap_pin {
+                // A planted foot is a fixed world point (x: plus the clip's
+                // fore-aft change, default none), seen from the commanded hip.
+                Vec2::new(self.pin_x[i] + dx, self.pin_y[i]) - hip_t
             } else {
-                self.pin_x[i] + dx - fiction.hip.x
+                // Older behaviour: x pinned in the world, y hip-relative from the live hip.
+                Vec2::new(self.pin_x[i] + dx - hip_t.x, rel_y)
             };
-            // The hip may only be commanded so far below its entry height.
-            let y = (self.entry_off[i].y + dy).max(self.entry_off[i].y - cfg.mocap_max_drop);
-            let mut off = Vec2::new(x, y);
             off.y = off.y.max(CHORD_MIN);
             // Never longer than the leg already was on entry (the rest stance is
             // fully extended, a hair over the safe fraction), so entry cannot snap.
@@ -159,7 +192,7 @@ impl Step for MocapCtrl {
             if off.length() > max {
                 off *= max / off.length();
             }
-            feet[i] = fiction.hip + off;
+            feet[i] = hip_t + off;
         }
 
         let upper_angle =
@@ -179,7 +212,7 @@ impl Step for MocapCtrl {
 
         ControlOut {
             pose: Pose {
-                hip: fiction.hip,
+                hip: hip_t,
                 left_foot: FootPose {
                     pos: feet[0],
                     stance: stance[0],
@@ -191,12 +224,12 @@ impl Step for MocapCtrl {
                 facing,
                 upper_angle,
                 stance_split: false,
-                left_hand: Some(hand(0)),
-                right_hand: Some(hand(1)),
+                left_hand: cfg.mocap_hands.then(|| hand(0)),
+                right_hand: cfg.mocap_hands.then(|| hand(1)),
                 torso: Some(TorsoPose { lean: upper_angle, chest_bend: 0.0 }),
             },
             hip_vel: hold_v,
-            impulse: Some(Impulse::PlanVel(hold_v)),
+            impulse: cfg.mocap_hold.then_some(Impulse::PlanVel(hold_v)),
             plan: feet,
             mode: LocoMode::Mocap,
             debug: None,
@@ -257,6 +290,29 @@ mod tests {
         assert!(last.pose.upper_angle > 0.4, "lean follows the clip");
         assert!(c.done(), "the clip plus the end hold has played out");
         assert!(last.pose.left_foot.stance && last.pose.right_foot.stance);
+    }
+
+    #[test]
+    fn planted_feet_are_fixed_world_points_and_the_squat_lowers_the_hip() {
+        let cfg = ControlConfig::default();
+        let f = fiction(
+            Vec2::new(0.0, -140.0),
+            [Vec2::new(-33.0, -34.0), Vec2::new(39.5, -37.0)],
+            [true, true],
+            0.0,
+            Vec2::ZERO,
+        );
+        let mut c = ctrl();
+        let first = c.step(&Command::mocap_clip(), &f, &cfg, 0.0, 1.0);
+        let mut last = first;
+        for _ in 0..30 {
+            // The live hip does not move here; only the commands are under test.
+            last = c.step(&Command::mocap_clip(), &f, &cfg, 0.05, 1.0);
+        }
+        assert_eq!(last.pose.left_foot.pos, f.feet[0].pos, "planted foot stays at its world point");
+        assert_eq!(last.pose.right_foot.pos, f.feet[1].pos);
+        assert!(last.pose.hip.y > first.pose.hip.y + 20.0, "the commanded hip goes down (y-down)");
+        assert!(last.pose.hip.y - first.pose.hip.y <= cfg.mocap_max_drop + 1e-3);
     }
 
     #[test]

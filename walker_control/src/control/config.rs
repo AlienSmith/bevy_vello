@@ -243,6 +243,14 @@ pub struct ControlConfig {
     pub mocap_hold_end: f32,
     /// Rig arm length (shoulder to hand), px, used to scale the clip's hand keys.
     pub mocap_arm_len: f32,
+    /// Command the clip's hands (`false` leaves the arms alone; for isolating the
+    /// arms' reaction on the body in QA).
+    pub mocap_hands: bool,
+    /// Emit the horizontal hip hold servo (`false` for isolating it in QA).
+    pub mocap_hold: bool,
+    /// Planted feet are fixed world points under a commanded (lowered) hip. `false`
+    /// is the older behaviour: feet commanded hip-relative from the live hip.
+    pub mocap_pin: bool,
     /// Most the hip may be commanded below its entry height by the clip, px (the
     /// clip's own squat can be far deeper than the rig's legs can fold).
     pub mocap_max_drop: f32,
@@ -451,6 +459,9 @@ impl Default for ControlConfig {
             mocap_speed: 1.0,
             mocap_hold_end: 0.25,
             mocap_arm_len: 110.0,
+            mocap_hands: true,
+            mocap_hold: true,
+            mocap_pin: true,
             mocap_max_drop: 40.0,
             mocap_lift_thresh: 0.12,
             // 6 px: enough to keep the boot off a riser face without visibly
