@@ -396,6 +396,12 @@ fn apply_control_env(cfg: &mut walker_control::control::ControlConfig) {
     if let Some(v) = env_f32("MOCAP_MIN_HEIGHT") {
         cfg.mocap_min_height = v;
     }
+    if let Some(v) = env_f32("MOCAP_MAX_LIFT") {
+        cfg.mocap_max_lift = v;
+    }
+    if let Some(v) = env_f32("MOCAP_FOOT_RAMP") {
+        cfg.mocap_foot_ramp = v;
+    }
     if let Some(v) = env_f32("MOCAP_BLEND_IN") {
         cfg.mocap_blend_in = v;
     }

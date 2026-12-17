@@ -32,6 +32,8 @@
 #   tmp/walker_qa/<TAG>.csv            telemetry (legacy header: scalars + P-channels)
 #   tmp/walker_qa/<TAG>.terrain.csv    terrain-grid DISCOVERY events (t,char,k,x,state,y)
 #   tmp/walker_qa/<TAG>.upper_body.png upper-body plot (waist/chest tilt, hands, snapshot strip)
+#   tmp/walker_qa/<TAG>.body.png       whole-body snapshots over the run with the floor line
+#                                      (plot_body.py; re-run it with --range/--frames to zoom)
 #   tmp/walker_qa/<TAG>.hips_feet.png  plot_p3.py output (hip + feet, gait bands) +
 #                                      a spatial terrain-profile panel reconstructed
 #                                      from the discovery events (continuous ground)
@@ -109,6 +111,9 @@ fi
 # Upper body (waist, chest, hands): its own image so the hip/feet plot stays readable.
 # Skipped quietly for a CSV that predates the upper-body columns.
 python3 tools/physics-qa/plot_upper.py "$CSV" "${PNG%.hips_feet.png}.upper_body.png" || true
+# Whole-body snapshots with the floor line: shows jumps, lifted feet and crouches as they
+# happened. 18 frames over the whole run; zoom with plot_body.py --range T0 T1.
+python3 tools/physics-qa/plot_body.py "$CSV" "${PNG%.hips_feet.png}.body.png" --frames 18 --cols 6 || true
 
 echo "== standing summary"
 python3 - "$CSV" <<'EOF'

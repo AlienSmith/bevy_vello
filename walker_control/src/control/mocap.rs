@@ -65,6 +65,17 @@ pub struct MocapCtrl {
     /// chases the live hip up and down (measured: a planted foot commanded 6 px
     /// off the floor, and 11 px off it physically, as the hip rose).
     pin_y: [f32; 2],
+    /// Whether each foot was a swing foot on the previous tick.
+    prev_lifted: [bool; 2],
+    /// Each foot's commanded world position on the previous tick: the continuity
+    /// reference for re-pinning on landing and for the switch ramp.
+    prev_cmd: [Vec2; 2],
+    /// Where the switch ramp starts from, and seconds since the foot last switched.
+    ramp_from: [Vec2; 2],
+    ramp_t: [f32; 2],
+    /// The clip's foot x when the foot was last planted: a planted foot's fore-aft
+    /// follow is measured from here, not from the clip's first frame.
+    plant_base: [f32; 2],
     /// The hip's world y at entry; the commanded hip height is this plus the drop.
     hip0_y: f32,
     /// The ready pose's hip world y: the planted feet's mean world y minus the
@@ -94,6 +105,11 @@ impl MocapCtrl {
             entry_off: [Vec2::ZERO; 2],
             pin_x: [0.0; 2],
             pin_y: [0.0; 2],
+            prev_lifted: [false; 2],
+            prev_cmd: [Vec2::ZERO; 2],
+            ramp_from: [Vec2::ZERO; 2],
+            ramp_t: [f32::MAX; 2],
+            plant_base: [0.0; 2],
             hip0_y: 0.0,
             ready_y: 0.0,
             since: 0.0,
@@ -125,12 +141,14 @@ impl Step for MocapCtrl {
         dt: f32,
         facing: f32,
     ) -> ControlOut {
-        if !self.seeded {
+        let first = !self.seeded;
+        if first {
             self.seeded = true;
             for i in 0..2 {
                 self.entry_off[i] = fiction.feet[i].pos - fiction.hip;
                 self.pin_x[i] = fiction.feet[i].pos.x;
                 self.pin_y[i] = fiction.feet[i].pos.y;
+                self.prev_cmd[i] = fiction.feet[i].pos;
             }
             self.hip0_y = fiction.hip.y;
             self.ready_y = if cfg.mocap_ready_height > 0.0 {
@@ -167,6 +185,9 @@ impl Step for MocapCtrl {
         };
         let s = f.scaled(&rig);
         let s0 = self.f0.scaled(&rig);
+        if first {
+            self.plant_base = [s0.feet[0][0], s0.feet[1][0]];
+        }
 
         // A foot the clip raises well above its lower foot is in the air: free
         // (swing) and hip-relative, not pinned. The lower one stays planted.
@@ -209,8 +230,25 @@ impl Step for MocapCtrl {
         let mut stance = [true; 2];
         for i in 0..2 {
             stance[i] = !lifted[i];
-            let dx = (s.feet[i][0] - s0.feet[i][0]) * if lifted[i] { 1.0 } else { cfg.mocap_x_follow } * fwd;
-            let rel_y = (self.entry_off[i].y + dy[i]).max(self.entry_off[i].y - cfg.mocap_max_drop);
+            // A foot changing state must not step its target. Landing re-pins it
+            // where it was commanded (not at its entry spot, which can be a whole
+            // stride away); either switch then ramps from the last command.
+            if lifted[i] != self.prev_lifted[i] {
+                if !lifted[i] {
+                    self.pin_x[i] = self.prev_cmd[i].x;
+                    self.plant_base[i] = s.feet[i][0];
+                }
+                self.ramp_from[i] = self.prev_cmd[i];
+                self.ramp_t[i] = 0.0;
+                self.prev_lifted[i] = lifted[i];
+            }
+            let dx = if lifted[i] {
+                s.feet[i][0] - s0.feet[i][0]
+            } else {
+                (s.feet[i][0] - self.plant_base[i]) * cfg.mocap_x_follow
+            } * fwd;
+            let cap = if lifted[i] { cfg.mocap_max_lift } else { cfg.mocap_max_drop };
+            let rel_y = (self.entry_off[i].y + dy[i]).max(self.entry_off[i].y - cap);
             let mut off = if lifted[i] {
                 // A swing foot follows the clip relative to the hip.
                 Vec2::new(self.entry_off[i].x + dx, rel_y)
@@ -229,8 +267,11 @@ impl Step for MocapCtrl {
             if off.length() > max {
                 off *= max / off.length();
             }
-            feet[i] = hip_t + off;
+            self.ramp_t[i] += dt.max(0.0);
+            let w = ramp(self.ramp_t[i], cfg.mocap_foot_ramp);
+            feet[i] = self.ramp_from[i].lerp(hip_t + off, w);
         }
+        self.prev_cmd = feet;
 
         let upper_angle = self.entry_lean * (1.0 - w_in)
             + (f.lean - self.f0.lean) * cfg.mocap_lean_gain * fwd * (1.0 - w_out);
@@ -311,6 +352,7 @@ mod tests {
         c.mocap_ready_height = 0.0;
         c.mocap_blend_in = 0.0;
         c.mocap_blend_out = 0.0;
+        c.mocap_foot_ramp = 0.0;
         c
     }
 
@@ -490,5 +532,88 @@ mod tests {
         assert!((out.pose.hip.y - (feet_y - 88.0)).abs() < 1.0, "back at the ready hip height");
         assert!(out.pose.upper_angle.abs() < 1e-3, "spine vertical again");
         assert!(out.pose.right_hand.is_none(), "hands handed back to the idle pose");
+    }
+
+    /// The left foot lifts, swings a stride forward and lands; the right stays put.
+    fn stride_clip() -> Arc<Anim2d> {
+        let f = |lx: f32, ly: f32| {
+            let mut a = Frame2d::default();
+            a.feet = [[lx, ly], [0.0, 0.9]];
+            a
+        };
+        Arc::new(Anim2d {
+            name: "stride".into(),
+            source: "test".into(),
+            fps: 10.0,
+            frames: vec![f(0.0, 0.9), f(0.9, 0.2), f(0.9, 0.2), f(0.9, 0.9)],
+        })
+    }
+
+    fn run_stride(cfg: &ControlConfig) -> Vec<ControlOut> {
+        let f = standing_fiction();
+        let mut c = MocapCtrl::new(stride_clip(), &LowerBodyConfig::default());
+        (0..40)
+            .map(|_| c.step(&Command::mocap_clip(), &f, cfg, 1.0 / 90.0, 1.0))
+            .collect()
+    }
+
+    #[test]
+    fn a_landing_re_pins_the_foot_where_it_was_commanded_not_at_its_entry_spot() {
+        let cfg = cfg0();
+        let outs = run_stride(&cfg);
+        let entry_x = standing_fiction().feet[0].pos.x;
+        let swing_x = outs
+            .iter()
+            .filter(|o| !o.pose.left_foot.stance)
+            .map(|o| o.pose.left_foot.pos.x)
+            .fold(f32::MIN, f32::max);
+        assert!(swing_x > entry_x + 60.0, "the swing foot must stride forward: {swing_x}");
+        let landed = outs.iter().position(|o| o.pose.left_foot.stance && o.pose.left_foot.pos.x > entry_x + 60.0);
+        let last = outs.last().unwrap().pose.left_foot;
+        assert!(last.stance && landed.is_some(), "the foot lands and is planted");
+        assert!(
+            (last.pos.x - swing_x).abs() < 25.0,
+            "the planted foot stays where it landed ({}), not back at its entry x ({entry_x}); swing reached {swing_x}",
+            last.pos.x
+        );
+    }
+
+    #[test]
+    fn the_foot_target_ramps_instead_of_stepping_at_a_state_switch() {
+        let max_step = |cfg: &ControlConfig| {
+            let outs = run_stride(cfg);
+            outs.windows(2)
+                .map(|w| (w[1].pose.left_foot.pos - w[0].pose.left_foot.pos).length())
+                .fold(0.0f32, f32::max)
+        };
+        let mut stepped = cfg0();
+        stepped.mocap_foot_ramp = 0.0;
+        let mut ramped = cfg0();
+        ramped.mocap_foot_ramp = 0.10;
+        let (a, b) = (max_step(&stepped), max_step(&ramped));
+        assert!(b < a, "the ramp must smooth the switch: ramped {b} vs stepped {a}");
+    }
+
+    #[test]
+    fn a_swing_foot_has_its_own_lift_cap_apart_from_the_squat_depth_cap() {
+        let mut cfg = cfg0();
+        cfg.mocap_max_drop = 5.0; // a tiny squat cap must not flatten the stride
+        cfg.mocap_max_lift = 90.0;
+        let entry_y = standing_fiction().feet[0].pos.y - standing_fiction().hip.y;
+        let outs = run_stride(&cfg);
+        let min_rel = outs
+            .iter()
+            .filter(|o| !o.pose.left_foot.stance)
+            .map(|o| o.pose.left_foot.pos.y - o.pose.hip.y)
+            .fold(f32::MAX, f32::min);
+        assert!(min_rel < entry_y - 30.0, "the swing foot lifts well above the entry offset: {min_rel} vs {entry_y}");
+        let mut capped = cfg.clone();
+        capped.mocap_max_lift = 5.0;
+        let c_min = run_stride(&capped)
+            .iter()
+            .filter(|o| !o.pose.left_foot.stance)
+            .map(|o| o.pose.left_foot.pos.y - o.pose.hip.y)
+            .fold(f32::MAX, f32::min);
+        assert!(c_min > min_rel + 20.0, "a small mocap_max_lift limits the lift: {c_min} vs {min_rel}");
     }
 }

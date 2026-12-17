@@ -269,6 +269,15 @@ pub struct ControlConfig {
     /// Most the hip may be commanded below its entry height by the clip, px (the
     /// clip's own squat can be far deeper than the rig's legs can fold).
     pub mocap_max_drop: f32,
+    /// Most a SWING foot may be commanded above its entry offset from the hip, px.
+    /// Separate from the squat depth cap: a pitch's stride leg is raised to about
+    /// hip height. The chord floor (20 px under the hip) still applies.
+    pub mocap_max_lift: f32,
+    /// Seconds a foot's target takes to ramp from its last commanded position to
+    /// the new target when it switches between planted and swing. A planted foot is
+    /// re-pinned where it lands; without the ramp the target steps and the stiff
+    /// legs turn that into a launch. `<= 0` steps instantly.
+    pub mocap_foot_ramp: f32,
     /// A foot the clip lifts more than this many leg lengths above its lower
     /// foot is a free (swing) foot, not a planted one.
     pub mocap_lift_thresh: f32,
@@ -482,6 +491,8 @@ impl Default for ControlConfig {
             mocap_blend_in: 0.25,
             mocap_blend_out: 0.35,
             mocap_max_drop: 40.0,
+            mocap_max_lift: 90.0,
+            mocap_foot_ramp: 0.10,
             mocap_lift_thresh: 0.12,
             // 6 px: enough to keep the boot off a riser face without visibly
             // inflating the arc. Faded by sin²(πu) so it never blocks touchdown.
