@@ -244,6 +244,9 @@ impl Step for SimpleJumpCtrl {
                 facing,
                 upper_angle: 0.0,
                 stance_split: true,
+                left_hand: None,
+                right_hand: None,
+                torso: None,
             },
             // Horizontal gait authority off; only the vertical launch drive.
             hip_vel: Vec2::ZERO,

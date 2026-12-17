@@ -48,7 +48,7 @@ use bevy_vello::integrations::physics::systems::update_constraint_world;
 use bevy_vello::integrations::physics::{VelloConstraintWorld, VelloParticle};
 use bevy_vello::VelloCollider;
 
-use crate::emit::LegHandles;
+use crate::emit::{ArmHandles, LegHandles};
 use crate::observe::ObserveHandles;
 use crate::script::ScriptTrack;
 use crate::telemetry::legacy_header;
@@ -73,6 +73,12 @@ pub struct AttachWalker {
     pub left: LegHandles,
     /// Right leg, same shape.
     pub right: LegHandles,
+    /// Both arms `(left, right)`, if the rig has them. `None` leaves the arms to
+    /// the arm controller; the walker then never commands a hand.
+    pub arms: Option<(ArmHandles, ArmHandles)>,
+    /// Torso upright couple + spine joint, if the rig has them (`None` ⇒ the
+    /// torso stays the blueprint's vertical couple).
+    pub torso: Option<crate::emit::TorsoHandles>,
 }
 
 /// The entity handles a [`Walker`] needs every tick, stored beside it.
@@ -85,6 +91,10 @@ pub struct WalkerRig {
     pub handles: ObserveHandles,
     pub left: LegHandles,
     pub right: LegHandles,
+    pub arms: Option<(ArmHandles, ArmHandles)>,
+    /// Torso upright couple + spine joint, if the rig has them (`None` ⇒ the
+    /// torso stays the blueprint's vertical couple).
+    pub torso: Option<crate::emit::TorsoHandles>,
 }
 
 /// Desired movement for one character this tick. Written by the host (keyboard,
@@ -175,6 +185,8 @@ pub fn on_attach_walker(trigger: Trigger<AttachWalker>, mut commands: Commands) 
             handles: event.handles,
             left: event.left,
             right: event.right,
+            arms: event.arms,
+            torso: event.torso,
         });
 }
 
@@ -220,6 +232,7 @@ pub fn intent_system(
                     speed: intent.speed,
                     boost: intent.boost,
                     jump: intent.jump,
+                    mocap: false,
                 });
             } else {
                 walker.command = None;
@@ -276,6 +289,8 @@ pub fn actuate_system(
             entity,
             &rig.left,
             &rig.right,
+            rig.arms.as_ref(),
+            rig.torso.as_ref(),
             &particles,
             &mut world,
         );

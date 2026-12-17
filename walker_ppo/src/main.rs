@@ -1034,6 +1034,9 @@ fn attach_walkers(
                 handles,
                 left: left_handles,
                 right: right_handles,
+                // Training never commands the arms.
+                arms: None,
+                torso: None,
             },
             root,
         );

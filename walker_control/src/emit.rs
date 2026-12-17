@@ -12,12 +12,15 @@
 
 use bevy::prelude::*;
 use bevy_vello::integrations::physics::{
-    CharacterAngularConstraintEvent, CharacterDistanceConstraintEvent, VelloConstraintWorld,
-    VelloParticle,
+    CharacterAngularConstraintEvent, CharacterDistanceConstraintEvent,
+    CharacterUprightConstraintEvent, VelloConstraintWorld, VelloParticle,
 };
 use vello_physics::{AngularConstraintConfig, DistanceConstraintConfig};
 
-use crate::actuate::{actuate_tick, Actuation, AngularCommand, DistanceCommand, LegLive, Pose};
+use crate::actuate::{
+    actuate_arms, actuate_tick, spine_command, TorsoLive, Actuation, AngularCommand, ArmCommands, ArmLive, DistanceCommand,
+    LegLive, Pose,
+};
 
 /// One leg's entity handles in the physics world.
 #[derive(Debug, Clone, Copy)]
@@ -31,6 +34,117 @@ pub struct LegHandles {
     pub knee_joint: Entity,
     /// Hip↔foot strut distance joint, if spawned (`None` ⇒ no tether).
     pub strut: Option<Entity>,
+}
+
+/// One arm's entity handles in the physics world. The arm chain is the exact
+/// analogue of a leg: `[P2 (waist ref), P1 (shoulder), elbow, hand]` and two
+/// angular joints, with **no strut**.
+#[derive(Debug, Clone, Copy)]
+pub struct ArmHandles {
+    /// Particles in solver order: `[P2, P1, elbow, hand]`.
+    pub parts: [Entity; 4],
+    /// Shoulder angular joint (`P2-P1-elbow`).
+    pub shoulder_joint: Entity,
+    /// Elbow angular joint (`P1-elbow-hand`).
+    pub elbow_joint: Entity,
+}
+
+impl ArmHandles {
+    /// Read the live arm (positions only).
+    pub fn live(&self, p_q: &Query<&VelloParticle>) -> Option<ArmLive> {
+        let g = |e: Entity| p_q.get(e).ok().map(|p| p.particle.pos);
+        Some(ArmLive {
+            waist: g(self.parts[0])?,
+            shoulder: g(self.parts[1])?,
+            elbow: g(self.parts[2])?,
+            hand: g(self.parts[3])?,
+        })
+    }
+}
+
+/// The torso's physics handles: the upright couple on `P3`/`P2` and the spine
+/// angular joint `P1-P2-P3`, with the particles `[P1, P2, P3]`.
+#[derive(Clone, Copy, Debug)]
+pub struct TorsoHandles {
+    pub parts: [Entity; 3],
+    pub upright_joint: Entity,
+    pub spine_joint: Entity,
+}
+
+/// Drive the torso from the pose: write the upright couple's tilt target and, for
+/// a commanded chest bend, the spine joint. With no `torso` in the pose the lean is
+/// returned to vertical (once), so a finished move does not leave the body tilted.
+/// The couple's compliance is read back and kept, never overwritten.
+pub fn drive_torso(
+    character: Entity,
+    torso: &TorsoHandles,
+    p_q: &Query<&VelloParticle>,
+    pose: &Pose,
+    cfg: &crate::actuate::ActuatorConfig,
+    world: &mut VelloConstraintWorld,
+) {
+    let want = pose.torso.map_or(0.0, |t| t.lean);
+    let cur = world.upright_config(character, torso.upright_joint);
+    if let Some(mut config) = cur {
+        if (config.lean - want).abs() > 1e-6 && want.is_finite() {
+            config.lean = want;
+            world.queue_character_upright_constraints(&CharacterUprightConstraintEvent {
+                character_entity: character,
+                joint_entity: torso.upright_joint,
+                config,
+            });
+        }
+    }
+    let Some(t) = pose.torso else { return };
+    let g = |e: Entity| p_q.get(e).ok().map(|p| p.particle.pos);
+    let (Some(chest), Some(waist), Some(hip)) = (g(torso.parts[0]), g(torso.parts[1]), g(torso.parts[2])) else {
+        return;
+    };
+    if let Some(cmd) = spine_command(&TorsoLive { chest, waist, hip }, t.chest_bend, cfg) {
+        world.queue_character_angular_constraints(&CharacterAngularConstraintEvent {
+            character_entity: character,
+            joint_entity: torso.spine_joint,
+            config: angular_config(&cmd),
+        });
+    }
+}
+
+/// Drive both arms from the pose's hands: read particles, compute the commands,
+/// queue them. A hand the pose leaves `None` (or an arm missing particle data)
+/// contributes nothing, so a weapon or the arm controller keeps its arm.
+pub fn drive_arms(
+    character: Entity,
+    left: &ArmHandles,
+    right: &ArmHandles,
+    p_q: &Query<&VelloParticle>,
+    pose: &Pose,
+    cfg: &crate::actuate::ActuatorConfig,
+    world: &mut VelloConstraintWorld,
+) -> [ArmCommands; 2] {
+    if pose.left_hand.is_none() && pose.right_hand.is_none() {
+        return [ArmCommands::default(); 2];
+    }
+    let (Some(l), Some(r)) = (left.live(p_q), right.live(p_q)) else {
+        return [ArmCommands::default(); 2];
+    };
+    let cmds = actuate_arms(&l, &r, pose, cfg);
+    for (arm, c) in [(left, &cmds[0]), (right, &cmds[1])] {
+        if let Some(cmd) = c.shoulder_joint {
+            world.queue_character_angular_constraints(&CharacterAngularConstraintEvent {
+                character_entity: character,
+                joint_entity: arm.shoulder_joint,
+                config: angular_config(&cmd),
+            });
+        }
+        if let Some(cmd) = c.elbow_joint {
+            world.queue_character_angular_constraints(&CharacterAngularConstraintEvent {
+                character_entity: character,
+                joint_entity: arm.elbow_joint,
+                config: angular_config(&cmd),
+            });
+        }
+    }
+    cmds
 }
 
 impl LegHandles {
@@ -199,6 +313,9 @@ mod tests {
             facing: 1.0,
             upper_angle: 0.1,
             stance_split: false,
+            left_hand: None,
+            right_hand: None,
+            torso: None,
         };
         let live = LegLive {
             waist: Vec2::new(0.0, -180.0),

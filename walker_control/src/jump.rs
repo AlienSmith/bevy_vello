@@ -435,6 +435,9 @@ impl Step for JumpCtrl {
                 // hop; any lean here is drift we would have to fight later.
                 upper_angle: 0.0,
                 stance_split: false,
+                left_hand: None,
+                right_hand: None,
+                torso: None,
             },
             // No horizontal intent: the hip_vel target is zero so telemetry
             // reads the stroke as in-place.

@@ -478,6 +478,9 @@ impl Step for HopCtrl {
                 facing,
                 upper_angle: upper_angle * facing,
                 stance_split: false,
+                left_hand: None,
+                right_hand: None,
+                torso: None,
             },
             // No horizontal intent: an in-place hop.
             hip_vel: Vec2::ZERO,
@@ -871,6 +874,7 @@ mod tests {
             speed: 100.0,
             boost: false,
             jump: true,
+            mocap: false,
         };
         assert_eq!(
             st.decide(Some(both), &f, &cfg, 1.0 / 90.0),

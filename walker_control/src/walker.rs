@@ -36,7 +36,7 @@ use crate::actuate::{ActuatorConfig, LegLive};
 use crate::control::{
     Command, ControlConfig, ControlOut, Controller, Impulse, LocoMode, LocoState, StandingCtrl,
 };
-use crate::emit::{drive_legs, LegHandles};
+use crate::emit::{drive_arms, drive_legs, drive_torso, ArmHandles, LegHandles, TorsoHandles};
 use crate::observe::{Fiction, ObserveConfig, Observer};
 use crate::telemetry::TickRecord;
 
@@ -58,6 +58,9 @@ pub struct WalkerConfig {
     /// corrects the authored expert in the polar action space; `None` keeps the
     /// plain expert stroke. Injected by the training / deploy path only.
     pub jump_residual: Option<crate::jump_residual::JumpResidual>,
+    /// The mocap clip played by [`LocoMode::Mocap`] (`Command::mocap`). `None`
+    /// leaves `control.mocap_available` meaningless; set both together.
+    pub mocap: Option<std::sync::Arc<walker_mocap::Anim2d>>,
 }
 
 /// The actuator's mailbox: the last [`ControlOut`] the controller produced.
@@ -150,6 +153,7 @@ pub fn set_command(w: &mut Walker, dir: Vec2, speed: f32, boost: bool) {
         speed,
         boost,
         jump: false,
+        mocap: false,
     });
 }
 
@@ -246,6 +250,7 @@ pub fn control_stage(w: &mut Walker) {
     let dt = w.observer.fiction.dt;
     let jump_done = w.controller.jump_finished();
     let air_done = w.controller.airborne_finished();
+    let mocap_done = w.controller.mocap_finished();
     let mode = w
         .state
         .decide(w.command, &w.observer.fiction, &w.config.control, dt);
@@ -286,6 +291,26 @@ pub fn control_stage(w: &mut Walker) {
         mode
     };
 
+    // Hand back from a mocap clip once it has played out: to the gait if a move
+    // is held, otherwise to standing (which eases the last commanded pose into
+    // the rest stance).
+    let mode = if mocap_done && w.state.mode == LocoMode::Mocap {
+        let move_threshold = w.config.control.move_threshold;
+        let held = w
+            .command
+            .map_or(false, |c| c.is_move(move_threshold) && !c.mocap);
+        let next = if held {
+            LocoMode::Walking
+        } else {
+            LocoMode::Standing
+        };
+        w.state.mode = next;
+        w.state.since = 0.0;
+        next
+    } else {
+        mode
+    };
+
     if mode != w.controller.mode() {
         // A handoff INTO standing starts from the leg pose the previous mode was
         // already commanding and eases it into the rest stance. The walk hands
@@ -305,7 +330,12 @@ pub fn control_stage(w: &mut Walker) {
         // Hand the policy slot (shared `Arc`, cheap clone) to the learned
         // controller when the machine enters [`LocoMode::Learned`], and to the
         // jump residual when one is injected and the machine enters `Jumping`.
-        w.controller = if mode == LocoMode::Jumping {
+        w.controller = if mode == LocoMode::Mocap {
+            match w.config.mocap.clone() {
+                Some(clip) => Controller::Mocap(crate::control::MocapCtrl::new(clip, &w.config.lower)),
+                None => Controller::for_mode(mode, &w.config.lower, None),
+            }
+        } else if mode == LocoMode::Jumping {
             match w.config.jump_residual.clone() {
                 Some(residual) => Controller::JumpResidual(residual),
                 None => Controller::for_mode(mode, &w.config.lower, w.config.learned.clone()),
@@ -359,6 +389,8 @@ pub fn actuate_stage(
     character: Entity,
     left: &LegHandles,
     right: &LegHandles,
+    arms: Option<&(ArmHandles, ArmHandles)>,
+    torso: Option<&TorsoHandles>,
     p_q: &Query<&VelloParticle>,
     world: &mut VelloConstraintWorld,
 ) {
@@ -385,6 +417,15 @@ pub fn actuate_stage(
         w.observer.fiction.dt,
         world,
     );
+    // Arms go through the same actuator as the legs: a hand the pose commands is
+    // solved by the two-bone IK and emitted as shoulder + elbow joint commands.
+    // The arm controller stays disabled; a hand left `None` is not touched.
+    if let Some(t) = torso {
+        drive_torso(character, t, p_q, &out.pose, &w.config.actuator, world);
+    }
+    if let Some((la, ra)) = arms {
+        drive_arms(character, la, ra, p_q, &out.pose, &w.config.actuator, world);
+    }
     // --- Boost hip thrust: put the launch's forward push on the BODY ---
     // A pose-level push can only move FEET, and a sliding foot delivers almost
     // nothing (measured: 6 px of foot drag → 0.6 px of hip travel). During the

@@ -76,6 +76,22 @@ impl VelloConstraintWorld {
         }
     }
 
+    /// Read an upright couple's current config (compliance + lean), if it exists.
+    pub fn upright_config(&self, character: Entity, joint: Entity) -> Option<UprightConstraintConfig> {
+        self.data
+            .get_group_ref(character)
+            .ok()
+            .and_then(|g| g.get_connect_upright_config(&joint))
+    }
+
+    /// Queue a per-frame update of the upright couple's compliance + lean target
+    /// (the actuator's torso-tilt command). Inert if the joint is not an upright.
+    pub fn queue_character_upright_constraints(&mut self, event: &CharacterUprightConstraintEvent) {
+        if let Ok(group) = self.data.get_group_mut(event.character_entity) {
+            group.set_connect_upright_config(&event.joint_entity, &event.config);
+        }
+    }
+
     pub fn queue_character_angular_constraints(&mut self, event: &CharacterAngularConstraintEvent) {
         if let Ok(group) = self.data.get_group_mut(event.character_entity) {
             group.set_connect_angular_config(&event.joint_entity, &event.config);
@@ -221,6 +237,14 @@ pub struct CharacterAngularConstraintEvent {
     pub config: AngularConstraintConfig,
 }
 
+/// Per-frame update of the upright couple (compliance + lean target).
+#[derive(Event)]
+pub struct CharacterUprightConstraintEvent {
+    pub character_entity: Entity,
+    pub joint_entity: Entity,
+    pub config: UprightConstraintConfig,
+}
+
 #[derive(Event)]
 pub struct CharacterExternalPositionConstraintEvent {
     pub character_entity: Entity,
@@ -262,7 +286,7 @@ impl VelloJoint {
                 ConnectionConstraint::Angular(AngularConstraintConfig::default())
             }
             ConnectionConstraintInitConfig::Upright(_, _, c) => {
-                ConnectionConstraint::Upright(UprightConstraintConfig { compliance: c })
+                ConnectionConstraint::Upright(UprightConstraintConfig { compliance: c, lean: 0.0 })
             }
         };
         Self {

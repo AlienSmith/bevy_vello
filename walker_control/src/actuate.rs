@@ -74,6 +74,65 @@ pub struct Pose {
     /// other controller sets `false`, which keeps the commanded-lean reference
     /// on **both** legs (the standing/boost behaviour).
     pub stance_split: bool,
+    /// Commanded left hand, or `None` to leave the arm alone (a weapon, AI or the
+    /// arm controller may own it). See [`HandPose`].
+    pub left_hand: Option<HandPose>,
+    /// Commanded right hand, same contract as [`Self::left_hand`].
+    pub right_hand: Option<HandPose>,
+    /// Commanded torso attitude, or `None` to leave the upright couple vertical
+    /// and the spine joint alone. See [`TorsoPose`].
+    pub torso: Option<TorsoPose>,
+}
+
+/// The torso as a two-link chain rooted at the hip `P3`: the waist `P3 → P2`
+/// tilts by `lean` (carried by the upright couple's tilt target), and the chest
+/// `P2 → P1` bends by `chest_bend` relative to the waist (the `P1-P2-P3` spine
+/// joint). Both are radians, `+` = toward `+x` (facing already applied). The
+/// legs' hip reference should use the same `lean` (set `Pose::upper_angle` to
+/// it) so they are measured against the tilted waist.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TorsoPose {
+    pub lean: f32,
+    pub chest_bend: f32,
+}
+
+/// Live torso particles for the spine joint.
+#[derive(Debug, Clone, Copy)]
+pub struct TorsoLive {
+    pub chest: Vec2, // P1
+    pub waist: Vec2, // P2
+    pub hip: Vec2,   // P3
+}
+
+/// Spine-joint (`P1-P2-P3`) command for a chest bend: the chest `P1` aims at
+/// the waist axis `P3 → P2` rotated by `bend`, at its live bone length. `None`
+/// when no bend is commanded or the joint is already there.
+pub fn spine_command(live: &TorsoLive, bend: f32, cfg: &ActuatorConfig) -> Option<AngularCommand> {
+    if bend == 0.0 || !bend.is_finite() {
+        return None;
+    }
+    let axis = live.waist - live.hip;
+    let len = (live.chest - live.waist).length();
+    if axis.length() < 1e-3 || len < 1e-3 {
+        return None;
+    }
+    let (s, c) = bend.sin_cos();
+    let a = axis.normalize();
+    let dir = Vec2::new(a.x * c - a.y * s, a.x * s + a.y * c);
+    let target = angle_at(live.waist + dir * len, live.waist, live.hip);
+    let current = angle_at(live.chest, live.waist, live.hip);
+    joint_command(current, target, cfg.spine_compliance, cfg)
+}
+
+/// A commanded hand: its offset from the **live shoulder** (`P1`), px, Vello
+/// y-down, with the facing mirror already applied (`+x` is toward the world's
+/// `+x`). The actuator adds the measured shoulder and solves the two-bone IK, so
+/// a controller states intent in the character's own frame and never needs to
+/// know where the shoulder is. The elbow always bends toward the back of the
+/// body (the mirror of the knee), selected from `Pose::facing`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct HandPose {
+    pub offset: Vec2,
 }
 
 /// A foot target plus its stance state (the strut gate).
@@ -139,6 +198,13 @@ pub struct ActuatorConfig {
     pub strut_active: f32,
     /// Strut compliance while the leg swings (tether rides along, no authority).
     pub strut_idle: f32,
+    /// Fixed shoulder-joint (`P2-P1-elbow`) compliance. Arms carry no body
+    /// weight, so they are far softer than the legs.
+    pub arm_shoulder_compliance: f32,
+    /// Fixed elbow-joint (`P1-elbow-hand`) compliance.
+    pub arm_elbow_compliance: f32,
+    /// Spine joint (`P1-P2-P3`) compliance while a chest bend is commanded.
+    pub spine_compliance: f32,
 }
 
 impl Default for ActuatorConfig {
@@ -155,6 +221,9 @@ impl Default for ActuatorConfig {
             // already adequate, the foot-drag was an angular-stiffness limit.
             strut_active: 1e-6,
             strut_idle: 1e-2,
+            arm_shoulder_compliance: 1e-7,
+            arm_elbow_compliance: 1e-7,
+            spine_compliance: 1e-7,
         }
     }
 }
@@ -191,6 +260,129 @@ pub struct LegCommands {
 pub struct Actuation {
     pub left: LegCommands,
     pub right: LegCommands,
+}
+
+// ---------------------------------------------------------------------------
+// Arms — the same two-bone chain as a leg, driven by the same maths
+// ---------------------------------------------------------------------------
+
+/// Live arm state read from the particles this tick, Vello y-down. The arm
+/// chain is `[P2, P1, elbow, hand]`, the exact analogue of the leg's
+/// `[P2, P3, knee, foot]`: the shoulder (`P1`) plays the hip, the incoming bone
+/// is the upper torso `P1 → P2`, and there is **no strut** (an arm carries no
+/// weight, so only the two joint angles are commanded).
+#[derive(Debug, Clone, Copy)]
+pub struct ArmLive {
+    /// Waist reference particle (`P2`) — carries the shoulder joint's incoming bone.
+    pub waist: Vec2,
+    /// Shoulder particle (`P1`).
+    pub shoulder: Vec2,
+    /// Elbow particle (`P13` / `P10`).
+    pub elbow: Vec2,
+    /// Hand particle (`PRLA` / `PLLA`).
+    pub hand: Vec2,
+}
+
+impl ArmLive {
+    fn upper_len(&self) -> f32 {
+        (self.elbow - self.shoulder).length()
+    }
+    fn fore_len(&self) -> f32 {
+        (self.hand - self.elbow).length()
+    }
+}
+
+/// Commands for one arm's shoulder (`P2-P1-elbow`) and elbow (`P1-elbow-hand`)
+/// joints. `None` = inside the dead zone.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ArmCommands {
+    pub shoulder_joint: Option<AngularCommand>,
+    pub elbow_joint: Option<AngularCommand>,
+}
+
+/// The world hand target the arm aims at: the live shoulder plus the pose's
+/// shoulder-relative offset, clamped to the arm's reach so the IK and the joint
+/// targets never ask for a longer chord than the bones can span.
+pub fn hand_target(live: &ArmLive, hand: HandPose) -> Option<Vec2> {
+    let reach = live.upper_len() + live.fore_len();
+    if reach < 1e-3 || !live.shoulder.is_finite() || !hand.offset.is_finite() {
+        return None;
+    }
+    let off = hand.offset;
+    let d = off.length();
+    let max = reach * 0.999;
+    let off = if d > max && d > 1e-6 { off * (max / d) } else { off };
+    Some(live.shoulder + off)
+}
+
+/// IK elbow target for one arm: the chord is `shoulder → hand target`, the bone
+/// lengths are the live ones, and the elbow is placed on the **posterior** side
+/// of the chord (behind the body for the facing direction) — the mirror of
+/// [`ik_knee_target`]'s anterior knee. One bend side per limb is what a side
+/// view needs: the elbow can only flex one way, so there is never a choice to
+/// make and no flip through a straight arm.
+///
+/// Returns `None` when the bones are degenerate or the inputs are non-finite.
+pub fn ik_elbow_target(facing: f32, hand: HandPose, live: &ArmLive) -> Option<Vec2> {
+    let upper = live.upper_len();
+    let fore = live.fore_len();
+    if upper < 1e-3 || fore < 1e-3 {
+        return None;
+    }
+    let target = hand_target(live, hand)?;
+    let (raw, _eff) = walker_math::solve_leg_ik(live.shoulder, target, upper, fore, 1.0);
+    // `-facing` selects the side opposite the knee's.
+    Some(walker_math::select_anterior_knee(
+        live.shoulder,
+        target,
+        raw,
+        -facing,
+    ))
+}
+
+/// Shoulder + elbow angular commands for one commanded hand.
+pub fn arm_commands(
+    live: &ArmLive,
+    hand: HandPose,
+    facing: f32,
+    cfg: &ActuatorConfig,
+) -> ArmCommands {
+    let mut out = ArmCommands::default();
+    let Some(elbow) = ik_elbow_target(facing, hand, live) else {
+        return out;
+    };
+    let Some(target) = hand_target(live, hand) else {
+        return out;
+    };
+    // The shoulder joint's incoming bone is the upper torso `P1 → P2`.
+    if (live.waist - live.shoulder).length_squared() < 1e-6 {
+        return out;
+    }
+    let theta_sh = angle_at(live.waist, live.shoulder, live.elbow);
+    let theta_el = angle_at(live.shoulder, live.elbow, live.hand);
+    let target_sh = angle_at(live.waist, live.shoulder, elbow);
+    let target_el = angle_at(live.shoulder, elbow, target);
+    out.shoulder_joint = joint_command(theta_sh, target_sh, cfg.arm_shoulder_compliance, cfg);
+    out.elbow_joint = joint_command(theta_el, target_el, cfg.arm_elbow_compliance, cfg);
+    out
+}
+
+/// Arm commands for both hands; a hand the pose does not command (`None`)
+/// yields no commands, leaving that arm to its other owner (weapon, AI).
+pub fn actuate_arms(
+    left: &ArmLive,
+    right: &ArmLive,
+    pose: &Pose,
+    cfg: &ActuatorConfig,
+) -> [ArmCommands; 2] {
+    [
+        pose.left_hand
+            .map(|h| arm_commands(left, h, pose.facing, cfg))
+            .unwrap_or_default(),
+        pose.right_hand
+            .map(|h| arm_commands(right, h, pose.facing, cfg))
+            .unwrap_or_default(),
+    ]
 }
 
 // ---------------------------------------------------------------------------
@@ -437,6 +629,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn spine_command_aims_the_chest_along_the_bent_waist_axis() {
+        let cfg = ActuatorConfig::default();
+        let live = TorsoLive {
+            hip: Vec2::new(0.0, 0.0),
+            waist: Vec2::new(0.0, -60.0),
+            chest: Vec2::new(0.0, -120.0),
+        };
+        assert!(spine_command(&live, 0.0, &cfg).is_none(), "no bend, no command");
+        let cmd = spine_command(&live, 0.5, &cfg).expect("a bend is commanded");
+        // The target must equal the joint angle of a chest rotated +0.5 rad (toward +x).
+        let (s, c) = 0.5f32.sin_cos();
+        let chest = Vec2::new(60.0 * s, -60.0 * c) + live.waist;
+        let want = angle_at(chest, live.waist, live.hip);
+        assert!((cmd.rest_sin.atan2(cmd.rest_cos) - want).abs() < 1e-5);
+        assert!(chest.x > 0.0, "positive bend leans toward +x");
+    }
+
     fn pose_with(left: FootPose, right: FootPose, upper_angle: f32) -> Pose {
         Pose {
             hip: Vec2::new(0.0, -140.0),
@@ -445,6 +655,9 @@ mod tests {
             facing: 1.0,
             upper_angle,
             stance_split: true,
+            left_hand: None,
+            right_hand: None,
+            torso: None,
         }
     }
 
@@ -789,6 +1002,9 @@ mod tests {
                     facing,
                     upper_angle: 0.0,
                     stance_split: true,
+                    left_hand: None,
+                    right_hand: None,
+                    torso: None,
                 },
                 &cfg,
                 1.0 / 90.0,
@@ -914,5 +1130,101 @@ mod tests {
                 );
             }
         }
+    }
+
+    // ---- Arms: the leg's two-bone chain, one bend side, facing-aware ----
+
+    fn arm_hanging() -> ArmLive {
+        // Shoulder `P1` above the waist `P2`; the arm hangs straight down, 55 + 55.
+        let shoulder = Vec2::new(0.0, -70.0);
+        ArmLive {
+            waist: shoulder + Vec2::new(0.0, 35.0),
+            shoulder,
+            elbow: shoulder + Vec2::new(0.0, 55.0),
+            hand: shoulder + Vec2::new(0.0, 110.0),
+        }
+    }
+
+    #[test]
+    fn the_elbow_bends_toward_the_back_of_the_body_for_either_facing() {
+        let live = arm_hanging();
+        // Reach to a point 90 px straight below the shoulder: the elbow must break
+        // BEHIND the body (the mirror of the knee), whichever way it faces.
+        let hand = HandPose {
+            offset: Vec2::new(0.0, 90.0),
+        };
+        let fwd = ik_elbow_target(1.0, hand, &live).unwrap();
+        let back = ik_elbow_target(-1.0, hand, &live).unwrap();
+        assert!(fwd.x < live.shoulder.x - 1.0, "facing +x: elbow behind (-x), got {fwd:?}");
+        assert!(back.x > live.shoulder.x + 1.0, "facing -x: elbow behind (+x), got {back:?}");
+        // And the two are exact mirrors.
+        assert!((fwd.x - live.shoulder.x + (back.x - live.shoulder.x)).abs() < 1e-3);
+        assert!((fwd.y - back.y).abs() < 1e-3);
+    }
+
+    #[test]
+    fn reaching_forward_drops_the_elbow_below_the_chord() {
+        let live = arm_hanging();
+        let hand = HandPose {
+            offset: Vec2::new(90.0, 0.0),
+        };
+        let e = ik_elbow_target(1.0, hand, &live).unwrap();
+        assert!(e.y > live.shoulder.y + 1.0, "forward reach: the elbow hangs below, got {e:?}");
+        // The elbow is exactly the live bone length from the shoulder and the hand.
+        let target = hand_target(&live, hand).unwrap();
+        assert!(((e - live.shoulder).length() - 55.0).abs() < 0.05);
+        assert!(((target - e).length() - 55.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn a_hand_past_the_reach_is_clamped_to_the_arm() {
+        let live = arm_hanging();
+        let far = HandPose {
+            offset: Vec2::new(0.0, 500.0),
+        };
+        let t = hand_target(&live, far).unwrap();
+        assert!((t - live.shoulder).length() <= 110.0);
+        assert!(ik_elbow_target(1.0, far, &live).is_some(), "the IK stays well-defined");
+    }
+
+    #[test]
+    fn an_arm_already_on_target_emits_nothing_and_none_hands_are_left_alone() {
+        let cfg = ActuatorConfig::default();
+        let mut live = arm_hanging();
+        let hand = HandPose {
+            offset: Vec2::new(60.0, 40.0),
+        };
+        // Put the live arm exactly on the IK solution: dead zone, no commands.
+        live.elbow = ik_elbow_target(1.0, hand, &live).unwrap();
+        live.hand = hand_target(&arm_hanging(), hand).unwrap();
+        let c = arm_commands(&live, hand, 1.0, &cfg);
+        assert!(c.shoulder_joint.is_none() && c.elbow_joint.is_none(), "{c:?}");
+        // The hanging arm commanded forward is NOT in the dead zone.
+        let c = arm_commands(&arm_hanging(), hand, 1.0, &cfg);
+        assert!(c.shoulder_joint.is_some() && c.elbow_joint.is_some());
+        // A pose that commands no hand touches neither arm.
+        let pose = Pose {
+            hip: Vec2::ZERO,
+            left_foot: FootPose::default(),
+            right_foot: FootPose::default(),
+            facing: 1.0,
+            upper_angle: 0.0,
+            stance_split: false,
+            left_hand: None,
+            right_hand: None,
+            torso: None,
+        };
+        let out = actuate_arms(&arm_hanging(), &arm_hanging(), &pose, &cfg);
+        for a in out {
+            assert!(a.shoulder_joint.is_none() && a.elbow_joint.is_none());
+        }
+        // Only the commanded hand is driven.
+        let pose = Pose {
+            left_hand: Some(hand),
+            ..pose
+        };
+        let out = actuate_arms(&arm_hanging(), &arm_hanging(), &pose, &cfg);
+        assert!(out[0].shoulder_joint.is_some());
+        assert!(out[1].shoulder_joint.is_none() && out[1].elbow_joint.is_none());
     }
 }

@@ -14,5 +14,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { workspace = true }
 walker_math = { path = "../walker_math" }
 walker_nn = { path = "../walker_nn" }
+walker_mocap = { path = "../walker_mocap" }
 bevy_vello = { path = ".." }
 vello_physics = { workspace = true }

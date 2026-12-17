@@ -38,6 +38,9 @@ pub enum Controller {
     /// the polar action space (`plans/jump-ppo-residual-polar-action.md`). Only
     /// built when a residual policy is injected (`WalkerConfig::jump_residual`).
     JumpResidual(crate::jump_residual::JumpResidual),
+    /// A mocap clip played through the pose seam ([`MocapCtrl`](super::MocapCtrl)).
+    /// Built by `control_stage` (it needs the clip); `for_mode` has none.
+    Mocap(super::mocap::MocapCtrl),
 }
 
 impl Controller {
@@ -71,6 +74,8 @@ impl Controller {
             // `controller_stage`'s `AirborneCtrl::from_pose`. A bare
             // `for_mode` (no previous pose) latches from the measured feet.
             LocoMode::Airborne => Controller::Airborne(AirborneCtrl::default_from_lower()),
+            // No clip available here: stand. `control_stage` builds the real one.
+            LocoMode::Mocap => Controller::Standing(StandingCtrl::new(lower)),
         }
     }
 
@@ -95,6 +100,7 @@ impl Controller {
             Controller::SimpleJump(c) => c.step(cmd, fiction, cfg, dt, facing),
             Controller::Airborne(c) => c.step(cmd, fiction, cfg, dt, facing),
             Controller::JumpResidual(c) => c.step(cmd, fiction, cfg, dt, facing),
+            Controller::Mocap(c) => c.step(cmd, fiction, cfg, dt, facing),
         }
     }
 
@@ -110,6 +116,7 @@ impl Controller {
             Controller::SimpleJump(c) => c.mode(),
             Controller::Airborne(c) => c.mode(),
             Controller::JumpResidual(c) => c.mode(),
+            Controller::Mocap(c) => c.mode(),
         }
     }
 
@@ -184,6 +191,15 @@ impl Controller {
     pub fn airborne_finished(&self) -> bool {
         match self {
             Controller::Airborne(c) => c.finished(),
+            _ => false,
+        }
+    }
+
+    /// Whether the mocap clip has played out and the body should be handed back
+    /// (`true` only for [`Controller::Mocap`]).
+    pub fn mocap_finished(&self) -> bool {
+        match self {
+            Controller::Mocap(c) => c.done(),
             _ => false,
         }
     }
@@ -420,6 +436,8 @@ pub struct LocoState {
     ungrounded_for: f32,
     /// Previous tick's jump intent (rising-edge detect).
     jump_prev: bool,
+    /// Previous tick's mocap command (rising-edge detect: one press plays one clip).
+    mocap_prev: bool,
     /// x of the cliff lip last seen ahead while walking. Latched because the
     /// terrain window is hip-centred and the lip is behind the hip by the time
     /// it matters.
@@ -444,6 +462,7 @@ impl Default for LocoState {
             jump_wait: 0.0,
             ungrounded_for: 0.0,
             jump_prev: false,
+            mocap_prev: false,
             cliff_lip: None,
             stepping_off: false,
             left_ground: false,
@@ -510,7 +529,13 @@ impl LocoState {
         // A held command; anything else counts as no command at all. A jump is
         // held even though its speed is zero — `is_move` alone would filter it
         // out and drop the machine straight back to Standing.
-        let active = cmd.filter(|c| c.jump || c.is_move(cfg.move_threshold));
+        let active = cmd.filter(|c| c.jump || c.mocap || c.is_move(cfg.move_threshold));
+        // A mocap command plays ONE clip per press: the rising edge starts it.
+        // While the command is still held after the clip ends, the body just
+        // stands (no re-trigger, and no walking gait on a zero-speed command).
+        let mocap_intent = cmd.map_or(false, |c| c.mocap) && cfg.mocap_available;
+        let mocap_edge = mocap_intent && !self.mocap_prev;
+        self.mocap_prev = mocap_intent;
 
         // Jump intent: a rising edge ARMS the jump, and it stays armed until the
         // hip is aligned over a stance foot (the gait keeps stepping meanwhile)
@@ -561,6 +586,13 @@ impl LocoState {
             // drop to Standing on command end, so a released key mid-flight
             // never swaps the controller under a ballistic body.
             (LocoMode::SimpleJump, _) => LocoMode::SimpleJump,
+            // The clip owns the body until it has played out; the control stage
+            // hands back (see `Controller::mocap_finished`).
+            (LocoMode::Mocap, _) => LocoMode::Mocap,
+            // Start a clip from a quiet stance, on the press (rising edge).
+            (LocoMode::Standing, Some(_)) if mocap_edge => LocoMode::Mocap,
+            // A held mocap command after the clip: stand, do not walk.
+            (_, Some(c)) if c.mocap => LocoMode::Standing,
             // The fall owns the body until it lands, for the same reason: a
             // released key mid-fall must not swap a rest pose under a ballistic
             // body. Only a grounded tick releases it.
@@ -846,6 +878,50 @@ mod tests {
     }
 
     #[test]
+    fn a_mocap_press_plays_one_clip_and_a_held_command_does_not_retrigger() {
+        let mut cfg = ControlConfig::default();
+        let dt = 1.0 / 90.0;
+        let f = centered();
+        // Without a clip loaded the command is inert: never a mode with no controller.
+        let mut st = LocoState::new();
+        assert_eq!(
+            st.decide(Some(Command::mocap_clip()), &f, &cfg, dt),
+            LocoMode::Standing
+        );
+        cfg.mocap_available = true;
+        let mut st = LocoState::new();
+        // No command yet, then the press: the rising edge starts the clip.
+        st.decide(None, &f, &cfg, dt);
+        assert_eq!(
+            st.decide(Some(Command::mocap_clip()), &f, &cfg, dt),
+            LocoMode::Mocap
+        );
+        // The clip owns the body while it plays, whatever is commanded.
+        assert_eq!(
+            st.decide(Some(Command::mocap_clip()), &f, &cfg, dt),
+            LocoMode::Mocap
+        );
+        // `control_stage` hands back to standing when the clip is done; the
+        // command is still held: it must stand (not walk, not restart).
+        st.mode = LocoMode::Standing;
+        for _ in 0..5 {
+            assert_eq!(
+                st.decide(Some(Command::mocap_clip()), &f, &cfg, dt),
+                LocoMode::Standing,
+                "a held mocap command must not re-trigger or enter the gait"
+            );
+        }
+        // Release, then press again: a fresh clip.
+        st.decide(None, &f, &cfg, dt);
+        assert_eq!(
+            st.decide(Some(Command::mocap_clip()), &f, &cfg, dt),
+            LocoMode::Mocap
+        );
+        // Releasing the key mid-clip must not swap the controller under the body.
+        assert_eq!(st.decide(None, &f, &cfg, dt), LocoMode::Mocap);
+    }
+
+    #[test]
     fn a_contact_blip_over_a_bump_does_not_enter_the_fall() {
         // The strict rule: losing contact is NOT enough, the terrain must show a
         // real edge. On the fbm map every remaining excursion was a 0.8–3.2 px
@@ -1018,6 +1094,7 @@ mod tests {
             speed: 120.0,
             boost: false,
             jump: true,
+            mocap: false,
         };
         assert_eq!(
             st.decide(Some(cmd), &f, &cfg, 1.0 / 90.0),
@@ -1218,6 +1295,7 @@ mod tests {
             speed: cfg.move_threshold * 0.5,
             boost: false,
             jump: false,
+            mocap: false,
         };
         assert_eq!(
             st.decide(Some(stop), &f, &cfg, 1.0 / 90.0),

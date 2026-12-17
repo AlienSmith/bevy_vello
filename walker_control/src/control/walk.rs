@@ -1139,6 +1139,9 @@ impl Step for WalkingCtrl {
                 facing,
                 upper_angle: 0.0,
                 stance_split: true,
+                left_hand: None,
+                right_hand: None,
+                torso: None,
             },
             // The planned root velocity (telemetry; y is the measured motion).
             hip_vel: plan_v,

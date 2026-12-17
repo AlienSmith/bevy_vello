@@ -199,6 +199,9 @@ impl Step for AirborneCtrl {
                 facing,
                 upper_angle: 0.0,
                 stance_split: true,
+                left_hand: None,
+                right_hand: None,
+                torso: None,
             },
             hip_vel: plan_v,
             impulse: super::output::Impulse::plan_vel(plan_v),
@@ -260,6 +263,9 @@ mod tests {
             facing: 1.0,
             upper_angle: 0.0,
             stance_split: true,
+            left_hand: None,
+            right_hand: None,
+            torso: None,
         };
         let mut c = AirborneCtrl::from_pose(&ctrl_pose);
         let fic = falling(
@@ -310,6 +316,9 @@ mod tests {
             facing: 1.0,
             upper_angle: 0.0,
             stance_split: true,
+            left_hand: None,
+            right_hand: None,
+            torso: None,
         };
         let mut c = AirborneCtrl::from_pose(&ctrl_pose);
         let fic = falling(
@@ -345,6 +354,9 @@ mod tests {
             facing: 1.0,
             upper_angle: 0.0,
             stance_split: true,
+            left_hand: None,
+            right_hand: None,
+            torso: None,
         };
         let mut c = AirborneCtrl::from_pose(&ctrl_pose);
         let fic = falling(

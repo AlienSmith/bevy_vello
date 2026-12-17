@@ -351,6 +351,9 @@ impl JumpResidual {
             facing,
             upper_angle,
             stance_split: false,
+            left_hand: None,
+            right_hand: None,
+            torso: None,
         }
     }
 }

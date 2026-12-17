@@ -28,9 +28,24 @@ pub struct Command {
     /// `WalkingCtrl` runs the hop **inside** it, preserving the horizontal
     /// speed — the jump is then a gait event, not a controller handover.
     pub jump: bool,
+    /// Play the loaded mocap clip ([`LocoMode::Mocap`]): a scripted whole-body
+    /// action (scoop, throw) driven from [`walker_mocap::Anim2d`] keys. The
+    /// machine hands back when the clip has finished.
+    pub mocap: bool,
 }
 
 impl Command {
+    /// Convenience: play the loaded mocap clip once.
+    pub fn mocap_clip() -> Self {
+        Self {
+            dir: Vec2::ZERO,
+            speed: 0.0,
+            boost: false,
+            jump: false,
+            mocap: true,
+        }
+    }
+
     /// Convenience: a pure horizontal move command (no launch boost).
     pub fn walk(speed: f32) -> Self {
         let dir = Vec2::new(speed.signum(), 0.0);
@@ -39,6 +54,7 @@ impl Command {
             speed,
             boost: false,
             jump: false,
+            mocap: false,
         }
     }
 
@@ -50,6 +66,7 @@ impl Command {
             speed,
             boost: true,
             jump: false,
+            mocap: false,
         }
     }
 
@@ -60,6 +77,7 @@ impl Command {
             speed: 0.0,
             boost: false,
             jump: true,
+            mocap: false,
         }
     }
 
@@ -74,6 +92,7 @@ impl Command {
             speed,
             boost: false,
             jump: false,
+            mocap: false,
         }
     }
 
@@ -133,6 +152,10 @@ pub enum LocoMode {
     /// grounded tick. Deliberately narrow: it is *not* the jump's flight phase
     /// (that stays inside `SimpleJump`, which owns its own launch and landing).
     Airborne,
+    /// A **mocap clip** ([`crate::control::MocapCtrl`]): a scripted whole-body
+    /// action played from 2D keys. Entered from standing/walking on a
+    /// [`Command::mocap`], hands back when the clip has played out.
+    Mocap,
 }
 
 impl Default for LocoMode {

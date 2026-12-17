@@ -67,6 +67,13 @@ fn default_jump_speed() -> f32 {
     100.0
 }
 
+/// A `mocap` cell: play the loaded mocap clip once (the press starts it; the
+/// cell's `dur` is how long the command is held, which should cover the clip).
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct MocapArgs {
+    pub dur: f32,
+}
+
 /// One script cell. Externally tagged, matching the harness's existing
 /// `command.rs` style: `{ "stand": { .. } }`.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
@@ -87,6 +94,8 @@ pub enum Cell {
     /// would therefore silently replay the pure expert and never run a loaded
     /// checkpoint.
     Jump(JumpArgs),
+    /// Play the loaded mocap clip once (`{ "mocap": { "dur": 6.0 } }`).
+    Mocap(MocapArgs),
 }
 
 impl Cell {
@@ -96,6 +105,7 @@ impl Cell {
             Cell::Stand(a) => a.dur,
             Cell::Move(a) | Cell::Boost(a) => a.dur,
             Cell::Jump(a) => a.dur,
+            Cell::Mocap(a) => a.dur,
         }
     }
 
@@ -108,14 +118,17 @@ impl Cell {
                 speed: a.speed,
                 boost: false,
                 jump: false,
+                mocap: false,
             }),
             Cell::Boost(a) => Some(Command {
                 dir: Vec2::new(a.dir[0], a.dir[1]),
                 speed: a.speed,
                 boost: true,
                 jump: false,
+                mocap: false,
             }),
             Cell::Jump(a) => Some(Command::jump_vertical(a.speed)),
+            Cell::Mocap(_) => Some(Command::mocap_clip()),
         }
     }
 
@@ -126,6 +139,7 @@ impl Cell {
             Cell::Move(_) => "move",
             Cell::Boost(_) => "boost",
             Cell::Jump(_) => "jump",
+            Cell::Mocap(_) => "mocap",
         }
     }
 }
@@ -297,7 +311,8 @@ mod tests {
                 dir: Vec2::new(-1.0, 0.0),
                 speed: 90.0,
                 boost: false,
-                jump: false
+                jump: false,
+                mocap: false
             })
         );
     }

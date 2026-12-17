@@ -227,6 +227,9 @@ impl Step for BoostStartCtrl {
                 // for the whole cell.
                 upper_angle: 0.0,
                 stance_split: false,
+                left_hand: None,
+                right_hand: None,
+                torso: None,
             },
             // The boost commands no velocity: it is a held pose. Telemetry
             // reads the real forward creep only after the walking handover.
@@ -365,6 +368,7 @@ mod tests {
             speed: 120.0,
             boost: true,
             jump: false,
+            mocap: false,
         };
         let mut out = c.step(&west, &f, &cfg, dt, 1.0);
         assert_eq!(

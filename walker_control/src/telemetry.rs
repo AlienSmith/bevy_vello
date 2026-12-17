@@ -167,6 +167,7 @@ pub fn mode_name(mode: LocoMode) -> &'static str {
         LocoMode::Jumping => "jump",
         LocoMode::SimpleJump => "simple_jump",
         LocoMode::Airborne => "airborne",
+        LocoMode::Mocap => "mocap",
     }
 }
 
@@ -495,6 +496,9 @@ pub fn pose_or_default(pose: Option<Pose>, facing: f32) -> Pose {
         facing,
         upper_angle: 0.0,
         stance_split: false,
+        left_hand: None,
+        right_hand: None,
+        torso: None,
     })
 }
 

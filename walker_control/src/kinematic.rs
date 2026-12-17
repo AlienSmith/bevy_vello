@@ -271,6 +271,9 @@ impl Step for KinematicWalkCtrl {
                 facing,
                 upper_angle: 0.0, // the couple owns uprightness; no leg lean
                 stance_split: false,
+                left_hand: None,
+                right_hand: None,
+                torso: None,
             },
             hip_vel: Vec2::new(vx_out, 0.0),
             plan: targets,

@@ -35,7 +35,8 @@ use game_lib::{
         BlueprintCharacterAssetMetaData, SvgCharacterAsset, SvgCharacterAssetManager,
         SvgCharacterAssetMetaData,
     },
-    flush_rows, CharacterRoot, Connectivity, LeftLegController, RightLegController,
+    flush_rows, CharacterRoot, Connectivity, LeftArmController, LeftLegController,
+    RightArmController, RightLegController,
     SpineController, SpineDriveEnabled, VelloCharacterPlugin,
 };
 use std::sync::{Arc, RwLock};
@@ -293,7 +294,7 @@ fn main() {
             ),
         )
         .add_systems(Update, perf_report)
-        .add_systems(FixedUpdate, perf_count_sim)
+        .add_systems(FixedUpdate, (perf_count_sim, log_arms))
         .add_systems(OnEnter(WalkerState::Game), spawn_character)
         .run();
 }
@@ -379,6 +380,19 @@ fn draw_terrain_grid(walkers: Query<&Walker>, mut gizmos: Gizmos) {
 /// Tune the boost shape from env so a lean sweep can test how much stored
 /// fall-energy the handover inherits. Unknown keys ignored.
 fn apply_control_env(cfg: &mut walker_control::control::ControlConfig) {
+    // Mocap clip playback levers (see `ControlConfig::mocap_*`).
+    if let Some(v) = env_f32("MOCAP_X_FOLLOW") {
+        cfg.mocap_x_follow = v;
+    }
+    if let Some(v) = env_f32("MOCAP_LEAN_GAIN") {
+        cfg.mocap_lean_gain = v;
+    }
+    if let Some(v) = env_f32("MOCAP_SPEED") {
+        cfg.mocap_speed = v;
+    }
+    if let Some(v) = env_f32("MOCAP_ARM_LEN") {
+        cfg.mocap_arm_len = v;
+    }
     if let Some(v) = env_f32("BOOST_GATHER_TS") {
         cfg.boost_gather_ts = v;
     }
@@ -764,17 +778,20 @@ fn attach_walker(
     mut commands: Commands,
     policy: Res<PolicySlot>,
     mut collision: ResMut<VelloCollisionWorld>,
+    joints: Query<(Entity, &bevy_vello::integrations::physics::VelloJoint)>,
     roots: Query<(
         Entity,
         &SpineController,
         &LeftLegController,
         &RightLegController,
+        &LeftArmController,
+        &RightArmController,
     )>,
     colliders: Query<(Entity, &Connectivity, &VelloCollider)>,
     walker_q: Query<(), With<walker_control::walker::Walker>>,
     mut attached: Local<std::collections::HashSet<Entity>>,
 ) {
-    for (root, _spine, left, right) in &roots {
+    for (root, spine, left, right, left_arm, right_arm) in &roots {
         if attached.contains(&root) || walker_q.get(root).is_ok() {
             continue;
         }
@@ -794,6 +811,15 @@ fn attach_walker(
             // Feet not assembled yet — retry next frame.
             continue;
         };
+        // The upright couple's proxy joint entity (the blueprint's `Upright/P3_P2`).
+        let upright_joint = joints.iter().find_map(|(e, j)| {
+            (j.root_entity == root
+                && matches!(
+                    j.init_config,
+                    bevy_vello::integrations::physics::ConnectionConstraintInitConfig::Upright(..)
+                ))
+            .then_some(e)
+        });
         let handles = ObserveHandles {
             hip: left.particles[1],
             waist: left.particles[0],
@@ -819,6 +845,24 @@ fn attach_walker(
         // floor while feet hover ~60 px above it). Env levers let a sweep
         // tighten the leg/strut until a commanded foot actually tracks.
         let mut config = WalkerConfig::default();
+        // `MOCAP_CLIP=path.anim2d.json` loads a converted mocap clip; a
+        // `{"mocap": {"dur": N}}` script cell then plays it (LocoMode::Mocap).
+        if let Some(path) = std::env::var("MOCAP_CLIP").ok().filter(|p| !p.trim().is_empty()) {
+            match walker_mocap::Anim2d::load(std::path::Path::new(&path)) {
+                Ok(clip) => {
+                    info!(
+                        "walker_qa: mocap clip '{}' loaded ({} frames @ {} fps, {:.2} s)",
+                        clip.name,
+                        clip.frames.len(),
+                        clip.fps,
+                        clip.duration()
+                    );
+                    config.mocap = Some(Arc::new(clip));
+                    config.control.mocap_available = true;
+                }
+                Err(e) => warn!("walker_qa: MOCAP_CLIP '{path}': {e}; mocap cells will be inert"),
+            }
+        }
         apply_actuator_env(&mut config.actuator);
         apply_control_env(&mut config.control);
         // Rig geometry for the gait math (v10 at scale 0.5): the bones
@@ -885,6 +929,25 @@ fn attach_walker(
                 handles,
                 left: left_handles,
                 right: right_handles,
+                // The arms go through the actuator like the legs; the arm
+                // controller itself stays disabled (`IkMode::Disabled`).
+                torso: upright_joint.map(|u| walker_control::emit::TorsoHandles {
+                    parts: [spine.particles[2], spine.particles[3], spine.particles[4]],
+                    upright_joint: u,
+                    spine_joint: spine.angulars[2],
+                }),
+                arms: Some((
+                    walker_control::emit::ArmHandles {
+                        parts: left_arm.particles,
+                        shoulder_joint: left_arm.joints[0],
+                        elbow_joint: left_arm.joints[1],
+                    },
+                    walker_control::emit::ArmHandles {
+                        parts: right_arm.particles,
+                        shoulder_joint: right_arm.joints[0],
+                        elbow_joint: right_arm.joints[1],
+                    },
+                )),
             },
             root,
         );
@@ -892,6 +955,37 @@ fn attach_walker(
         // Rig is complete — let physics run from the frozen spawn pose.
         collision.paused = false;
         info!("attached walker to character {root:?}");
+    }
+}
+
+/// `ARM_LOG=1`: print each arm's shoulder, elbow and hand (world px, y-down) every
+/// 6th fixed tick, as `ARM t=.. L sh=(..) el=(..) hd=(..) R ...`. The telemetry
+/// CSV carries no arm columns, so this is how a run proves the arms moved.
+fn log_arms(
+    time: Res<Time<Fixed>>,
+    mut tick: Local<u32>,
+    on: Local<Option<bool>>,
+    arms: Query<(&LeftArmController, &RightArmController)>,
+    p_q: Query<&bevy_vello::integrations::physics::VelloParticle>,
+) {
+    let mut on = on;
+    let enabled = *on.get_or_insert_with(|| std::env::var("ARM_LOG").map_or(false, |v| v == "1"));
+    if !enabled {
+        return;
+    }
+    *tick += 1;
+    if *tick % 6 != 0 {
+        return;
+    }
+    let pos = |e: Entity| p_q.get(e).ok().map(|p| p.particle.pos);
+    for (l, r) in &arms {
+        let fmt = |a: &[Entity; 4]| {
+            let (Some(sh), Some(el), Some(hd)) = (pos(a[1]), pos(a[2]), pos(a[3])) else {
+                return "n/a".to_string();
+            };
+            format!("sh=({:.1},{:.1}) el=({:.1},{:.1}) hd=({:.1},{:.1})", sh.x, sh.y, el.x, el.y, hd.x, hd.y)
+        };
+        info!("ARM t={:.3} L {} R {}", time.elapsed_secs(), fmt(&l.particles), fmt(&r.particles));
     }
 }
 

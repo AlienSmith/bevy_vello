@@ -224,6 +224,32 @@ pub struct ControlConfig {
     /// adjacent-column step is 4 px; the stairs cliff is 280 px. A drop this size
     /// is a bump and the gait should just keep walking.
     pub airborne_min_drop: f32,
+    /// A mocap clip is loaded, so a [`Command::mocap`](super::Command) may enter
+    /// [`LocoMode::Mocap`]. Off until the harness/game installs a clip, so a
+    /// mocap command with no clip can never strand the machine in a mode with no
+    /// controller.
+    pub mocap_available: bool,
+    /// Fraction of the clip's foot fore-aft motion (relative to its first frame)
+    /// applied to the planted feet. `0` keeps the feet where they were on entry
+    /// and only the chord/height follows the clip (safest: a planted foot
+    /// dragged along the floor kicks the torso, see `jump_clip`); `1` follows the
+    /// clip fully.
+    pub mocap_x_follow: f32,
+    /// Gain on the clip's torso lean (relative to its first frame).
+    pub mocap_lean_gain: f32,
+    /// Playback speed multiplier (`1` = the clip's own timing).
+    pub mocap_speed: f32,
+    /// Seconds to hold the last frame before handing back.
+    pub mocap_hold_end: f32,
+    /// Rig arm length (shoulder to hand), px, used to scale the clip's hand keys.
+    pub mocap_arm_len: f32,
+    /// Most the hip may be commanded below its entry height by the clip, px (the
+    /// clip's own squat can be far deeper than the rig's legs can fold).
+    pub mocap_max_drop: f32,
+    /// A foot the clip lifts more than this many leg lengths above its lower
+    /// foot is a free (swing) foot, not a planted one.
+    pub mocap_lift_thresh: f32,
+
     /// Swing-foot terrain clearance, px. The commanded swing foot is never
     /// placed lower (larger y) than the highest traced surface between where it
     /// lifted off and where it is now, minus this margin. Without it the foot
@@ -419,6 +445,14 @@ impl Default for ControlConfig {
             // far below the stairs' 40 px risers and 280 px cliff. A contact blip
             // over a bump must not hand the body to the fall controller.
             airborne_min_drop: 20.0,
+            mocap_available: false,
+            mocap_x_follow: 0.0,
+            mocap_lean_gain: 1.0,
+            mocap_speed: 1.0,
+            mocap_hold_end: 0.25,
+            mocap_arm_len: 110.0,
+            mocap_max_drop: 40.0,
+            mocap_lift_thresh: 0.12,
             // 6 px: enough to keep the boot off a riser face without visibly
             // inflating the arc. Faded by sin²(πu) so it never blocks touchdown.
             swing_clearance: 6.0,
