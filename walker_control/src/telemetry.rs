@@ -2,7 +2,10 @@
 //!
 //! The header is [`SCALAR_COLUMNS`] (43 scalars), followed by the measured
 //! particle channels for [`REALITY_PARTICLES`]: the hip (`P3`), both knees
-//! (`P40`/`P41`, position only) and both feet (`PLLL`/`PRLL`).
+//! (`P40`/`P41`, position only), both feet (`PLLL`/`PRLL`), and — position only,
+//! appended last — the chest `P1`, the waist `P2`, both elbows (`P10` left,
+//! `P13` right) and both hands (`PLLA` left, `PRLA` right). The upper-body
+//! particles read `0` on a rig without arm handles (as a missing knee does).
 //!
 //! Columns that no producer fills were **removed**, not exported as zeros:
 //!
@@ -14,8 +17,9 @@
 //! - the hardcoded placeholders (`vphase`, `ext_pin`, `att_rest_cos`,
 //!   `att_rest_sin`) — there is no vertical phase, no pin, and the rest basis is
 //!   always upright;
-//! - the upper-body particles (`P0`, `P1`, `P2`, `P10`, `P13`, `PH`, `PLLA`,
-//!   `PRLA`) and the knee velocities — [`Fiction`] carries no such data.
+//! - the remaining upper-body particles (`P0`, `PH`) and the knee velocities —
+//!   [`Fiction`] carries no such data. (`P1`, `P2`, the elbows and the hands came
+//!   back: the actuator now drives them and reads them live.)
 //!
 //! # The record lives on the character, one writer per field
 //! [`TickRecord`] is a field of [`crate::walker::Walker`], not a shared
@@ -28,6 +32,7 @@
 //! | reality (`v_filt`, measured lean, contacts, `grounded`) | [`crate::walker::observe_stage`] | [`TickRecord::write_reality`] |
 //! | command (`cmd_vx`, `v_des`, gait, `mode`, target feet/hip) | [`crate::walker::control_stage`] | [`TickRecord::write_control`] |
 //! | knees (`tP40`/`tP41`) | [`crate::walker::actuate_stage`] | [`TickRecord::write_knees`] |
+//! | upper body (`P1`,`P2`,`P10`,`P13`,`PLLA`,`PRLA`) | [`crate::walker::actuate_stage`] | [`TickRecord::write_live_upper`] |
 //!
 //! The formatter is the only place a value becomes text, so precision and
 //! column order have one owner: [`TickRecord::format`].
@@ -50,6 +55,7 @@
 //! | `ang_mom`,`omega_com` | `Fiction.ang_momentum` / `Fiction.omega_com` (ALIPM) |
 //! | `P3`,`PLLL`,`PRLL` | measured hip/feet (`x,y,vx,vy`) |
 //! | `P40`,`P41` | measured knee positions (`x,y`) |
+//! | `P1`,`P2`,`P10`,`P13`,`PLLA`,`PRLA` | measured chest, waist, elbows, hands (`x,y`) |
 //!
 //! # Frame
 //! Everything here is Vello **y-down**, the frame the old `t*` columns were
@@ -121,7 +127,9 @@ const TARGET_NAMES: [&str; 5] = ["tP3", "tP40", "tP41", "tPLLL", "tPRLL"];
 /// The measured particle groups written after the scalar block, in the old
 /// `V10_PARTICLES` relative order. Only the particles [`Fiction`] carries are
 /// present; the upper body is gone.
-pub const REALITY_PARTICLES: [&str; 5] = ["P3", "P40", "P41", "PRLL", "PLLL"];
+pub const REALITY_PARTICLES: [&str; 11] = [
+    "P3", "P40", "P41", "PRLL", "PLLL", "P1", "P2", "P10", "P13", "PLLA", "PRLA",
+];
 
 const PARTICLE_POS_ONLY: [&str; 2] = ["x", "y"];
 const PARTICLE_POS_VEL: [&str; 4] = ["x", "y", "vx", "vy"];
@@ -130,7 +138,7 @@ const PARTICLE_POS_VEL: [&str; 4] = ["x", "y", "vx", "vy"];
 /// hip and feet also carry velocity.
 fn particle_components(name: &str) -> &'static [&'static str] {
     match name {
-        "P40" | "P41" => &PARTICLE_POS_ONLY,
+        "P40" | "P41" | "P1" | "P2" | "P10" | "P13" | "PLLA" | "PRLA" => &PARTICLE_POS_ONLY,
         _ => &PARTICLE_POS_VEL,
     }
 }
@@ -231,6 +239,10 @@ pub struct TickRecord {
     /// Measured knee positions `[left (P40), right (P41)]`, live from the
     /// particles at the actuate tick. Written by [`Self::write_live_knees`].
     pub real_knees: [Vec2; 2],
+    /// Measured upper-body particles `[P1, P2, P10, P13, PLLA, PRLA]` (chest,
+    /// waist, left elbow, right elbow, left hand, right hand). Written by
+    /// [`Self::write_live_upper`]; zeros when the rig has no arm handles.
+    pub real_upper: [Vec2; 6],
 
     // ---- written by `control_stage` (command block) ----
     /// Commanded hip velocity x (the `cmd_vx` / `tP3vx` signal).
@@ -281,6 +293,7 @@ impl Default for TickRecord {
             real_feet: [Vec2::ZERO; 2],
             real_feet_vel: [Vec2::ZERO; 2],
             real_knees: [Vec2::ZERO; 2],
+            real_upper: [Vec2::ZERO; 6],
             cmd_vx: 0.0,
             v_des: 0.0,
             stance: [true; 2],
@@ -346,6 +359,12 @@ impl TickRecord {
         self.real_knees = knees;
     }
 
+    /// Record the MEASURED chest/waist/elbows/hands from the live particles, in
+    /// the order `[P1, P2, P10, P13, PLLA, PRLA]`.
+    pub fn write_live_upper(&mut self, upper: [Vec2; 6]) {
+        self.real_upper = upper;
+    }
+
     /// Clear the tick-scoped blocks so a stalled stage cannot report last tick's
     /// values. The FD history survives by design (it is the derivative's
     /// memory).
@@ -360,6 +379,7 @@ impl TickRecord {
         self.real_feet = [Vec2::ZERO; 2];
         self.real_feet_vel = [Vec2::ZERO; 2];
         self.real_knees = [Vec2::ZERO; 2];
+        self.real_upper = [Vec2::ZERO; 6];
         self.v_filt = 0.0;
         self.body_theta = 0.0;
         self.cmd_vx = 0.0;
@@ -468,6 +488,12 @@ impl TickRecord {
                 "P41" => (self.real_knees[1], Vec2::ZERO),
                 "PLLL" => (self.real_feet[0], self.real_feet_vel[0]),
                 "PRLL" => (self.real_feet[1], self.real_feet_vel[1]),
+                "P1" => (self.real_upper[0], Vec2::ZERO),
+                "P2" => (self.real_upper[1], Vec2::ZERO),
+                "P10" => (self.real_upper[2], Vec2::ZERO),
+                "P13" => (self.real_upper[3], Vec2::ZERO),
+                "PLLA" => (self.real_upper[4], Vec2::ZERO),
+                "PRLA" => (self.real_upper[5], Vec2::ZERO),
                 _ => unreachable!("REALITY_PARTICLES is exhaustive"),
             };
             for comp in particle_components(name) {
@@ -581,6 +607,32 @@ mod tests {
     }
 
     #[test]
+    fn the_upper_body_particles_export_position_only_in_their_own_columns() {
+        let mut rec = TickRecord::default();
+        rec.write_live_upper([
+            Vec2::new(1.0, 2.0),
+            Vec2::new(3.0, 4.0),
+            Vec2::new(5.0, 6.0),
+            Vec2::new(7.0, 8.0),
+            Vec2::new(9.0, 10.0),
+            Vec2::new(11.0, 12.0),
+        ]);
+        let rows = rec.format(1.0 / 90.0);
+        for (name, x, y) in [
+            ("P1", "1.00", "2.00"),
+            ("P2", "3.00", "4.00"),
+            ("P10", "5.00", "6.00"),
+            ("P13", "7.00", "8.00"),
+            ("PLLA", "9.00", "10.00"),
+            ("PRLA", "11.00", "12.00"),
+        ] {
+            assert_eq!(value(&rows, &format!("{name}x")), x);
+            assert_eq!(value(&rows, &format!("{name}y")), y);
+            assert!(!rows.iter().any(|(k, _)| *k == format!("{name}vx")), "{name} has no velocity");
+        }
+    }
+
+    #[test]
     fn an_unwritten_record_is_all_zeros_and_still_rectangular() {
         let mut rec = TickRecord::default();
         let rows = rec.format(1.0 / 90.0);
@@ -596,8 +648,9 @@ mod tests {
         // Unwritten reality channels are zero-filled too.
         assert_eq!(value(&rows, "P3x"), "0.00");
         assert_eq!(value(&rows, "PLLLvx"), "0.00");
+        assert_eq!(value(&rows, "PRLAx"), "0.00", "upper body reads zero until written");
         // The removed placeholder columns are gone, not zero-exported.
-        for gone in ["body_theta", "vphase", "ext_pin", "P1x", "PHx"] {
+        for gone in ["body_theta", "vphase", "ext_pin", "PHx", "P0x"] {
             assert!(
                 !rows.iter().any(|(k, _)| k == gone),
                 "{gone} must not be exported"

@@ -423,6 +423,15 @@ pub fn actuate_stage(
     if let Some(t) = torso {
         drive_torso(character, t, p_q, &out.pose, &w.config.actuator, world);
     }
+    // Measured chest/waist/elbows/hands for the CSV, from the same live snapshot
+    // the arm commands use (zeros on a rig without arm handles).
+    if let Some((la, ra)) = arms {
+        if let (Some(l), Some(r)) = (la.live(p_q), ra.live(p_q)) {
+            w.telemetry.write_live_upper([
+                l.shoulder, l.waist, l.elbow, r.elbow, l.hand, r.hand,
+            ]);
+        }
+    }
     if let Some((la, ra)) = arms {
         drive_arms(character, la, ra, p_q, &out.pose, &w.config.actuator, world);
     }

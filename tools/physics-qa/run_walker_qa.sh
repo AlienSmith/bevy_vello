@@ -31,6 +31,7 @@
 # Artifacts:
 #   tmp/walker_qa/<TAG>.csv            telemetry (legacy header: scalars + P-channels)
 #   tmp/walker_qa/<TAG>.terrain.csv    terrain-grid DISCOVERY events (t,char,k,x,state,y)
+#   tmp/walker_qa/<TAG>.upper_body.png upper-body plot (waist/chest tilt, hands, snapshot strip)
 #   tmp/walker_qa/<TAG>.hips_feet.png  plot_p3.py output (hip + feet, gait bands) +
 #                                      a spatial terrain-profile panel reconstructed
 #                                      from the discovery events (continuous ground)
@@ -105,6 +106,9 @@ if [ -f "$TERRAIN" ]; then
 else
   python3 tools/physics-qa/plot_p3.py "$CSV" "$PNG"
 fi
+# Upper body (waist, chest, hands): its own image so the hip/feet plot stays readable.
+# Skipped quietly for a CSV that predates the upper-body columns.
+python3 tools/physics-qa/plot_upper.py "$CSV" "${PNG%.hips_feet.png}.upper_body.png" || true
 
 echo "== standing summary"
 python3 - "$CSV" <<'EOF'
