@@ -251,6 +251,21 @@ pub struct ControlConfig {
     /// Planted feet are fixed world points under a commanded (lowered) hip. `false`
     /// is the older behaviour: feet commanded hip-relative from the live hip.
     pub mocap_pin: bool,
+    /// The mutual pose every clip starts and ends from: the hip this far above the
+    /// planted feet (px, vertical), spine vertical, arms at the idle pose. The
+    /// walk's own hip height, so walk, stand and clip share a posture. `<= 0`
+    /// skips the ready pose and uses the entry stance.
+    pub mocap_ready_height: f32,
+    /// Lowest the hip may be commanded above the planted feet during a clip (px).
+    /// The clip's squat is capped to `mocap_ready_height - mocap_min_height` below
+    /// the ready pose; folding the legs deeper than ~60 px made both feet hop.
+    pub mocap_min_height: f32,
+    /// Seconds to ease from the entry state into the ready pose and then the
+    /// clip's first frame.
+    pub mocap_blend_in: f32,
+    /// Seconds to ease from the clip's last frame back to the ready pose before
+    /// handing back to Standing.
+    pub mocap_blend_out: f32,
     /// Most the hip may be commanded below its entry height by the clip, px (the
     /// clip's own squat can be far deeper than the rig's legs can fold).
     pub mocap_max_drop: f32,
@@ -462,6 +477,10 @@ impl Default for ControlConfig {
             mocap_hands: true,
             mocap_hold: true,
             mocap_pin: true,
+            mocap_ready_height: 88.0,
+            mocap_min_height: 70.0,
+            mocap_blend_in: 0.25,
+            mocap_blend_out: 0.35,
             mocap_max_drop: 40.0,
             mocap_lift_thresh: 0.12,
             // 6 px: enough to keep the boot off a riser face without visibly

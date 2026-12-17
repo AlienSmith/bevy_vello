@@ -29,6 +29,7 @@ use crate::actuate::{FootPose, HandPose, Pose, TorsoPose};
 use crate::observe::Fiction;
 
 use super::command::{Command, LocoMode};
+use super::math::smoothstep01;
 use super::config::ControlConfig;
 use super::output::{ControlOut, Impulse};
 use super::step::Step;
@@ -66,6 +67,12 @@ pub struct MocapCtrl {
     pin_y: [f32; 2],
     /// The hip's world y at entry; the commanded hip height is this plus the drop.
     hip0_y: f32,
+    /// The ready pose's hip world y: the planted feet's mean world y minus the
+    /// ready height. The in-blend lowers the hip here before the clip plays.
+    ready_y: f32,
+    /// Real seconds since the controller started (the blends run on this; the
+    /// clip time `t` starts after the in-blend and is speed-scaled).
+    since: f32,
     /// The hip's world x at entry, which the horizontal hold servos toward.
     hold_x: f32,
     /// The clip's first frame (the reference the deltas are taken from).
@@ -88,6 +95,8 @@ impl MocapCtrl {
             pin_x: [0.0; 2],
             pin_y: [0.0; 2],
             hip0_y: 0.0,
+            ready_y: 0.0,
+            since: 0.0,
             hold_x: 0.0,
             f0,
             entry_lean: 0.0,
@@ -124,14 +133,31 @@ impl Step for MocapCtrl {
                 self.pin_y[i] = fiction.feet[i].pos.y;
             }
             self.hip0_y = fiction.hip.y;
+            self.ready_y = if cfg.mocap_ready_height > 0.0 {
+                (self.pin_y[0] + self.pin_y[1]) * 0.5 - cfg.mocap_ready_height
+            } else {
+                fiction.hip.y
+            };
             self.entry_lean = fiction.lean;
             self.hold_x = fiction.hip.x;
         }
-        self.t += dt.max(0.0) * cfg.mocap_speed.max(0.0);
+        // Timeline (real seconds): ease in to the ready pose and the clip's first
+        // frame, play the clip, hold its last frame, ease back out to the ready
+        // pose, then hand back. The blends are targets the physics follows, so the
+        // body moves between them dynamically rather than being keyed.
+        self.since += dt.max(0.0);
         let dur = self.clip.duration();
-        if self.t >= dur + cfg.mocap_hold_end.max(0.0) {
+        let t_in = cfg.mocap_blend_in.max(0.0);
+        let t_out = cfg.mocap_blend_out.max(0.0);
+        let speed = cfg.mocap_speed.max(1e-3);
+        self.t = ((self.since - t_in).max(0.0) * speed).min(dur);
+        let t_end = t_in + dur / speed + cfg.mocap_hold_end.max(0.0);
+        if self.since >= t_end + t_out {
             self.done = true;
         }
+        let ramp = |x: f32, len: f32| if len <= 1e-6 { (x >= 0.0) as u8 as f32 } else { smoothstep01((x / len).clamp(0.0, 1.0)) };
+        let w_in = ramp(self.since, t_in);
+        let w_out = ramp(self.since - t_end, t_out);
 
         let f = self.clip.sample(self.t.min(dur)).unwrap_or(self.f0);
         let fwd = if facing < 0.0 { -1.0 } else { 1.0 };
@@ -159,11 +185,22 @@ impl Step for MocapCtrl {
         } else {
             planted.iter().map(|&i| dy[i]).sum::<f32>() / planted.len() as f32
         };
-        let drop = (-mean_dy).clamp(0.0, cfg.mocap_max_drop.max(0.0));
+        // With a ready pose the squat is capped by the lowest hip height allowed
+        // above the feet, not by a distance from the entry stance (the ready pose is
+        // itself below the entry stance); without one, by `mocap_max_drop`.
+        let max_drop = if cfg.mocap_ready_height > 0.0 {
+            (cfg.mocap_ready_height - cfg.mocap_min_height).max(0.0)
+        } else {
+            cfg.mocap_max_drop.max(0.0)
+        };
+        let drop = (-mean_dy).clamp(0.0, max_drop);
         // With `mocap_pin` off the hip target is the live hip and planted feet are
         // hip-relative (the older behaviour, kept for A/B QA).
         let hip_t = if cfg.mocap_pin {
-            Vec2::new(fiction.hip.x, self.hip0_y + drop)
+            Vec2::new(
+                fiction.hip.x,
+                self.hip0_y + (self.ready_y - self.hip0_y) * w_in + drop * (1.0 - w_out),
+            )
         } else {
             fiction.hip
         };
@@ -195,11 +232,17 @@ impl Step for MocapCtrl {
             feet[i] = hip_t + off;
         }
 
-        let upper_angle =
-            self.entry_lean + (f.lean - self.f0.lean) * cfg.mocap_lean_gain * fwd;
+        let upper_angle = self.entry_lean * (1.0 - w_in)
+            + (f.lean - self.f0.lean) * cfg.mocap_lean_gain * fwd * (1.0 - w_out);
 
         // Hands: the clip's hand-from-shoulder offset, in px for this rig and
         // mirrored for facing. The actuator adds the live shoulder and does the IK.
+        // The hands are commanded only while the clip plays (the in-blend, the clip
+        // and its held last frame). Before and after, the pose leaves them `None`
+        // and the actuator holds its idle arm pose, so the controller provides
+        // just the target and the joints, IK and physics carry the arm between
+        // the idle pose and the clip.
+        let hands_on = cfg.mocap_hands && self.since >= t_in && self.since < t_end;
         let hand = |i: usize| HandPose {
             offset: Vec2::new(s.hands[i][0] * fwd, s.hands[i][1]),
         };
@@ -224,8 +267,8 @@ impl Step for MocapCtrl {
                 facing,
                 upper_angle,
                 stance_split: false,
-                left_hand: cfg.mocap_hands.then(|| hand(0)),
-                right_hand: cfg.mocap_hands.then(|| hand(1)),
+                left_hand: hands_on.then(|| hand(0)),
+                right_hand: hands_on.then(|| hand(1)),
                 torso: Some(TorsoPose { lean: upper_angle, chest_bend: 0.0 }),
             },
             hip_vel: hold_v,
@@ -261,13 +304,23 @@ mod tests {
         })
     }
 
+    /// The pure-clip config: no ready pose and no blends, so the tests read the
+    /// clip's own motion. The blend and ready behaviour has its own tests below.
+    fn cfg0() -> ControlConfig {
+        let mut c = ControlConfig::default();
+        c.mocap_ready_height = 0.0;
+        c.mocap_blend_in = 0.0;
+        c.mocap_blend_out = 0.0;
+        c
+    }
+
     fn ctrl() -> MocapCtrl {
         MocapCtrl::new(clip(), &LowerBodyConfig::default())
     }
 
     #[test]
     fn entry_does_not_snap_and_the_squat_follows_the_clip() {
-        let cfg = ControlConfig::default();
+        let cfg = cfg0();
         let f = fiction(
             Vec2::new(0.0, -140.0),
             [Vec2::new(-33.0, -34.0), Vec2::new(39.5, -37.0)],
@@ -282,19 +335,22 @@ mod tests {
         assert!((got - entry).length() < 0.5, "entry must not snap: {got:?} vs {entry:?}");
         // End of the clip: the chord shortened by the clip's change (0.35 leg).
         let mut last = first;
-        for _ in 0..30 {
+        for _ in 0..4 {
             last = c.step(&Command::mocap_clip(), &f, &cfg, 0.05, 1.0);
         }
         let end = last.pose.left_foot.pos - last.pose.hip;
         assert!(end.y < entry.y - 20.0, "the legs must fold with the clip: {end:?}");
         assert!(last.pose.upper_angle > 0.4, "lean follows the clip");
+        for _ in 0..30 {
+            last = c.step(&Command::mocap_clip(), &f, &cfg, 0.05, 1.0);
+        }
         assert!(c.done(), "the clip plus the end hold has played out");
         assert!(last.pose.left_foot.stance && last.pose.right_foot.stance);
     }
 
     #[test]
     fn planted_feet_are_fixed_world_points_and_the_squat_lowers_the_hip() {
-        let cfg = ControlConfig::default();
+        let cfg = cfg0();
         let f = fiction(
             Vec2::new(0.0, -140.0),
             [Vec2::new(-33.0, -34.0), Vec2::new(39.5, -37.0)],
@@ -305,7 +361,7 @@ mod tests {
         let mut c = ctrl();
         let first = c.step(&Command::mocap_clip(), &f, &cfg, 0.0, 1.0);
         let mut last = first;
-        for _ in 0..30 {
+        for _ in 0..4 {
             // The live hip does not move here; only the commands are under test.
             last = c.step(&Command::mocap_clip(), &f, &cfg, 0.05, 1.0);
         }
@@ -317,7 +373,7 @@ mod tests {
 
     #[test]
     fn feet_x_stays_planted_by_default() {
-        let cfg = ControlConfig::default();
+        let cfg = cfg0();
         assert_eq!(cfg.mocap_x_follow, 0.0);
         let mut a = Frame2d::default();
         let mut b = Frame2d::default();
@@ -346,7 +402,7 @@ mod tests {
 
     #[test]
     fn hands_are_shoulder_relative_and_mirrored_by_facing() {
-        let cfg = ControlConfig::default();
+        let cfg = cfg0();
         let f = fiction(
             Vec2::new(0.0, -140.0),
             [Vec2::new(-33.0, -34.0), Vec2::new(39.5, -37.0)],
@@ -356,12 +412,12 @@ mod tests {
         );
         let mut c = ctrl();
         let mut out = c.step(&Command::mocap_clip(), &f, &cfg, 0.0, 1.0);
-        for _ in 0..30 {
+        for _ in 0..4 {
             out = c.step(&Command::mocap_clip(), &f, &cfg, 0.05, 1.0);
         }
         let right_facing = out.pose.left_hand.expect("the clip commands the hands").offset;
         let mut c = ctrl();
-        for _ in 0..30 {
+        for _ in 0..4 {
             out = c.step(&Command::mocap_clip(), &f, &cfg, 0.05, -1.0);
         }
         let left_facing = out.pose.left_hand.unwrap().offset;
@@ -369,5 +425,70 @@ mod tests {
         assert!((right_facing.x - 0.5 * cfg.mocap_arm_len).abs() < 1.0);
         assert!((left_facing.x + 0.5 * cfg.mocap_arm_len).abs() < 1.0);
         assert!((right_facing.y - 0.5 * cfg.mocap_arm_len).abs() < 1.0);
+    }
+
+    fn standing_fiction() -> Fiction {
+        fiction(
+            Vec2::new(0.0, -140.0),
+            [Vec2::new(-33.0, -34.0), Vec2::new(39.5, -37.0)],
+            [true, true],
+            0.0,
+            Vec2::ZERO,
+        )
+    }
+
+    #[test]
+    fn the_in_blend_lowers_the_hip_to_the_ready_height_before_the_clip_moves() {
+        let mut cfg = ControlConfig::default();
+        cfg.mocap_blend_in = 0.2;
+        cfg.mocap_ready_height = 88.0;
+        let f = standing_fiction();
+        let mut c = ctrl();
+        let first = c.step(&Command::mocap_clip(), &f, &cfg, 0.0, 1.0);
+        let mut mid = first;
+        for _ in 0..4 {
+            mid = c.step(&Command::mocap_clip(), &f, &cfg, 0.05, 1.0);
+        }
+        // Foot world y is pinned at entry (hip y + 34 / 37 below it); the ready hip
+        // sits `mocap_ready_height` above the mean of those.
+        let feet_y = (f.feet[0].pos.y + f.feet[1].pos.y) * 0.5;
+        assert!(
+            (mid.pose.hip.y - (feet_y - 88.0)).abs() < 1.0,
+            "ready hip {} vs {}",
+            mid.pose.hip.y,
+            feet_y - 88.0
+        );
+        assert!(mid.pose.hip.y > first.pose.hip.y + 10.0, "it moved down from the entry stance");
+        assert!(mid.pose.upper_angle.abs() < 1e-3, "spine vertical in the ready pose");
+        // Before the clip plays the hands are left `None`: the actuator holds its idle
+        // arm pose, so the controller commands no hand during the in-blend.
+        assert!(first.pose.left_hand.is_none() && first.pose.right_hand.is_none());
+    }
+
+    #[test]
+    fn the_out_blend_returns_to_the_ready_pose_then_finishes() {
+        let mut cfg = ControlConfig::default();
+        cfg.mocap_blend_in = 0.1;
+        cfg.mocap_blend_out = 0.3;
+        cfg.mocap_ready_height = 88.0;
+        let f = standing_fiction();
+        let mut c = ctrl();
+        let mut out = c.step(&Command::mocap_clip(), &f, &cfg, 0.0, 1.0);
+        let mut deepest: f32 = out.pose.hip.y;
+        let mut steps = 0;
+        while !c.done() && steps < 200 {
+            out = c.step(&Command::mocap_clip(), &f, &cfg, 0.02, 1.0);
+            deepest = deepest.max(out.pose.hip.y);
+            steps += 1;
+        }
+        assert!(c.done(), "the blends end the controller");
+        let feet_y = (f.feet[0].pos.y + f.feet[1].pos.y) * 0.5;
+        // The squat is capped at `ready_height - min_height` below the ready pose.
+        let cap = cfg.mocap_ready_height - cfg.mocap_min_height;
+        assert!(deepest > feet_y - 88.0 + cap - 1.0, "the clip squatted to the cap below the ready pose");
+        assert!(deepest <= feet_y - 88.0 + cap + 1.0, "and not past it");
+        assert!((out.pose.hip.y - (feet_y - 88.0)).abs() < 1.0, "back at the ready hip height");
+        assert!(out.pose.upper_angle.abs() < 1e-3, "spine vertical again");
+        assert!(out.pose.right_hand.is_none(), "hands handed back to the idle pose");
     }
 }

@@ -121,7 +121,7 @@ pub fn drive_arms(
     cfg: &crate::actuate::ActuatorConfig,
     world: &mut VelloConstraintWorld,
 ) -> [ArmCommands; 2] {
-    if pose.left_hand.is_none() && pose.right_hand.is_none() {
+    if pose.left_hand.is_none() && pose.right_hand.is_none() && cfg.idle_hand.is_none() {
         return [ArmCommands::default(); 2];
     }
     let (Some(l), Some(r)) = (left.live(p_q), right.live(p_q)) else {

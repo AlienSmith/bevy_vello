@@ -124,6 +124,12 @@ pub fn spine_command(live: &TorsoLive, bend: f32, cfg: &ActuatorConfig) -> Optio
     joint_command(current, target, cfg.spine_compliance, cfg)
 }
 
+/// The relaxed arm pose the actuator holds when a controller does not command a
+/// hand: the hand hangs by the side, slightly forward, in ARM LENGTHS from the
+/// shoulder (`x` toward the facing, `y` down). It replaces the blueprint's T-pose
+/// as the common ground every clip starts and ends from.
+pub const IDLE_HAND_REL: Vec2 = Vec2::new(0.12, 0.9);
+
 /// A commanded hand: its offset from the **live shoulder** (`P1`), px, Vello
 /// y-down, with the facing mirror already applied (`+x` is toward the world's
 /// `+x`). The actuator adds the measured shoulder and solves the two-bone IK, so
@@ -205,6 +211,11 @@ pub struct ActuatorConfig {
     pub arm_elbow_compliance: f32,
     /// Spine joint (`P1-P2-P3`) compliance while a chest bend is commanded.
     pub spine_compliance: f32,
+    /// Idle arm pose (arm lengths from the shoulder, see [`IDLE_HAND_REL`]) the
+    /// actuator holds for a hand the pose leaves `None`. `None` here leaves such
+    /// an arm alone (the older behaviour: a weapon, AI or the limb controller
+    /// owns it).
+    pub idle_hand: Option<Vec2>,
 }
 
 impl Default for ActuatorConfig {
@@ -224,6 +235,7 @@ impl Default for ActuatorConfig {
             arm_shoulder_compliance: 1e-7,
             arm_elbow_compliance: 1e-7,
             spine_compliance: 1e-7,
+            idle_hand: Some(IDLE_HAND_REL),
         }
     }
 }
@@ -375,11 +387,18 @@ pub fn actuate_arms(
     pose: &Pose,
     cfg: &ActuatorConfig,
 ) -> [ArmCommands; 2] {
+    let hand_or_idle = |hand: Option<HandPose>, live: &ArmLive| {
+        hand.or_else(|| {
+            cfg.idle_hand.map(|rel| HandPose {
+                offset: Vec2::new(rel.x * pose.facing.signum(), rel.y) * (live.upper_len() + live.fore_len()),
+            })
+        })
+    };
     [
-        pose.left_hand
+        hand_or_idle(pose.left_hand, left)
             .map(|h| arm_commands(left, h, pose.facing, cfg))
             .unwrap_or_default(),
-        pose.right_hand
+        hand_or_idle(pose.right_hand, right)
             .map(|h| arm_commands(right, h, pose.facing, cfg))
             .unwrap_or_default(),
     ]
@@ -1214,16 +1233,28 @@ mod tests {
             right_hand: None,
             torso: None,
         };
-        let out = actuate_arms(&arm_hanging(), &arm_hanging(), &pose, &cfg);
+        // With the idle pose turned off, a pose that commands no hand leaves both arms alone.
+        let mut no_idle = cfg;
+        no_idle.idle_hand = None;
+        let out = actuate_arms(&arm_hanging(), &arm_hanging(), &pose, &no_idle);
         for a in out {
             assert!(a.shoulder_joint.is_none() && a.elbow_joint.is_none());
+        }
+        // With it on (the default) both arms are driven toward the idle hang, which
+        // is a different pose from the T-pose the arm starts in.
+        let mut tee = arm_hanging();
+        tee.hand = tee.shoulder + Vec2::new(110.0, 0.0);
+        tee.elbow = tee.shoulder + Vec2::new(55.0, 0.0);
+        let out = actuate_arms(&tee, &tee, &pose, &cfg);
+        for a in out {
+            assert!(a.shoulder_joint.is_some() || a.elbow_joint.is_some(), "the idle arm pose is commanded");
         }
         // Only the commanded hand is driven.
         let pose = Pose {
             left_hand: Some(hand),
             ..pose
         };
-        let out = actuate_arms(&arm_hanging(), &arm_hanging(), &pose, &cfg);
+        let out = actuate_arms(&arm_hanging(), &arm_hanging(), &pose, &no_idle);
         assert!(out[0].shoulder_joint.is_some());
         assert!(out[1].shoulder_joint.is_none() && out[1].elbow_joint.is_none());
     }

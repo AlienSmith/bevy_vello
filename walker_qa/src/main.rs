@@ -390,6 +390,18 @@ fn apply_control_env(cfg: &mut walker_control::control::ControlConfig) {
     if let Some(v) = env_f32("MOCAP_SPEED") {
         cfg.mocap_speed = v;
     }
+    if let Some(v) = env_f32("MOCAP_READY_HEIGHT") {
+        cfg.mocap_ready_height = v;
+    }
+    if let Some(v) = env_f32("MOCAP_MIN_HEIGHT") {
+        cfg.mocap_min_height = v;
+    }
+    if let Some(v) = env_f32("MOCAP_BLEND_IN") {
+        cfg.mocap_blend_in = v;
+    }
+    if let Some(v) = env_f32("MOCAP_BLEND_OUT") {
+        cfg.mocap_blend_out = v;
+    }
     if let Ok(v) = std::env::var("MOCAP_PIN") {
         cfg.mocap_pin = v.trim() != "0";
     }
@@ -583,6 +595,13 @@ fn apply_actuator_env(cfg: &mut walker_control::actuate::ActuatorConfig) {
     }
     if let Some(v) = env_f32("STRUT_IDLE") {
         cfg.strut_idle = v;
+    }
+    // `IDLE_ARMS=0` hands un-commanded arms back to their other owner (the older
+    // behaviour: the blueprint's T-pose, swinging passively).
+    if let Ok(v) = std::env::var("IDLE_ARMS") {
+        if v.trim() == "0" {
+            cfg.idle_hand = None;
+        }
     }
 }
 
