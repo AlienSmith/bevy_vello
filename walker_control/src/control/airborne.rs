@@ -71,9 +71,23 @@ pub struct AirborneCtrl {
     /// Latched once a foot has touched again; the mode machine hands the body
     /// back to the gait.
     landed: bool,
+    /// A step-off: the fall began while a foot still touched the lip, so
+    /// `grounded` is true for the first ticks and must NOT count as landing.
+    /// Cleared once contact has been lost (or [`STEP_OFF_MAX`] passes).
+    stepping_off: bool,
+    /// Seconds of continuous contact loss (the step-off debounce).
+    air_for: f32,
 }
 
 impl AirborneCtrl {
+    /// Enter a step-off from a cliff lip: like [`Self::from_pose`], but touching
+    /// the lip does not end the fall until contact has been lost once.
+    pub fn stepping_off_from_pose(pose: &Pose) -> Self {
+        let mut c = Self::from_pose(pose);
+        c.stepping_off = true;
+        c
+    }
+
     /// Enter the fall, inheriting the pose the previous controller commanded.
     pub fn from_pose(pose: &Pose) -> Self {
         let entry = [
@@ -110,6 +124,8 @@ impl AirborneCtrl {
             entry,
             tuck_depth,
             landed: false,
+            stepping_off: false,
+            air_for: 0.0,
         }
     }
 
@@ -139,7 +155,15 @@ impl Step for AirborneCtrl {
         // Ground contact ends the fall. Latch it here rather than in the machine
         // so the controller and the hand-back can never disagree about whether
         // the fall is over.
-        if fiction.grounded {
+        if !fiction.grounded {
+            self.air_for += dt;
+            if self.air_for >= super::machine::AIRBORNE_ENTER_DELAY {
+                self.stepping_off = false;
+            }
+        } else if self.stepping_off && self.t < super::machine::STEP_OFF_MAX {
+            // Still on the lip: the tuck is what lifts the feet off it.
+            self.air_for = 0.0;
+        } else {
             self.landed = true;
         }
         let e = smootherstep01(self.t / AIRBORNE_TUCK_TS);

@@ -317,9 +317,11 @@ pub fn control_stage(w: &mut Walker) {
             // landing re-latches the pins on the new ground — what a body that
             // just left a ledge needs.
             match w.actuator.out.as_ref() {
-                Some(prev) => {
-                    Controller::Airborne(crate::control::AirborneCtrl::from_pose(&prev.pose))
-                }
+                Some(prev) => Controller::Airborne(if w.state.stepping_off() {
+                    crate::control::AirborneCtrl::stepping_off_from_pose(&prev.pose)
+                } else {
+                    crate::control::AirborneCtrl::from_pose(&prev.pose)
+                }),
                 None => Controller::for_mode(mode, &w.config.lower, w.config.learned.clone()),
             }
         } else if let Some(entry) = settle_from {

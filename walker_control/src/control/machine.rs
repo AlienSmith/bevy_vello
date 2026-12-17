@@ -272,7 +272,7 @@ const JUMP_ALIGN_TOL: f32 = 40.0;
 /// tuck clock every time, so the legs never actually settle). A real ledge is a
 /// sustained loss of ground; 50 ms is ~4.5 ticks at 90 Hz, far longer than a
 /// blip and far shorter than any fall.
-const AIRBORNE_ENTER_DELAY: f32 = 0.05;
+pub const AIRBORNE_ENTER_DELAY: f32 = 0.05;
 
 /// Longest a jump intent may sit ARMED without ever finding an aligned foot
 /// before the machine hands over anyway, seconds.
@@ -291,6 +291,12 @@ const JUMP_ALIGN_WAIT_MAX: f32 = 1.0;
 /// True when a TOUCHING foot sits under the hip inside the stance envelope —
 /// the clean launch base the jump wants. The gait keeps stepping until this
 /// holds (or `JUMP_ALIGN_WAIT_MAX` hands over anyway).
+/// Longest a step-off may hold [`LocoMode::Airborne`] waiting for the feet to
+/// actually leave the ground, seconds. The tuck pulls both feet under the hip,
+/// which is over the gap, so contact is normally lost within a few ticks; this
+/// only stops a pathological case from hanging in the fall forever.
+pub const STEP_OFF_MAX: f32 = 0.4;
+
 /// How far ahead of the hip a ledge is looked for, px. About one stride: the
 /// point is to know we are about to leave the ground, not to map the map.
 const LEDGE_LOOKAHEAD: f32 = 60.0;
@@ -302,9 +308,44 @@ const LEDGE_LOOKAHEAD: f32 = 60.0;
 /// an unsampled column is only `Unknown`. So: does any column ahead read empty,
 /// or does the surface drop by more than `drop_min`?
 pub fn ledge_ahead(fiction: &Fiction, drop_min: f32) -> bool {
+    cliff_lip_x(fiction, drop_min).is_some() || ground_gone_under_hip(fiction)
+}
+
+/// The columns ahead are all traced-empty and none is solid under the hip: the
+/// pre-lip definition of "the ground is gone" that [`ledge_ahead`] used.
+fn ground_gone_under_hip(fiction: &Fiction) -> bool {
+    let grid = &fiction.terrain;
+    let hip_x = fiction.hip.x;
+    grid.surface_near(hip_x).is_none()
+        && (0..crate::terrain_grid::GRID_TRACES).any(|i| {
+            let k = grid.trace_index(i);
+            let x = crate::terrain_grid::TerrainGrid::column_x(k);
+            x >= hip_x - 5.0
+                && x <= hip_x + LEDGE_LOOKAHEAD
+                && matches!(
+                    grid.trace(k).map(|c| c.state),
+                    Some(crate::terrain_grid::CellState::Miss)
+                )
+        })
+}
+
+/// World x of the LIP of the nearest cliff ahead: the last solid column before a
+/// traced-empty column ([`CellState::Miss`](crate::terrain_grid::CellState::Miss))
+/// or before a drop of more than `drop_min`. `None` when the ground ahead is
+/// continuous. Same scan as [`ledge_ahead`], but it says WHERE the ground ends,
+/// which is what lets the machine notice the hip has gone past it while the
+/// stance feet are still holding the lip.
+pub fn cliff_lip_x(fiction: &Fiction, drop_min: f32) -> Option<f32> {
     let grid = &fiction.terrain;
     let hip_x = fiction.hip.x;
     let mut prev: Option<f32> = grid.surface_near(hip_x);
+    // A lip is where solid ground the hip is standing over ENDS. With no solid
+    // column under the hip the grid is not describing the ground we are on (it
+    // is stale after a fall or still re-sampling), and a Miss in it is not a
+    // cliff: the first version fired a false step-off on flat ground right
+    // after landing because of exactly this.
+    prev?;
+    let mut last_solid_x: Option<f32> = None;
     for i in 0..crate::terrain_grid::GRID_TRACES {
         let Some(cell) = grid.trace(grid.trace_index(i)) else {
             continue;
@@ -315,21 +356,44 @@ pub fn ledge_ahead(fiction: &Fiction, drop_min: f32) -> bool {
             continue;
         }
         match cell.state {
-            // A traced, empty column ahead: the ground ends here.
-            crate::terrain_grid::CellState::Miss => return true,
+            // A traced, empty column ahead: the ground ends at the last solid
+            // column before it (or right here if none is in the window).
+            crate::terrain_grid::CellState::Miss => return Some(last_solid_x.unwrap_or(x)),
             crate::terrain_grid::CellState::Solid => {
                 if let Some(p) = prev {
                     // y-down: a larger y is lower, so a positive delta is a drop.
                     if cell.y - p > drop_min {
-                        return true;
+                        return Some(last_solid_x.unwrap_or(x));
                     }
                 }
                 prev = Some(cell.y);
+                last_solid_x = Some(x);
             }
             crate::terrain_grid::CellState::Unknown => {}
         }
     }
-    false
+    None
+}
+
+/// Does the grid STILL show a cliff at the latched lip `lip_x`? The lip is
+/// behind the hip by the time it matters, so it is re-checked against the live
+/// grid every tick instead of being trusted: a stale latch (the grid re-sampled
+/// into flat ground since) must never hand a walking body to the fall.
+fn lip_still_valid(fiction: &Fiction, lip_x: f32, drop_min: f32) -> bool {
+    use crate::terrain_grid::{CellState, TerrainGrid};
+    let grid = &fiction.terrain;
+    let k = TerrainGrid::anchor_of(lip_x + 0.5 * crate::terrain_grid::GRID_SPACING);
+    let (Some(lip), Some(next)) = (grid.trace(k), grid.trace(k + 1)) else {
+        // Outside the window: nothing contradicts it.
+        return true;
+    };
+    if lip.state == CellState::Miss {
+        return false;
+    }
+    match next.state {
+        CellState::Miss | CellState::Unknown => true,
+        CellState::Solid => lip.state == CellState::Solid && next.y - lip.y > drop_min,
+    }
 }
 
 fn jump_aligned(fiction: &Fiction) -> bool {
@@ -356,6 +420,19 @@ pub struct LocoState {
     ungrounded_for: f32,
     /// Previous tick's jump intent (rising-edge detect).
     jump_prev: bool,
+    /// x of the cliff lip last seen ahead while walking. Latched because the
+    /// terrain window is hip-centred and the lip is behind the hip by the time
+    /// it matters.
+    cliff_lip: Option<f32>,
+    /// The current [`LocoMode::Airborne`] began as a STEP-OFF: the hip crossed a
+    /// cliff lip while a foot still touched. The fall is held until contact has
+    /// actually been lost once (or [`STEP_OFF_MAX`]), because the first ticks are
+    /// still "grounded" through the feet on the lip.
+    stepping_off: bool,
+    /// Contact has been lost (for the debounce) since the step-off began.
+    left_ground: bool,
+    /// Seconds of continuous contact loss during the current fall.
+    step_off_air: f32,
 }
 
 impl Default for LocoState {
@@ -367,6 +444,10 @@ impl Default for LocoState {
             jump_wait: 0.0,
             ungrounded_for: 0.0,
             jump_prev: false,
+            cliff_lip: None,
+            stepping_off: false,
+            left_ground: false,
+            step_off_air: 0.0,
         }
     }
 }
@@ -374,6 +455,11 @@ impl Default for LocoState {
 impl LocoState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The current fall is a step-off from a cliff lip (feet may still touch).
+    pub fn stepping_off(&self) -> bool {
+        self.stepping_off && !self.left_ground
     }
 
     /// Decide the mode for this tick.
@@ -390,6 +476,36 @@ impl LocoState {
             self.ungrounded_for = 0.0;
         } else {
             self.ungrounded_for += dt.max(0.0);
+        }
+        // Remember where the cliff lip is while walking toward it.
+        match (self.mode, cliff_lip_x(fiction, cfg.airborne_min_drop)) {
+            (LocoMode::Walking, Some(x)) => self.cliff_lip = Some(x),
+            (LocoMode::Walking, None) => {
+                // Forget a lip we are no longer near (stopped, turned round).
+                if self.cliff_lip.map_or(false, |x| fiction.hip.x < x - LEDGE_LOOKAHEAD) {
+                    self.cliff_lip = None;
+                }
+            }
+            _ => {}
+        }
+        if self.mode == LocoMode::Walking {
+            if let Some(x) = self.cliff_lip {
+                if !lip_still_valid(fiction, x, cfg.airborne_min_drop) {
+                    self.cliff_lip = None;
+                }
+            }
+        }
+        // Contact must stay lost for the debounce, not blip: the tucking feet
+        // brush the lip for a few ticks after the step-off begins.
+        if self.mode == LocoMode::Airborne {
+            if fiction.grounded {
+                self.step_off_air = 0.0;
+            } else {
+                self.step_off_air += dt.max(0.0);
+                if self.step_off_air >= AIRBORNE_ENTER_DELAY {
+                    self.left_ground = true;
+                }
+            }
         }
         // A held command; anything else counts as no command at all. A jump is
         // held even though its speed is zero — `is_move` alone would filter it
@@ -449,6 +565,11 @@ impl LocoState {
             // released key mid-fall must not swap a rest pose under a ballistic
             // body. Only a grounded tick releases it.
             (LocoMode::Airborne, _) if !fiction.grounded => LocoMode::Airborne,
+            // A step-off is still "grounded" through the feet on the lip: hold
+            // the fall until contact has been lost once (bounded).
+            (LocoMode::Airborne, _) if self.stepping_off() && self.since < STEP_OFF_MAX => {
+                LocoMode::Airborne
+            }
             (LocoMode::Airborne, _) => LocoMode::Walking,
             // Command ended (or never started): stand, from any mode.
             (_, None) => LocoMode::Standing,
@@ -496,6 +617,21 @@ impl LocoState {
             (LocoMode::Walking, Some(_)) if jump_ready && !cfg.use_learned && !cfg.kinematic => {
                 LocoMode::SimpleJump
             }
+            // The hip has crossed a CLIFF LIP: the ground it is walking on ends
+            // and the body is committed to the drop, whatever the feet say. The
+            // gait cannot plan a plant past the lip (every column is empty or
+            // out of reach), so it parks both feet in double support on the lip
+            // while the hip travels on. Hand over now; the fall tucks both feet
+            // under the hip and the machine returns to the gait on landing.
+            (LocoMode::Walking, Some(_))
+                if self.cliff_lip.map_or(false, |x| fiction.hip.x > x) =>
+            {
+                self.stepping_off = fiction.grounded;
+                self.left_ground = !fiction.grounded;
+                self.step_off_air = 0.0;
+                self.cliff_lip = None;
+                LocoMode::Airborne
+            }
             // Losing the ground mid-walk (stepping off a ledge) is a ballistic
             // fall, not a gait phase: the stance pins are world ground points
             // and there is no ground under them any more. Hand over to the
@@ -510,6 +646,9 @@ impl LocoState {
                     && !fiction.grounded
                     && ledge_ahead(fiction, cfg.airborne_min_drop) =>
             {
+                self.stepping_off = false;
+                self.left_ground = true;
+                self.step_off_air = 0.0;
                 LocoMode::Airborne
             }
             (LocoMode::Walking, Some(_)) => LocoMode::Walking,
@@ -525,6 +664,9 @@ impl LocoState {
             self.jump_armed = false;
         }
         if next != self.mode {
+            if self.mode == LocoMode::Airborne {
+                self.stepping_off = false;
+            }
             self.mode = next;
             self.since = 0.0;
         }
@@ -643,6 +785,63 @@ mod tests {
             st.decide(Some(Command::walk(120.0)), &landed, &cfg, dt),
             LocoMode::Walking,
             "landing must hand the body back to the gait"
+        );
+    }
+
+    #[test]
+    fn the_hip_crossing_a_cliff_lip_hands_over_while_the_feet_still_touch() {
+        // The ramp-top stall: both feet planted on the lip (so `grounded`), the
+        // gait finds no plant over the gap, and the hip walks on past the edge.
+        // Crossing the lip must hand over to the fall regardless of contact, and
+        // the fall must be held until contact is actually lost.
+        let cfg = ControlConfig::default();
+        let mut st = LocoState::new();
+        let dt = 1.0 / 90.0;
+        let v = Vec2::new(120.0, 0.0);
+        let feet = [Vec2::new(-30.0, -90.0), Vec2::new(20.0, -90.0)];
+        // Lip at x = 30 (last solid column); hip approaches from the left.
+        let at = |hip_x: f32, touching: [bool; 2]| Fiction {
+            terrain: cliff_terrain(hip_x, -90.0, 40.0),
+            ..fiction(Vec2::new(hip_x, -140.0), feet, touching, 0.0, v)
+        };
+        for hip_x in [0.0, 10.0, 20.0, 29.0] {
+            assert_eq!(
+                st.decide(Some(Command::walk(120.0)), &at(hip_x, [true, true]), &cfg, dt),
+                LocoMode::Walking,
+                "before the lip the gait keeps walking"
+            );
+        }
+        assert_eq!(
+            st.decide(Some(Command::walk(120.0)), &at(33.0, [true, true]), &cfg, dt),
+            LocoMode::Airborne,
+            "hip past the lip, feet still touching: step off"
+        );
+        assert!(st.stepping_off());
+        // Still grounded through the lip: the fall holds, it does not bounce back.
+        assert_eq!(
+            st.decide(Some(Command::walk(120.0)), &at(36.0, [true, true]), &cfg, dt),
+            LocoMode::Airborne
+        );
+        // A brief contact blip (feet brushing the lip) does not release the hold.
+        for _ in 0..2 {
+            assert_eq!(
+                st.decide(Some(Command::walk(120.0)), &at(40.0, [false, false]), &cfg, dt),
+                LocoMode::Airborne
+            );
+        }
+        assert_eq!(
+            st.decide(Some(Command::walk(120.0)), &at(42.0, [true, true]), &cfg, dt),
+            LocoMode::Airborne,
+            "a 2-tick blip then contact is still the lip, not a landing"
+        );
+        // Contact lost for the debounce, then regained below: now it is a landing.
+        for _ in 0..8 {
+            st.decide(Some(Command::walk(120.0)), &at(44.0, [false, false]), &cfg, dt);
+        }
+        assert!(!st.stepping_off());
+        assert_eq!(
+            st.decide(Some(Command::walk(120.0)), &at(46.0, [true, true]), &cfg, dt),
+            LocoMode::Walking
         );
     }
 
