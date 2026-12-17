@@ -6,8 +6,14 @@ the full stick figure at evenly spaced instants: legs (hip P3 - knee - foot),
 spine (P3 - waist P2 - chest P1), arms (chest - elbow - hand) and a head.
 
     python3 tools/physics-qa/plot_body.py in.csv [out.png] [--range T0 T1]
-                                                [--frames N] [--cols C]
-                                                [--floor Y]
+                                                [--mode NAME [--pad S]]
+                                                [--frames N | --fps F]
+                                                [--cols C] [--floor Y]
+
+Which instants: `--frames N` takes N evenly spaced snapshots; `--fps F` takes F
+snapshots per second of simulated time instead (a dense strip of a fast move).
+`--mode NAME` restricts the range to the rows of that controller mode (for
+example `mocap`), widened by `--pad` seconds (default 0.15) on each side.
 
 Each cell is centred on the hip in x (so the pose is easy to read) but y is the
 true world height, so the floor line is the real floor and a jump, a lifted
@@ -36,6 +42,7 @@ HEAD_R = 12.0  # px, drawn radius of the head circle
 
 def parse_args(argv):
     pos, t_range, frames, cols, floor = [], None, 12, 6, None
+    fps, mode, pad = None, None, 0.15
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -48,13 +55,22 @@ def parse_args(argv):
         elif a == "--cols" and i + 1 < len(argv):
             cols = int(argv[i + 1])
             i += 2
+        elif a == "--fps" and i + 1 < len(argv):
+            fps = float(argv[i + 1])
+            i += 2
+        elif a == "--mode" and i + 1 < len(argv):
+            mode = argv[i + 1]
+            i += 2
+        elif a == "--pad" and i + 1 < len(argv):
+            pad = float(argv[i + 1])
+            i += 2
         elif a == "--floor" and i + 1 < len(argv):
             floor = float(argv[i + 1])
             i += 2
         else:
             pos.append(a)
             i += 1
-    return pos, t_range, frames, cols, floor
+    return pos, t_range, frames, cols, floor, fps, mode, pad
 
 
 def load(path):
@@ -78,7 +94,7 @@ def pt(row, name):
 
 
 def main():
-    pos, t_range, n_frames, cols, floor = parse_args(sys.argv[1:])
+    pos, t_range, n_frames, cols, floor, fps, mode, pad = parse_args(sys.argv[1:])
     if not pos:
         sys.exit(__doc__)
     rows = load(pos[0])
@@ -88,16 +104,28 @@ def main():
         low = sorted(max(r["PLLLy"], r["PRLLy"]) for r in rows)
         floor = low[int(0.9 * (len(low) - 1))]
     t0, t1 = t_range or (rows[0]["t"], rows[-1]["t"])
+    if mode is not None:
+        ts = [r["t"] for r in rows if r["mode"] == mode]
+        if not ts:
+            sys.exit(f"no rows with mode {mode!r}")
+        t0, t1 = max(t0, ts[0] - pad), min(t1, ts[-1] + pad)
     sel = [r for r in rows if t0 <= r["t"] <= t1 and r["P1x"] != 0.0]
     if not sel:
         sys.exit("no rows in range")
-    picks = [sel[round(k * (len(sel) - 1) / max(n_frames - 1, 1))] for k in range(n_frames)]
+    if fps:
+        # the row nearest to each k / fps, from the first selected time
+        a = sel[0]["t"]
+        want = [a + k / fps for k in range(int((sel[-1]["t"] - a) * fps) + 1)]
+        picks = [min(sel, key=lambda r: abs(r["t"] - w)) for w in want]
+        n_frames = len(picks)
+    else:
+        picks = [sel[round(k * (len(sel) - 1) / max(n_frames - 1, 1))] for k in range(n_frames)]
 
     n_rows = math.ceil(n_frames / cols)
     cell_w = 190.0  # px of world x per cell
     # y extent: from a bit under the floor to the highest point drawn
     top = min(min(r["PLLAy"], r["PRLAy"], r["P1y"]) for r in picks) - 2 * HEAD_R - 20
-    fig, axes = plt.subplots(n_rows, 1, figsize=(2.1 * cols, 3.2 * n_rows), squeeze=False)
+    fig, axes = plt.subplots(n_rows, 1, figsize=(2.1 * cols, 2.6 * n_rows), squeeze=False)
 
     for ri in range(n_rows):
         ax = axes[ri][0]

@@ -33,6 +33,7 @@
 #   tmp/walker_qa/<TAG>.terrain.csv    terrain-grid DISCOVERY events (t,char,k,x,state,y)
 #   tmp/walker_qa/<TAG>.upper_body.png upper-body plot (waist/chest tilt, hands, snapshot strip)
 #   tmp/walker_qa/<TAG>.body.png       whole-body snapshots over the run with the floor line
+#   tmp/walker_qa/<TAG>.mocap_body.png same, 12 snapshots/s over the mocap phase only (mocap runs)
 #                                      (plot_body.py; re-run it with --range/--frames to zoom)
 #   tmp/walker_qa/<TAG>.hips_feet.png  plot_p3.py output (hip + feet, gait bands) +
 #                                      a spatial terrain-profile panel reconstructed
@@ -114,6 +115,12 @@ python3 tools/physics-qa/plot_upper.py "$CSV" "${PNG%.hips_feet.png}.upper_body.
 # Whole-body snapshots with the floor line: shows jumps, lifted feet and crouches as they
 # happened. 18 frames over the whole run; zoom with plot_body.py --range T0 T1.
 python3 tools/physics-qa/plot_body.py "$CSV" "${PNG%.hips_feet.png}.body.png" --frames 18 --cols 6 || true
+# A run with a mocap phase also gets a dense strip of just that phase (12 snapshots per
+# second), because a fast move such as the pitch is unreadable at 3 frames per second.
+if grep -q ',mocap,' "$CSV"; then
+  python3 tools/physics-qa/plot_body.py "$CSV" "${PNG%.hips_feet.png}.mocap_body.png" \
+    --mode mocap --fps 12 --cols 6 || true
+fi
 
 echo "== standing summary"
 python3 - "$CSV" <<'EOF'

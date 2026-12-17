@@ -135,11 +135,14 @@ tools/physics-qa/run_walker_qa.sh pitch  $COMMON MOCAP_CLIP=tmp/mocap/pitch_124_
 Outputs per run, under `tmp/walker_qa/`: `<tag>.hips_feet.png` (hip and feet),
 `<tag>.upper_body.png` (waist, chest and hands in px; the mocap phase is shaded
 orange), `<tag>.body.png` (whole-body snapshots with the
-floor line; zoom with `python3 tools/physics-qa/plot_body.py tmp/walker_qa/pitch.csv
-out.png --range 1.25 4.25 --frames 10 --cols 5`, where 1.25 s is clip time 0 after
-the 1 s stand and the 0.25 s ease-in), and `<tag>.csv`. Compare the pitch's
-`--frames 10` strip against `python3 tools/mocap/strip.py` of the clip to see where
-the body departs from the animation.
+floor line, 18 frames over the run), `<tag>.mocap_body.png` (the same stick figures
+at **12 snapshots per second over the mocap phase only**; this is the one to read
+for the pitch), and `<tag>.csv`. For another window or rate use
+`python3 tools/physics-qa/plot_body.py tmp/walker_qa/pitch.csv out.png --range T0 T1
+--fps 20 --cols 6` (or `--mode mocap`, or `--frames N`); clip time 0 is at 1.25 s
+after the 1 s stand and the 0.25 s ease-in. Compare it with
+`python3 tools/mocap/strip.py` of the clip to see where the body departs from the
+animation.
 
 What to expect (flat map, knees guarded):
 
