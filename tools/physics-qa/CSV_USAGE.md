@@ -87,6 +87,13 @@ vertical channels are never commanded.
 `ang_mom` and `omega_com` are the whole-body angular momentum about the CoM and
 its spin rate (ALIPM).
 
+`event` is the mocap clip event that fired on this tick: `release_l` or
+`release_r` (a throw's release, left or right hand), empty on every other row. It
+fires once per clip, when the clip clock crosses the event's marker. Read the hand
+columns (`PLLAvx/vy`, `PRLAvx/vy`) on that row for the release velocity; the app
+log also prints a `walker event ...` line with the hand position, velocity and
+speed.
+
 ### Measured particles
 
 These are the live physics particles, not commands:
@@ -102,11 +109,13 @@ These are the live physics particles, not commands:
 | `P2` waist | `P2x, P2y` |
 | `P10` left elbow | `P10x, P10y` |
 | `P13` right elbow | `P13x, P13y` |
-| `PLLA` left hand | `PLLAx, PLLAy` |
-| `PRLA` right hand | `PRLAx, PRLAy` |
+| `PLLA` left hand | `PLLAx, PLLAy, PLLAvx, PLLAvy` |
+| `PRLA` right hand | `PRLAx, PRLAy, PRLAvx, PRLAvy` |
 
-The upper-body particles (`P1` to `PRLA`) are the last columns and carry
-**position only**, like the knees. They are sampled at the actuate tick from the
+The upper-body particles (`P1` to `PRLA`) are the last columns. The chest, waist
+and elbows carry **position only**, like the knees; the two hands also carry
+**velocity** (px/s, the physics particle's own velocity, the same source as the
+feet), because a throw's release speed is the hand's velocity. They are sampled at the actuate tick from the
 same snapshot the arm commands use. On a rig without arm handles (or before the
 rig is attached) they read `0.00`, so treat an exact `0,0` as "not recorded",
 not as a position. The torso chain is `P3` (hip) → `P2` (waist) → `P1` (chest),

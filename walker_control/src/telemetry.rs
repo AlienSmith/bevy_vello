@@ -1,6 +1,6 @@
 //! The **telemetry** module — CSV export of the values this architecture owns.
 //!
-//! The header is [`SCALAR_COLUMNS`] (43 scalars), followed by the measured
+//! The header is [`SCALAR_COLUMNS`] (44 scalars), followed by the measured
 //! particle channels for [`REALITY_PARTICLES`]: the hip (`P3`), both knees
 //! (`P40`/`P41`, position only), both feet (`PLLL`/`PRLL`), and — position only,
 //! appended last — the chest `P1`, the waist `P2`, both elbows (`P10` left,
@@ -69,7 +69,7 @@ use crate::control::{Command, ControlOut, LocoMode};
 use crate::observe::{Fiction, Observer};
 
 /// Columns of the scalar block, in the exact order the formatter emits them.
-pub const SCALAR_COLUMNS: [&str; 43] = [
+pub const SCALAR_COLUMNS: [&str; 44] = [
     "t",
     "cmd_vx",
     "v_filt",
@@ -118,6 +118,8 @@ pub const SCALAR_COLUMNS: [&str; 43] = [
     // ALIPM: whole-body angular momentum about the CoM and its spin rate.
     "ang_mom",
     "omega_com",
+    // The clip event fired this tick (`release_l` / `release_r`), empty otherwise.
+    "event",
 ];
 
 /// The commanded-target column groups, in header order: `tP3` (hip), `tP40`
@@ -131,6 +133,8 @@ pub const REALITY_PARTICLES: [&str; 11] = [
     "P3", "P40", "P41", "PRLL", "PLLL", "P1", "P2", "P10", "P13", "PLLA", "PRLA",
 ];
 
+/// Hand particles carry position and velocity (the throw's release speed is the
+/// hand's measured velocity); the other upper-body particles are position only.
 const PARTICLE_POS_ONLY: [&str; 2] = ["x", "y"];
 const PARTICLE_POS_VEL: [&str; 4] = ["x", "y", "vx", "vy"];
 
@@ -138,7 +142,7 @@ const PARTICLE_POS_VEL: [&str; 4] = ["x", "y", "vx", "vy"];
 /// hip and feet also carry velocity.
 fn particle_components(name: &str) -> &'static [&'static str] {
     match name {
-        "P40" | "P41" | "P1" | "P2" | "P10" | "P13" | "PLLA" | "PRLA" => &PARTICLE_POS_ONLY,
+        "P40" | "P41" | "P1" | "P2" | "P10" | "P13" => &PARTICLE_POS_ONLY,
         _ => &PARTICLE_POS_VEL,
     }
 }
@@ -243,6 +247,12 @@ pub struct TickRecord {
     /// waist, left elbow, right elbow, left hand, right hand). Written by
     /// [`Self::write_live_upper`]; zeros when the rig has no arm handles.
     pub real_upper: [Vec2; 6],
+    /// Measured hand velocities `[PLLA, PRLA]`, px/s (the physics particles' own
+    /// velocity). Written by [`Self::write_live_upper`].
+    pub real_hand_vel: [Vec2; 2],
+    /// The clip event fired on this tick, as its CSV spelling. Written by
+    /// [`Self::write_event`].
+    pub event: Option<&'static str>,
 
     // ---- written by `control_stage` (command block) ----
     /// Commanded hip velocity x (the `cmd_vx` / `tP3vx` signal).
@@ -294,6 +304,8 @@ impl Default for TickRecord {
             real_feet_vel: [Vec2::ZERO; 2],
             real_knees: [Vec2::ZERO; 2],
             real_upper: [Vec2::ZERO; 6],
+            real_hand_vel: [Vec2::ZERO; 2],
+            event: None,
             cmd_vx: 0.0,
             v_des: 0.0,
             stance: [true; 2],
@@ -361,8 +373,19 @@ impl TickRecord {
 
     /// Record the MEASURED chest/waist/elbows/hands from the live particles, in
     /// the order `[P1, P2, P10, P13, PLLA, PRLA]`.
-    pub fn write_live_upper(&mut self, upper: [Vec2; 6]) {
+    pub fn write_live_upper(&mut self, upper: [Vec2; 6], hand_vel: [Vec2; 2]) {
         self.real_upper = upper;
+        self.real_hand_vel = hand_vel;
+    }
+
+    /// Record the clip event fired this tick (a second event on the same tick
+    /// keeps the first; clips do not place two at once).
+    pub fn write_event(&mut self, kind: walker_mocap::EventKind, limb: Option<u8>) {
+        self.event.get_or_insert(match (kind, limb) {
+            (walker_mocap::EventKind::Release, Some(0)) => "release_l",
+            (walker_mocap::EventKind::Release, Some(_)) => "release_r",
+            (walker_mocap::EventKind::Release, None) => "release",
+        });
     }
 
     /// Clear the tick-scoped blocks so a stalled stage cannot report last tick's
@@ -380,6 +403,8 @@ impl TickRecord {
         self.real_feet_vel = [Vec2::ZERO; 2];
         self.real_knees = [Vec2::ZERO; 2];
         self.real_upper = [Vec2::ZERO; 6];
+        self.real_hand_vel = [Vec2::ZERO; 2];
+        self.event = None;
         self.v_filt = 0.0;
         self.body_theta = 0.0;
         self.cmd_vx = 0.0;
@@ -479,6 +504,7 @@ impl TickRecord {
         // ALIPM rotational state.
         push("ang_mom", format!("{:.2}", self.ang_mom));
         push("omega_com", format!("{:.4}", self.omega_com));
+        push("event", self.event.unwrap_or("").to_string());
 
         // ---- Measured particle channels (plot_p3.py): hip + knees + feet. ----
         for name in REALITY_PARTICLES {
@@ -492,8 +518,8 @@ impl TickRecord {
                 "P2" => (self.real_upper[1], Vec2::ZERO),
                 "P10" => (self.real_upper[2], Vec2::ZERO),
                 "P13" => (self.real_upper[3], Vec2::ZERO),
-                "PLLA" => (self.real_upper[4], Vec2::ZERO),
-                "PRLA" => (self.real_upper[5], Vec2::ZERO),
+                "PLLA" => (self.real_upper[4], self.real_hand_vel[0]),
+                "PRLA" => (self.real_upper[5], self.real_hand_vel[1]),
                 _ => unreachable!("REALITY_PARTICLES is exhaustive"),
             };
             for comp in particle_components(name) {
@@ -607,7 +633,7 @@ mod tests {
     }
 
     #[test]
-    fn the_upper_body_particles_export_position_only_in_their_own_columns() {
+    fn the_upper_body_particles_export_in_their_own_columns_and_only_the_hands_carry_velocity() {
         let mut rec = TickRecord::default();
         rec.write_live_upper([
             Vec2::new(1.0, 2.0),
@@ -616,7 +642,7 @@ mod tests {
             Vec2::new(7.0, 8.0),
             Vec2::new(9.0, 10.0),
             Vec2::new(11.0, 12.0),
-        ]);
+        ], [Vec2::new(100.0, -200.0), Vec2::new(300.0, -400.0)]);
         let rows = rec.format(1.0 / 90.0);
         for (name, x, y) in [
             ("P1", "1.00", "2.00"),
@@ -628,8 +654,24 @@ mod tests {
         ] {
             assert_eq!(value(&rows, &format!("{name}x")), x);
             assert_eq!(value(&rows, &format!("{name}y")), y);
-            assert!(!rows.iter().any(|(k, _)| *k == format!("{name}vx")), "{name} has no velocity");
+            let has_vel = name.ends_with('A');
+            assert_eq!(rows.iter().any(|(k, _)| *k == format!("{name}vx")), has_vel, "{name} velocity column");
         }
+        // Only the hands carry velocity: it is the throw's release speed.
+        assert_eq!(value(&rows, "PLLAvx"), "100.00");
+        assert_eq!(value(&rows, "PLLAvy"), "-200.00");
+        assert_eq!(value(&rows, "PRLAvx"), "300.00");
+        assert_eq!(value(&rows, "PRLAvy"), "-400.00");
+    }
+
+    #[test]
+    fn a_clip_event_is_recorded_on_its_tick_only() {
+        let mut rec = TickRecord::default();
+        assert_eq!(value(&rec.format(1.0 / 90.0), "event"), "");
+        rec.write_event(walker_mocap::EventKind::Release, Some(1));
+        assert_eq!(value(&rec.format(1.0 / 90.0), "event"), "release_r");
+        rec.begin_tick();
+        assert_eq!(value(&rec.format(1.0 / 90.0), "event"), "", "cleared with the tick");
     }
 
     #[test]

@@ -195,6 +195,15 @@ impl Controller {
         }
     }
 
+    /// The mocap clip's events that fired on the latest step (empty for every
+    /// other controller). Each is returned once.
+    pub fn take_mocap_events(&mut self) -> Vec<walker_mocap::Event> {
+        match self {
+            Controller::Mocap(c) => c.take_events(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Whether the mocap clip has played out and the body should be handed back
     /// (`true` only for [`Controller::Mocap`]).
     pub fn mocap_finished(&self) -> bool {

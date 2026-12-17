@@ -14,12 +14,13 @@
 
 pub mod anim;
 pub mod bvh;
+pub mod events;
 pub mod process;
 pub mod project;
 pub mod retarget;
 pub mod skeleton;
 
-pub use anim::{Anim2d, Frame2d, Rig, ScaledFrame};
+pub use anim::{Anim2d, Event, EventKind, Frame2d, Rig, ScaledFrame};
 pub use process::ProcessOpts;
 pub use project::{Facing, ProjectOpts, ViewSide};
 

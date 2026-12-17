@@ -94,10 +94,85 @@ either: that absolute velocity overwrite bypasses the positional solve and pumps
 energy against a competing constraint (the "chopper"). The impulse path above is
 the supported one — and the walk owns it unconditionally.
 
+### Reproducing the squash-and-pick and the pitch (mocap clips)
+
+`MocapCtrl` plays a converted CMU mocap clip through the same actuator as the
+walk: planted feet are pinned world points, the hip is commanded over them, and
+the arms are solved by the two-bone IK. Clips live in `tmp/mocap/` (git-ignored),
+so regenerate them:
+
+```bash
+# 1. The converter (a standalone crate; it never touches the physics).
+cargo build --release -p walker_mocap
+
+# 2. Fetch the two CMU takes into their own directory. They are downloaded
+#    data: keep them out of the source tree and never run anything from there.
+mkdir -p tmp/mocap/bvh
+U=https://raw.githubusercontent.com/una-dinosauria/cmu-mocap/master/data
+curl -fL -o tmp/mocap/bvh/02_06.bvh  $U/002/02_06.bvh     # forward bend + pick-up
+curl -fL -o tmp/mocap/bvh/124_01.bvh $U/124/124_01.bvh    # baseball pitch
+
+# 3. Convert. --start/--end cut the window (seconds into the BVH). The pick-up
+#    take also has a throw-like arm raise after 1.4 s that we do not want.
+target/release/mocap_convert tmp/mocap/bvh/02_06.bvh  tmp/mocap/pickup_02_06.anim2d.json \
+    --start 0.3 --end 1.4 --fps 30 --side left --name pickup_02_06
+target/release/mocap_convert tmp/mocap/bvh/124_01.bvh tmp/mocap/pitch_124_01.anim2d.json \
+    --start 1.6 --end 4.6 --fps 30 --side left --name pitch_124_01
+# The converter also prints the clip's events. The pitch has
+#   event Release limb Some(1) at 2.10 s (hand speed 12.5 arm lengths/s)
+# and the pick-up has none (its hand peaks far below the 4 arm lengths/s threshold).
+
+# 4. A command track: stand 1 s, play the clip, stand again.
+echo '{"script":[{"stand":{"dur":1.0}},{"mocap":{"dur":4.0}},{"stand":{"dur":1.5}}]}' \
+    > tmp/mocap/mocap_script.json
+
+# 5. Run. The settings are the standard walk benchmark settings.
+COMMON="WALK_HIP_HEIGHT=88 JOINT_GUARD=1 KINEMATIC=0 WALK_FORCE_KP=2000.0 SWING_TS=0.28 SCRIPT=tmp/mocap/mocap_script.json"
+tools/physics-qa/run_walker_qa.sh pickup $COMMON MOCAP_CLIP=tmp/mocap/pickup_02_06.anim2d.json
+tools/physics-qa/run_walker_qa.sh pitch  $COMMON MOCAP_CLIP=tmp/mocap/pitch_124_01.anim2d.json
+```
+
+Outputs per run, under `tmp/walker_qa/`: `<tag>.hips_feet.png` (hip and feet),
+`<tag>.upper_body.png` (waist, chest and hands in px; the mocap phase is shaded
+orange), `<tag>.body.png` (whole-body snapshots with the
+floor line; zoom with `python3 tools/physics-qa/plot_body.py tmp/walker_qa/pitch.csv
+out.png --range 1.25 4.25 --frames 10 --cols 5`, where 1.25 s is clip time 0 after
+the 1 s stand and the 0.25 s ease-in), and `<tag>.csv`. Compare the pitch's
+`--frames 10` strip against `python3 tools/mocap/strip.py` of the clip to see where
+the body departs from the animation.
+
+What to expect (flat map, knees guarded):
+
+- **Squash-and-pick:** mocap runs 1.0–3.0 s; hip 209–242 px (y-down); no tick has
+  both feet off the floor; the left hand gets within ~11 px of the floor and the
+  right hand reaches it. After the clip the arms return to the idle pose and ring
+  for about a second (stiff arm joints).
+- **Pitch:** a stride (left foot lifts ~65 px and lands at ≈3.1 s), then the whip.
+  The `release_r` event is on the CSV row at **t ≈ 3.36 s** (`event` column); on that
+  row `PRLAvx/PRLAvy` is the release velocity: ≈ (890, 70) px/s, about **900 px/s**
+  forward, with the hand ≈147 px above the hip. The physical hand keeps
+  accelerating for about 0.1 s after the clip's marker and peaks near **1450 px/s**
+  at ≈3.46 s (the arm tracks the clip's speed but ~0.1 s late). The log also prints
+  a `walker event Release ...` line with the hand position, velocity and speed.
+  Two small hops remain in the follow-through (both feet off the floor roughly
+  3.4–3.7 s and 4.2–4.5 s) while the back leg kicks up.
+
+Things to keep in mind for what is thrown: at 1200–1450 px/s and the 90 Hz physics
+tick a thrown item moves 13–16 px per tick, so a thin barrier (under ~15 px) can be
+tunnelled unless the item is swept (ray / shape cast) rather than stepped. The
+skeleton-to-collider coupling is one-directional, so a thrown item is also
+weightless: nothing pushes back on the arm.
+
+Tunables (env, forwarded by `run_walker_qa.sh`): `MOCAP_SPEED` (playback speed),
+`MOCAP_ARM_LEN` (hand reach, px), `MOCAP_READY_HEIGHT` / `MOCAP_MIN_HEIGHT` (crouch
+limits), `MOCAP_BLEND_IN` / `MOCAP_BLEND_OUT`, `MOCAP_MAX_LIFT` (swing-foot lift cap),
+`MOCAP_FOOT_RAMP` (foot-target ramp on a planted/swing switch), `IDLE_ARMS=0` (leave
+un-commanded arms alone) and `MOCAP_HANDS=0` / `MOCAP_PIN=0` (A/B ablations).
+
 ## Telemetry columns
 
 `walker_control/src/telemetry.rs` is the single owner of the header. It exports
-43 scalars plus the measured particles the observer actually carries:
+44 scalars plus the measured particles the observer actually carries:
 
 ```
 t, cmd_vx, v_filt, v_des, gait_l, gait_r, meas_theta,

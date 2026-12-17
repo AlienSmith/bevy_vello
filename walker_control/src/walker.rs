@@ -105,6 +105,34 @@ pub struct Walker {
     /// docs below), and [`crate::telemetry::TickRecord::format`] is the only
     /// formatter.
     pub telemetry: TickRecord,
+    /// Clip events the controller fired this tick, waiting for the actuate stage
+    /// (which adds what the physics measured and moves them to [`Self::fired`]).
+    pub pending_events: Vec<walker_mocap::Event>,
+    /// Clip events that fired on the latest tick, with the hand's measured state
+    /// at that moment. A game system reads this to react (launch the projectile).
+    /// Replaced every tick: empty on a tick with no event.
+    pub fired: Vec<FiredEvent>,
+}
+
+/// A clip event with what the physics measured when it fired.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FiredEvent {
+    pub kind: walker_mocap::EventKind,
+    /// `0` left, `1` right.
+    pub limb: Option<u8>,
+    /// Seconds into the clip the event is placed at.
+    pub clip_t: f32,
+    /// The hand particle's position and velocity (px, px/s) at that tick; zero on
+    /// a rig without arm handles.
+    pub hand_pos: Vec2,
+    pub hand_vel: Vec2,
+}
+
+impl FiredEvent {
+    /// Hand speed, px/s.
+    pub fn hand_speed(&self) -> f32 {
+        self.hand_vel.length()
+    }
 }
 
 impl Walker {
@@ -121,6 +149,8 @@ impl Walker {
             actuator: Actuator::default(),
             facing,
             telemetry: TickRecord::default(),
+            pending_events: Vec::new(),
+            fired: Vec::new(),
         }
     }
 
@@ -370,6 +400,7 @@ pub fn control_stage(w: &mut Walker) {
         .controller
         .step(&command, &fiction, &w.config.control, dt, facing);
     w.actuator.out = Some(out);
+    w.pending_events = w.controller.take_mocap_events();
     // The same `out` the actuator will read, so the command block can never
     // describe a different pose than the one being actuated.
     w.telemetry.write_control(&out, &command);
@@ -427,10 +458,34 @@ pub fn actuate_stage(
     // the arm commands use (zeros on a rig without arm handles).
     if let Some((la, ra)) = arms {
         if let (Some(l), Some(r)) = (la.live(p_q), ra.live(p_q)) {
-            w.telemetry.write_live_upper([
-                l.shoulder, l.waist, l.elbow, r.elbow, l.hand, r.hand,
-            ]);
+            let vel = [
+                la.hand_velocity(p_q).unwrap_or_default(),
+                ra.hand_velocity(p_q).unwrap_or_default(),
+            ];
+            w.telemetry.write_live_upper(
+                [l.shoulder, l.waist, l.elbow, r.elbow, l.hand, r.hand],
+                vel,
+            );
         }
+    }
+    // Clip events fired by this tick's control step: record them with the hand's
+    // measured position and velocity (the physics' own, not the commanded one).
+    w.fired.clear();
+    for ev in std::mem::take(&mut w.pending_events) {
+        let (mut hand_pos, mut hand_vel) = (Vec2::ZERO, Vec2::ZERO);
+        if let Some((la, ra)) = arms {
+            let h = if ev.limb == Some(0) { la } else { ra };
+            if let (Some(l), Some(v)) = (h.live(p_q), h.hand_velocity(p_q)) {
+                (hand_pos, hand_vel) = (l.hand, v);
+            }
+        }
+        w.telemetry.write_event(ev.kind, ev.limb);
+        let fired = FiredEvent { kind: ev.kind, limb: ev.limb, clip_t: ev.t, hand_pos, hand_vel };
+        bevy::log::info!(
+            "walker event {:?} limb {:?} (clip t {:.2} s): hand at ({:.0}, {:.0}) px, velocity ({:.0}, {:.0}) px/s, speed {:.0} px/s",
+            fired.kind, fired.limb, fired.clip_t, hand_pos.x, hand_pos.y, hand_vel.x, hand_vel.y, fired.hand_speed()
+        );
+        w.fired.push(fired);
     }
     if let Some((la, ra)) = arms {
         drive_arms(character, la, ra, p_q, &out.pose, &w.config.actuator, world);

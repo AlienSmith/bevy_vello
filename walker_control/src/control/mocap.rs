@@ -92,6 +92,10 @@ pub struct MocapCtrl {
     entry_lean: f32,
     /// Seconds into the clip (playback-speed scaled).
     t: f32,
+    /// The clip time at the previous tick, so each event fires exactly once.
+    prev_t: f32,
+    /// Events that fired on the latest tick, taken by [`Self::take_events`].
+    fired: Vec<walker_mocap::Event>,
     done: bool,
 }
 
@@ -117,8 +121,16 @@ impl MocapCtrl {
             f0,
             entry_lean: 0.0,
             t: 0.0,
+            prev_t: -1.0,
+            fired: Vec::new(),
             done: false,
         }
+    }
+
+    /// The clip events that fired since the last call (each marker fires once, on
+    /// the tick the clip clock crosses it).
+    pub fn take_events(&mut self) -> Vec<walker_mocap::Event> {
+        std::mem::take(&mut self.fired)
     }
 
     /// The clip has played out (and the end hold elapsed).
@@ -169,6 +181,8 @@ impl Step for MocapCtrl {
         let t_out = cfg.mocap_blend_out.max(0.0);
         let speed = cfg.mocap_speed.max(1e-3);
         self.t = ((self.since - t_in).max(0.0) * speed).min(dur);
+        self.fired.extend(self.clip.events_between(self.prev_t, self.t).copied());
+        self.prev_t = self.t;
         let t_end = t_in + dur / speed + cfg.mocap_hold_end.max(0.0);
         if self.since >= t_end + t_out {
             self.done = true;
@@ -342,6 +356,7 @@ mod tests {
             source: "test".into(),
             fps: 10.0,
             frames: vec![a, b],
+            events: Vec::new(),
         })
     }
 
@@ -426,6 +441,7 @@ mod tests {
             source: "t".into(),
             fps: 10.0,
             frames: vec![a, b],
+            events: Vec::new(),
         });
         let f = fiction(
             Vec2::new(0.0, -140.0),
@@ -546,6 +562,7 @@ mod tests {
             source: "test".into(),
             fps: 10.0,
             frames: vec![f(0.0, 0.9), f(0.9, 0.2), f(0.9, 0.2), f(0.9, 0.9)],
+            events: Vec::new(),
         })
     }
 
@@ -615,5 +632,59 @@ mod tests {
             .map(|o| o.pose.left_foot.pos.y - o.pose.hip.y)
             .fold(f32::MAX, f32::min);
         assert!(c_min > min_rel + 20.0, "a small mocap_max_lift limits the lift: {c_min} vs {min_rel}");
+    }
+
+    #[test]
+    fn a_clip_event_fires_once_when_the_clip_clock_crosses_it() {
+        // The stride clip is 0.3 s long; put a release at 0.15 s.
+        let mut clip = (*stride_clip()).clone();
+        clip.events.push(walker_mocap::Event {
+            t: 0.15,
+            kind: walker_mocap::EventKind::Release,
+            limb: Some(1),
+            speed: 9.0,
+        });
+        let cfg = cfg0();
+        let f = standing_fiction();
+        let mut c = MocapCtrl::new(Arc::new(clip), &LowerBodyConfig::default());
+        let mut fired = Vec::new();
+        let mut at = Vec::new();
+        for k in 0..60 {
+            c.step(&Command::mocap_clip(), &f, &cfg, 1.0 / 90.0, 1.0);
+            for e in c.take_events() {
+                fired.push(e);
+                at.push(k);
+            }
+        }
+        assert_eq!(fired.len(), 1, "exactly once over the whole clip and its hold");
+        assert_eq!(fired[0].limb, Some(1));
+        // 0.15 s at 90 Hz is tick ~13; allow a tick of slack either way.
+        assert!((12..=15).contains(&at[0]), "fires as the clock reaches 0.15 s, got tick {}", at[0]);
+        assert!(c.take_events().is_empty(), "taken events are not returned again");
+    }
+
+    #[test]
+    fn playback_speed_moves_the_firing_time_but_not_the_event() {
+        let mut clip = (*stride_clip()).clone();
+        clip.events.push(walker_mocap::Event {
+            t: 0.15,
+            kind: walker_mocap::EventKind::Release,
+            limb: Some(1),
+            speed: 9.0,
+        });
+        let mut cfg = cfg0();
+        cfg.mocap_speed = 2.0;
+        let f = standing_fiction();
+        let mut c = MocapCtrl::new(Arc::new(clip), &LowerBodyConfig::default());
+        let mut tick = None;
+        for k in 0..60 {
+            c.step(&Command::mocap_clip(), &f, &cfg, 1.0 / 90.0, 1.0);
+            if !c.take_events().is_empty() {
+                tick = Some(k);
+                break;
+            }
+        }
+        // Twice as fast: the marker is reached in about half the real time.
+        assert!((5..=8).contains(&tick.unwrap()), "got {tick:?}");
     }
 }

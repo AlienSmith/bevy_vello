@@ -132,6 +132,7 @@ pub fn process(frames: &[Frame2d], src_dt: f32, o: &ProcessOpts) -> Anim2d {
         source: String::new(),
         fps: 1.0 / src_dt,
         frames: sm[i0..=i1].to_vec(),
+        events: Vec::new(),
     };
     let speed = o.speed.max(1e-3);
     let fps = o.fps.max(1.0);
@@ -159,11 +160,13 @@ pub fn process(frames: &[Frame2d], src_dt: f32, o: &ProcessOpts) -> Anim2d {
     for f in out.iter_mut() {
         clamp_reach(f);
     }
+    let events = crate::events::detect(&out, fps);
     Anim2d {
         name: String::new(),
         source: String::new(),
         fps,
         frames: out,
+        events,
     }
 }
 

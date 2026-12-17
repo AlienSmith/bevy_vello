@@ -100,5 +100,8 @@ fn run() -> Result<(), String> {
         mean,
         min
     );
+    for e in &anim.events {
+        println!("  event {:?} limb {:?} at {:.2} s (hand speed {:.1} arm lengths/s)", e.kind, e.limb, e.t, e.speed);
+    }
     Ok(())
 }

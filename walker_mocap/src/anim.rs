@@ -74,6 +74,33 @@ pub struct ScaledFrame {
     pub hands: [[f32; 2]; 2],
 }
 
+/// What happened at a moment of a clip. Poses say where the body is; events say
+/// what it is doing, so a controller can react (launch a projectile at the
+/// release) without guessing it from the pose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventKind {
+    /// A thrown object leaves the hand.
+    Release,
+}
+
+/// One marker on a clip's timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Event {
+    /// Seconds into the clip (the clip's own timeline, before playback speed).
+    pub t: f32,
+    pub kind: EventKind,
+    /// Which limb: `0` left, `1` right (the same indexing as [`Frame2d::hands`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limb: Option<u8>,
+    /// The clip's own measure of how hard it happens: for a release, the hand's
+    /// speed relative to the shoulder, in arm lengths per second. Informational
+    /// (detection and comparison); the controller measures the real speed from
+    /// the physics.
+    #[serde(default)]
+    pub speed: f32,
+}
+
 /// A clip: dense uniformly-timed frames.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Anim2d {
@@ -84,9 +111,19 @@ pub struct Anim2d {
     /// Samples per second.
     pub fps: f32,
     pub frames: Vec<Frame2d>,
+    /// Markers on the timeline, sorted by time. Optional in the file: older
+    /// clips load with none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<Event>,
 }
 
 impl Anim2d {
+    /// The events with `t0 < t <= t1` (a controller advancing the clip clock
+    /// from `t0` to `t1` fires each marker exactly once).
+    pub fn events_between(&self, t0: f32, t1: f32) -> impl Iterator<Item = &Event> {
+        self.events.iter().filter(move |e| e.t > t0 && e.t <= t1)
+    }
+
     /// Duration in seconds (`(n - 1) / fps`; `0` for fewer than two frames).
     pub fn duration(&self) -> f32 {
         if self.frames.len() < 2 || self.fps <= 0.0 {
@@ -142,6 +179,7 @@ mod tests {
             source: "test".into(),
             fps: 10.0,
             frames: vec![a, b],
+            events: Vec::new(),
         }
     }
 

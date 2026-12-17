@@ -50,6 +50,12 @@ pub struct ArmHandles {
 }
 
 impl ArmHandles {
+    /// The hand particle's own velocity, px/s (the physics' value, the same one
+    /// the observer reads for the feet). The throw's release speed.
+    pub fn hand_velocity(&self, p_q: &Query<&VelloParticle>) -> Option<Vec2> {
+        p_q.get(self.parts[3]).ok().map(|p| p.particle.velocity)
+    }
+
     /// Read the live arm (positions only).
     pub fn live(&self, p_q: &Query<&VelloParticle>) -> Option<ArmLive> {
         let g = |e: Entity| p_q.get(e).ok().map(|p| p.particle.pos);
