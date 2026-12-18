@@ -28,6 +28,14 @@ while i < len(a):
 src = pos[0] if pos else "tmp/walker_qa/burst_rings.csv"
 dst = pos[1] if len(pos) > 1 else "tmp/walker_qa/burst_strip.png"
 
+import os
+from matplotlib.transforms import Affine2D
+from matplotlib.patches import Circle
+bits = defaultdict(list)
+bits_path = os.path.join(os.path.dirname(src), "burst_bits.csv")
+if os.path.exists(bits_path):
+    for r in csv.DictReader(open(bits_path)):
+        bits[float(r["t"])].append(tuple(float(r[k]) for k in "abcdef"))
 frames = defaultdict(lambda: defaultdict(list))
 for r in csv.DictReader(open(src)):
     frames[float(r["t"])][int(r["id"])].append((float(r["x"]), float(r["y"])))
@@ -65,6 +73,12 @@ for ax, t in zip(axs.flat, want):
         ax.add_patch(plt.Rectangle((w, opt["--floor"] - h), 40, h, fc="#adb5bd", ec="#868e96"))
     for k, ring in frames[t].items():
         ax.add_patch(PathPatch(path_of(ring), fc=("#e9ecef" if k == 0 else cm(k % 10)), ec="#212529", lw=0.8, alpha=0.9))
+    if bits:
+        tb = min(bits, key=lambda u: abs(u - t))
+        for m in bits[tb]:
+            c = Circle((0, 0), 3.0, fc="#f1f3f5", ec="#495057", lw=0.3, alpha=0.95)
+            c.set_transform(Affine2D.from_values(*m) + ax.transData)
+            ax.add_patch(c)
     ax.set_title(f"t={t:.3f} ({t - t_burst:+.3f})", fontsize=8)
 fig.tight_layout()
 fig.savefig(dst, dpi=110)

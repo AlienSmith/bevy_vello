@@ -144,10 +144,12 @@ the release the ball is replaced by pieces: `walker_fracture` cuts its live outl
 (`VelloConstraintWorld::fine_info`) with a Voronoi fracture, and each chunk is spawned as a free
 soft-body collider carrying the ball's velocity there, damped (`BURST_KEEP_T` tangential
 keep 0.4, `BURST_E` restitution 0.15) plus a splash (`BURST_SPLASH` 0.35 x impact speed).
-Crumbs are skipped until they are particles (`BURST_CRUMBS=collide` spawns them as tiny
+On a burst the non-collider snow is a particle effect (`walker_qa/src/splash.rs`: a smear driven into the
+surface, a spray, the crumbs); bits that reach the floor or the wall face stick flattened and are kept in the
+effect's persistent buffer (800), which is what leaves the paint on the wall. Crumbs are not colliders (`BURST_CRUMBS=collide` spawns them as tiny
 colliders; they come out broken). The run writes `tmp/walker_qa/burst_rings.csv`; render the
 strip of snapshots with `python3 tools/splash/rings.py [--after S --fps F --cols C]`
-(-> `tmp/walker_qa/burst_strip.png`; `--wall X` draws the wall). `WALL_X=<px>` (with `WALL_H`, default 220)
+(also reads `burst_bits.csv`, -> `tmp/walker_qa/burst_strip.png`; `--wall X` draws the wall). `WALL_X=<px>` (with `WALL_H`, default 220)
 adds a 40 px thick wall standing on the floor to any map, left face at that x. `tools/splash/fracture.py` is the Python preview.
 
 **Throwing a ball.** Add `BALL=1` to the pitch run: a circle (`BALL_RADIUS`, default 12 px)

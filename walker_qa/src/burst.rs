@@ -248,6 +248,46 @@ pub fn burst_ball(
         });
         spawned += 1;
     }
+    // The snow that is not a collider: a smear driven into the surface (it paints a wall /
+    // lays a patch on the floor), a spray that is thrown off it, and the crumbs of the cut.
+    {
+        use bevy_vello::integrations::particles::SpawnParams;
+        let to_bevy = |p: DVec2| Vec2::new(p.x as f32, -p.y as f32);
+        let mut spawns: Vec<SpawnParams> = Vec::new();
+        let ball_r = (result.shape_area as f64 / std::f64::consts::PI).sqrt();
+        let gauss = |rng: &mut Rng| (rng.next_f64() + rng.next_f64() + rng.next_f64() - 1.5) * 0.8;
+        let n_splat = 24 + (speed / 40.0) as usize;
+        for _ in 0..n_splat {
+            let across = gauss(&mut rng) * ball_r * 2.0;
+            let p = contact + out_n * (1.0 + 3.0 * rng.next_f64()) + tangent * across;
+            let v = -out_n * speed * (0.3 + 0.6 * rng.next_f64()) + tangent * (rng.next_f64() - 0.5) * speed * 0.2;
+            spawns.push(SpawnParams { position: to_bevy(p), velocity: to_bevy(v), lifetime: 3.0 });
+        }
+        for _ in 0..18 {
+            let p = contact + out_n * 3.0 + tangent * gauss(&mut rng) * ball_r;
+            let v = out_n * speed * (0.08 + 0.35 * rng.next_f64()) + tangent * (rng.next_f64() - 0.5) * speed * 0.7;
+            spawns.push(SpawnParams { position: to_bevy(p), velocity: to_bevy(v), lifetime: 1.6 });
+        }
+        if skip_crumbs {
+            for c in &result.crumbs {
+                let mut v = piece_velocity(c.centroid, &pos, &vel);
+                let vn = v.dot(out_n);
+                v = (v - out_n * vn) * keep_tangent + out_n * (if vn < 0.0 { -vn * restitution } else { vn });
+                for _ in 0..4 {
+                    let jitter = DVec2::new(rng.next_f64() - 0.5, rng.next_f64() - 0.5) * 3.0;
+                    spawns.push(SpawnParams {
+                        position: to_bevy(c.centroid + jitter),
+                        velocity: to_bevy(v + jitter * 40.0),
+                        lifetime: 1.6,
+                    });
+                }
+            }
+        }
+        let wall = crate::maps::wall_from_env().map(|(x, h)| (x, -(crate::maps::FOOT_SURFACE_Y - h), -crate::maps::FOOT_SURFACE_Y));
+        let surfaces = crate::splash::Surfaces { floor_y: -crate::maps::FOOT_SURFACE_Y, wall };
+        info!("burst: {} snow bits", spawns.len());
+        crate::splash::spawn_splash(&mut commands, spawns, surfaces, 800);
+    }
     commands.entity(entity).despawn();
     ball.phase = Phase::Burst;
     burst.done = true;

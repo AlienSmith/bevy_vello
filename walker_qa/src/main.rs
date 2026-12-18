@@ -57,6 +57,7 @@ use walker_nn::PolicyBundle;
 
 mod ball;
 mod burst;
+mod splash;
 mod env;
 mod maps;
 
@@ -269,6 +270,7 @@ fn main() {
         .add_plugins(WalkerControlPlugin)
         // `BALL=1`: a circle held in the throwing hand until the clip's release event.
         .add_plugins(ball::BallPlugin)
+        .add_plugins(splash::SplashPlugin)
         // Optional scripted command track: `SCRIPT=path.json` drives the state
         // machine through the JSON cells (boost/move/wait). Absent ⇒ keyboard.
         .init_resource::<ScriptSlot>()

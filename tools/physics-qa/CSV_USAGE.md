@@ -212,6 +212,10 @@ the ball, 1.. the pieces in spawn order; `k` is the index in the closed ring of 
 (points `2i, 2i+1, 2i+2` of the ring are one quadratic Bezier), physics px, y down. Drawn by
 `tools/splash/rings.py`.
 
+`tmp/walker_qa/burst_bits.csv`: `t,i,a,b,c,d,e,f`, 20 rows-groups per second while the snow
+particle effect exists: each bit's instance matrix (vello affine coefficients, physics y-down; `e,f` is the
+position, `a..d` the scale/rotation, so a stuck bit shows flattened), flying and stuck alike.
+
 ## Ball telemetry (`BALL=1`)
 
 `walker_qa` with `BALL=1` holds a circle collider in the throwing hand and lets it

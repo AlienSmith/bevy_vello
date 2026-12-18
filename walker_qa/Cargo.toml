@@ -22,6 +22,7 @@ walker_control = { path = "../walker_control" }
 vello_physics = { workspace = true }
 walker_math = { path = "../walker_math" }
 # `BALL_BURST=1`: split the ball into pieces on its first hard hit.
+rand = "0.8"
 walker_fracture = { path = "../walker_fracture" }
 # `MOCAP_CLIP=path.anim2d.json`: a converted mocap clip played by `LocoMode::Mocap`.
 walker_mocap = { path = "../walker_mocap" }
