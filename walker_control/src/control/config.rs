@@ -273,6 +273,14 @@ pub struct ControlConfig {
     /// Separate from the squat depth cap: a pitch's stride leg is raised to about
     /// hip height. The chord floor (20 px under the hip) still applies.
     pub mocap_max_lift: f32,
+    /// Throw steer, radians: the hand of a limb that has a `release` event is rotated
+    /// about its shoulder by this angle (positive = toward the floor, in the clip's
+    /// y-down frame), ramped in over `mocap_throw_in` clip seconds before the release
+    /// and out over `mocap_throw_out` after it. The hand then leaves in the steered
+    /// direction instead of the ball being turned afterwards. `0` = the clip as is.
+    pub mocap_throw_rot: f32,
+    pub mocap_throw_in: f32,
+    pub mocap_throw_out: f32,
     /// Seconds a foot's target takes to ramp from its last commanded position to
     /// the new target when it switches between planted and swing. A planted foot is
     /// re-pinned where it lands; without the ramp the target steps and the stiff
@@ -492,6 +500,9 @@ impl Default for ControlConfig {
             mocap_blend_out: 0.35,
             mocap_max_drop: 40.0,
             mocap_max_lift: 90.0,
+            mocap_throw_rot: 0.0,
+            mocap_throw_in: 0.35,
+            mocap_throw_out: 0.25,
             mocap_foot_ramp: 0.10,
             mocap_lift_thresh: 0.12,
             // 6 px: enough to keep the boot off a riser face without visibly

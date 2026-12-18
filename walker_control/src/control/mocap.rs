@@ -298,8 +298,31 @@ impl Step for MocapCtrl {
         // just the target and the joints, IK and physics carry the arm between
         // the idle pose and the clip.
         let hands_on = cfg.mocap_hands && self.since >= t_in && self.since < t_end;
-        let hand = |i: usize| HandPose {
-            offset: Vec2::new(s.hands[i][0] * fwd, s.hands[i][1]),
+        // The throw steer: the releasing hand's clip offset is rotated about the
+        // shoulder, weighted 0 -> 1 over `mocap_throw_in` before the release and
+        // back to 0 over `mocap_throw_out` after it.
+        let steer = |i: usize| -> f32 {
+            let Some(ev) = self
+                .clip
+                .events
+                .iter()
+                .find(|e| e.kind == walker_mocap::EventKind::Release && e.limb == Some(i as u8))
+            else {
+                return 0.0;
+            };
+            let (tin, tout) = (cfg.mocap_throw_in.max(1e-3), cfg.mocap_throw_out.max(1e-3));
+            let w = if self.t <= ev.t {
+                smoothstep01(((self.t - (ev.t - tin)) / tin).clamp(0.0, 1.0))
+            } else {
+                1.0 - smoothstep01(((self.t - ev.t) / tout).clamp(0.0, 1.0))
+            };
+            cfg.mocap_throw_rot * w
+        };
+        let hand = |i: usize| {
+            let a = steer(i);
+            let (sa, ca) = a.sin_cos();
+            let (x, y) = (s.hands[i][0], s.hands[i][1]);
+            HandPose { offset: Vec2::new((x * ca - y * sa) * fwd, x * sa + y * ca) }
         };
 
         // Hold the hip over its entry x (zero vertical: gravity and the legs own y).
@@ -661,6 +684,48 @@ mod tests {
         // 0.15 s at 90 Hz is tick ~13; allow a tick of slack either way.
         assert!((12..=15).contains(&at[0]), "fires as the clock reaches 0.15 s, got tick {}", at[0]);
         assert!(c.take_events().is_empty(), "taken events are not returned again");
+    }
+
+    #[test]
+    fn the_throw_steer_rotates_only_the_releasing_hand_and_only_around_the_release() {
+        let mut clip = (*stride_clip()).clone();
+        clip.events.push(walker_mocap::Event {
+            t: 0.15,
+            kind: walker_mocap::EventKind::Release,
+            limb: Some(1),
+            speed: 9.0,
+        });
+        for fr in clip.frames.iter_mut() {
+            fr.hands = [[0.5, 0.2]; 2];
+        }
+        let clip = Arc::new(clip);
+        let f = standing_fiction();
+        let run = |rot_deg: f32| -> Vec<(Vec2, Vec2)> {
+            let mut cfg = cfg0();
+            cfg.mocap_throw_rot = rot_deg.to_radians();
+            cfg.mocap_throw_in = 0.1;
+            cfg.mocap_throw_out = 0.1;
+            let mut c = MocapCtrl::new(clip.clone(), &LowerBodyConfig::default());
+            (0..40)
+                .filter_map(|_| {
+                    let o = c.step(&Command::mocap_clip(), &f, &cfg, 1.0 / 90.0, 1.0);
+                    Some((o.pose.left_hand?.offset, o.pose.right_hand?.offset))
+                })
+                .collect()
+        };
+        let (plain, steered) = (run(0.0), run(20.0));
+        let ang = |v: Vec2| v.y.atan2(v.x).to_degrees();
+        let mut max_turn = 0.0f32;
+        for (p, s) in plain.iter().zip(&steered) {
+            assert!((p.0 - s.0).length() < 1e-3, "the left hand has no release: untouched");
+            assert!((p.1.length() - s.1.length()).abs() < 1e-2, "a rotation keeps the length");
+            max_turn = max_turn.max(ang(s.1) - ang(p.1));
+        }
+        assert!((max_turn - 20.0).abs() < 0.5, "the full rotation is reached at the release: {max_turn}");
+        // Rotated toward the floor (y down): a positive angle change.
+        assert!(steered.iter().zip(&plain).all(|(s, p)| ang(s.1) - ang(p.1) > -1e-3));
+        // Well before the ramp-in the hand is the clip's.
+        assert!((plain[0].1 - steered[0].1).length() < 1e-3);
     }
 
     #[test]

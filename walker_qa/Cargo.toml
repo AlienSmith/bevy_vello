@@ -19,6 +19,7 @@ bevy = { workspace = true }
 bevy_vello = { path = ".." }
 game_lib = { path = "../examples/game_lib" }
 walker_control = { path = "../walker_control" }
+vello_physics = { workspace = true }
 walker_math = { path = "../walker_math" }
 # `MOCAP_CLIP=path.anim2d.json`: a converted mocap clip played by `LocoMode::Mocap`.
 walker_mocap = { path = "../walker_mocap" }

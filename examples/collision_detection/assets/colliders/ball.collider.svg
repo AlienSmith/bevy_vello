@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A plain circle, radius 100 units, centred on the origin. walker_qa scales it to BALL_RADIUS. -->
+<svg version="1.1" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080">
+<path d="M-100,0C-100,-55.2,-55.2,-100,0,-100C55.2,-100,100,-55.2,100,0C100,55.2,55.2,100,0,100C-55.2,100,-100,55.2,-100,0Z"/>
+</svg>

@@ -1,0 +1,536 @@
+//! A simple thing to throw: a circle soft-body collider held by one hand until the
+//! clip's `release` event, then let go.
+//!
+//! `BALL=1` turns it on (`BALL_RADIUS` px, default 12; `BALL_HAND=right|left`,
+//! default right, the pitch's throwing hand). It follows the pistol's recipe
+//! (`game_lib::weapons`): the collider is registered as a part of the character and
+//! bound to the hand particle and the elbow particle by two bilinear joints, so it is
+//! carried by the skeleton (the skeleton drives it; it does not drag the arm). On the
+//! release event both joints are removed by unregistering the part, and the ball
+//! flies on the velocity the hand gave it.
+//!
+//! The ball is centred on the hand: its local x axis points elbow to hand at spawn,
+//! the hand is at uv (0.5, 0.5), and the elbow sits `arm length / diameter` behind it.
+//! # Aim assist (`BALL_TARGET=x,y`)
+//! The flight is decided by the release velocity, and the clip gives a good coarse one.
+//! With a target (physics coordinates, y down; the floor is about y 312) the ball's
+//! direction is rotated, at its own speed, to the ballistic solution that reaches the
+//! target, once, on the first tick the ball is free. The rotation is capped at
+//! `BALL_AIM_MAX_DEG` (default 15) so it stays unobtrusive; a target needing more is
+//! reached only as far as the cap allows. The change is applied as a one-off impulse
+//! through the engine's collider-impulse event. The log reports the requested and the
+//! achieved direction and where the ball actually crossed the target height.
+//!
+//! # Steering the throw itself (the default with a target)
+//! Turning only the ball would leave the arm swinging one way and the ball leaving another,
+//! so first the *animation* is steered: the throwing hand's clip path is rotated about the
+//! shoulder (`mocap_throw_rot`, ramped in before the release and out after it), which turns
+//! the hand's own release velocity. Measured on the pitch: the launch direction turns by
+//! ~0.85 x the rotation, linearly, at the same speed. [`throw_steer`] inverts that for the
+//! target from the pitch's natural release (constants below, measured at rotation 0);
+//! `BALL_STEER_MAX_DEG` (default 30) caps the direction change asked of the arm. The
+//! ball-side aim then only trims the remainder, so its cap defaults to 5 deg when the
+//! steer is on. `BALL_STEER=0` leaves the arm alone and aims the ball only.
+//!
+//! Telemetry: `tmp/walker_qa/ball.csv` (`t,state,x,y,vx,vy`, px, px/s, physics y-down,
+//! `t` on the walker CSV's clock).
+
+use bevy::prelude::*;
+use bevy_vello::{
+    integrations::{
+        physics::{ColliderExternalImpulseEvent, VelloConstraintWorld, VelloParticle},
+        svg_collider::{
+            SvgColliderAsset, SvgColliderAssetManager, VelloColliderAssetMetaData, VelloImageAsset,
+            VelloImageAssetManager, VelloImageAssetMetaData,
+        },
+    },
+    VelloCollider, VelloSceneBundle,
+};
+use game_lib::{
+    flush_rows, CharacterPartEvent, ColliderRoot, Connectivity, LeftArmController,
+    RightArmController,
+};
+use vello_physics::{CollisionConstraintConfig, ConnectionConstraintInitConfig, SoftBodyInitConfig};
+use walker_control::{
+    plugin::{WalkerControlSet, WalkerTelemetryBuffer},
+    walker::Walker,
+};
+
+use crate::env::{env_f32, env_flag};
+
+const BALL_CSV_PATH: &str = "tmp/walker_qa/ball.csv";
+/// The circle SVG's own radius; the transform scale maps it to `BALL_RADIUS`.
+const SVG_RADIUS: f32 = 100.0;
+const PART_ID: &str = "ball";
+
+/// The pitch's natural release, measured at rotation 0 (`MOCAP_THROW_ROT=0`): the ball's
+/// settled launch speed (px/s) and direction (deg below horizontal), the hand's position
+/// at the release (physics px, y down), and how much of a hand-path rotation shows up as
+/// a launch-direction change.
+const NAT_SPEED: f32 = 1047.0;
+const NAT_DIR_DEG: f32 = 9.2;
+const NAT_POS: Vec2 = Vec2::new(187.0, 91.0);
+const STEER_GAIN: f32 = 0.85;
+
+fn steer_enabled() -> bool {
+    env_flag("BALL") && std::env::var("BALL_TARGET").is_ok() && std::env::var("BALL_STEER").map_or(true, |v| v.trim() != "0")
+}
+
+/// The hand-path rotation (radians, positive toward the floor) that turns the pitch's
+/// natural release toward `BALL_TARGET`, or `None` without a target. Targets behind the
+/// thrower are left to the ball-side trim.
+pub fn throw_steer(gravity: f32) -> Option<f32> {
+    if !steer_enabled() {
+        return None;
+    }
+    let (x, y) = std::env::var("BALL_TARGET").ok()?.split_once(',').map(|(a, b)| (a.trim().parse::<f32>().ok(), b.trim().parse::<f32>().ok()))?;
+    let target = Vec2::new(x?, y?);
+    if target.x <= NAT_POS.x {
+        return None;
+    }
+    let nat = NAT_DIR_DEG.to_radians();
+    let v = Vec2::new(nat.cos(), nat.sin()) * NAT_SPEED;
+    let max = env_f32("BALL_STEER_MAX_DEG").unwrap_or(30.0).to_radians();
+    let (want, _) = aim_velocity(NAT_POS, v, target, gravity, max / STEER_GAIN);
+    let change = want.y.atan2(want.x) - nat;
+    Some((change / STEER_GAIN).clamp(-max / STEER_GAIN, max / STEER_GAIN))
+}
+
+pub struct BallPlugin;
+
+impl Plugin for BallPlugin {
+    fn build(&self, app: &mut App) {
+        if !env_flag("BALL") {
+            return;
+        }
+        let right = !std::env::var("BALL_HAND").map(|v| v.trim() == "left").unwrap_or(false);
+        let target = std::env::var("BALL_TARGET").ok().and_then(|v| {
+            let (x, y) = v.split_once(',')?;
+            Some(Vec2::new(x.trim().parse().ok()?, y.trim().parse().ok()?))
+        });
+        app.insert_resource(Ball {
+            radius: env_f32("BALL_RADIUS").unwrap_or(12.0).max(2.0),
+            right,
+            target,
+            max_deg: env_f32("BALL_AIM_MAX_DEG").unwrap_or(if steer_enabled() { 5.0 } else { 15.0 }).max(0.0),
+            ..default()
+        })
+        .add_systems(Startup, register_ball_assets)
+        .add_systems(Last, flush_on_exit)
+        .add_systems(Update, (mark_ball_assets_loaded, spawn_ball, attach_ball).chain())
+        .add_systems(
+            FixedUpdate,
+            (release_ball, aim_ball, record_ball).chain().after(WalkerControlSet::Assemble),
+        );
+    }
+}
+
+#[derive(Default, PartialEq, Eq, Clone, Copy)]
+enum Phase {
+    #[default]
+    Waiting,
+    Spawned,
+    Held,
+    Released,
+}
+
+#[derive(Resource, Default)]
+struct Ball {
+    radius: f32,
+    right: bool,
+    phase: Phase,
+    entity: Option<Entity>,
+    character: Option<Entity>,
+    rows: Vec<String>,
+    /// Aim target (physics coordinates, y down) and the cap on the steer.
+    target: Option<Vec2>,
+    max_deg: f32,
+    /// Waiting for the ball to be free so the aim can be applied once.
+    aim_pending: bool,
+    /// Latest centre and finite-difference velocity (px, px/s, y down).
+    centre: Vec2,
+    vel: Vec2,
+    prev_vel: Vec2,
+    /// The velocity the aim asked for, to report what was achieved.
+    wanted_vel: Option<Vec2>,
+    aim_tick: u32,
+    /// Ticks since the ball stopped being a part of the character.
+    aim_tick_free: u32,
+    crossed: bool,
+}
+
+fn register_ball_assets(
+    mut colliders: ResMut<SvgColliderAssetManager>,
+    mut images: ResMut<VelloImageAssetManager>,
+    server: Res<AssetServer>,
+) {
+    colliders.push(
+        server.load("colliders/ball.collider.svg"),
+        VelloColliderAssetMetaData::default(),
+        "ball.collider.svg",
+    );
+    for name in ["ammo_albedo.png", "ammo_normal.png"] {
+        images.push(server.load(format!("image/{name}")), VelloImageAssetMetaData::default(), name);
+    }
+}
+
+fn mark_ball_assets_loaded(
+    mut sc: EventReader<AssetEvent<SvgColliderAsset>>,
+    mut im: EventReader<AssetEvent<VelloImageAsset>>,
+    mut colliders: ResMut<SvgColliderAssetManager>,
+    mut images: ResMut<VelloImageAssetManager>,
+) {
+    for e in sc.read() {
+        if let AssetEvent::LoadedWithDependencies { id } = e {
+            colliders.mark_as_loaded(id);
+        }
+    }
+    for e in im.read() {
+        if let AssetEvent::LoadedWithDependencies { id } = e {
+            images.mark_as_loaded(id);
+        }
+    }
+}
+
+/// The hand and elbow particle entities of the chosen arm (`[2]` elbow, `[3]` hand).
+fn arm_particles(
+    right: bool,
+    r: Option<&RightArmController>,
+    l: Option<&LeftArmController>,
+) -> Option<[Entity; 2]> {
+    if right {
+        r.map(|c| [c.particles[2], c.particles[3]])
+    } else {
+        l.map(|c| [c.particles[2], c.particles[3]])
+    }
+}
+
+/// Spawn the ball on the hand once the rig and the assets are ready. Vello is y-down,
+/// Bevy y-up: the spawn transform is in Bevy space.
+fn spawn_ball(
+    mut commands: Commands,
+    mut ball: ResMut<Ball>,
+    colliders: Res<SvgColliderAssetManager>,
+    images: Res<VelloImageAssetManager>,
+    chars: Query<(Entity, Option<&RightArmController>, Option<&LeftArmController>), With<Walker>>,
+    particles: Query<&VelloParticle>,
+) {
+    if ball.phase != Phase::Waiting || !colliders.all_loaded() || !images.all_loaded() {
+        return;
+    }
+    let Some((character, r, l)) = chars.iter().next() else { return };
+    let Some([elbow, hand]) = arm_particles(ball.right, r, l) else { return };
+    let (Ok(e), Ok(h)) = (particles.get(elbow), particles.get(hand)) else { return };
+    let (e, h) = (e.particle.pos, h.particle.pos);
+    let (e, h) = (Vec2::new(e.x, -e.y), Vec2::new(h.x, -h.y));
+    let dir = (h - e).normalize_or_zero();
+    let angle = dir.y.atan2(dir.x);
+    let scale = ball.radius / SVG_RADIUS;
+    let transform = Transform {
+        translation: h.extend(0.0),
+        rotation: Quat::from_rotation_z(angle),
+        scale: Vec3::new(scale, scale, 1.0),
+    };
+    let cfg = SoftBodyInitConfig::default();
+    let entity = commands
+        .spawn((
+            VelloSceneBundle::default(),
+            ColliderRoot {
+                svg_asset_id: "ball.collider.svg".to_string(),
+                albedo_asset_id: "ammo_albedo.png".to_string(),
+                normal_asset_id: "ammo_normal.png".to_string(),
+                metallic: 0.9,
+                roughness: 0.2,
+                softbody_config: cfg,
+                collision_config: CollisionConstraintConfig::default(),
+                soft_body_init_transform: transform,
+                initial_velocity: Vec2::ZERO,
+                // The character's own group, so the ball does not fight the hand.
+                collision_group: 1,
+                collision_inverse_mass: cfg.total_inv_mass,
+            },
+        ))
+        .id();
+    ball.entity = Some(entity);
+    ball.character = Some(character);
+    ball.phase = Phase::Spawned;
+    info!("ball: spawned (radius {:.0} px) on the {} hand at ({:.0}, {:.0})", ball.radius,
+        if ball.right { "right" } else { "left" }, h.x, -h.y);
+}
+
+/// Once the collider exists, register it as a part and bind it to hand and elbow.
+fn attach_ball(
+    mut ball: ResMut<Ball>,
+    mut events: EventWriter<CharacterPartEvent>,
+    exists: Query<(), With<VelloCollider>>,
+    chars: Query<(Option<&RightArmController>, Option<&LeftArmController>)>,
+    particles: Query<&VelloParticle>,
+) {
+    let (Phase::Spawned, Some(entity), Some(character)) = (ball.phase, ball.entity, ball.character)
+    else {
+        return;
+    };
+    if !exists.contains(entity) {
+        return;
+    }
+    let Ok((r, l)) = chars.get(character) else { return };
+    let Some([elbow, hand]) = arm_particles(ball.right, r, l) else { return };
+    let (Ok(e), Ok(h)) = (particles.get(elbow), particles.get(hand)) else { return };
+    let arm_len = (h.particle.pos - e.particle.pos).length();
+    let (hand_name, elbow_name) = if ball.right { ("PRLA", "P13") } else { ("PLLA", "P10") };
+    // The hand is the centre of the ball; the elbow is `arm_len` behind it along u.
+    let hand_uv = Vec2::new(0.5, 0.5);
+    let elbow_uv = Vec2::new(0.5 - arm_len / (2.0 * ball.radius), 0.5);
+    events.write(CharacterPartEvent::RegisterPart {
+        character,
+        entity,
+        path_id: PART_ID.to_string(),
+    });
+    for (id, bone, uv) in [("ball_hand", hand_name, hand_uv), ("ball_elbow", elbow_name, elbow_uv)] {
+        events.write(CharacterPartEvent::AddJoint {
+            character,
+            path_id: id.to_string(),
+            config: ConnectionConstraintInitConfig::Bilinear(
+                bone.to_string(),
+                PART_ID.to_string(),
+                0.0,
+                Some(uv),
+            ),
+        });
+    }
+    ball.phase = Phase::Held;
+    info!("ball: attached to {hand_name} + {elbow_name} (arm {arm_len:.0} px)");
+}
+
+/// On the release event of the holding hand: unregister the part, which removes
+/// both joints and leaves a free soft body.
+fn release_ball(
+    mut ball: ResMut<Ball>,
+    walkers: Query<&Walker>,
+    mut events: EventWriter<CharacterPartEvent>,
+) {
+    let (Phase::Held, Some(entity), Some(character)) = (ball.phase, ball.entity, ball.character)
+    else {
+        return;
+    };
+    let limb = if ball.right { 1u8 } else { 0u8 };
+    let Ok(w) = walkers.get(character) else { return };
+    let hit = w.fired.iter().find(|f| {
+        f.kind == walker_mocap::EventKind::Release && f.limb == Some(limb)
+    });
+    if let Some(f) = hit {
+        events.write(CharacterPartEvent::UnregisterPart { character, part: entity });
+        ball.phase = Phase::Released;
+        ball.aim_pending = ball.target.is_some();
+        info!(
+            "ball: released at clip t {:.2} s, hand speed {:.0} px/s",
+            f.clip_t,
+            f.hand_speed()
+        );
+    }
+}
+
+/// Rotate `v` (at its own speed) to the ballistic direction that reaches `target`
+/// from `p`, limited to `max_rad` from the current direction. Positions in physics
+/// coordinates (y down), `g` the downward acceleration. Returns the new velocity and
+/// whether the target was reachable at this speed (when it is not, the direction of
+/// maximum range is aimed at, still within the cap).
+fn aim_velocity(p: Vec2, v: Vec2, target: Vec2, g: f32, max_rad: f32) -> (Vec2, bool) {
+    let speed = v.length();
+    if speed < 1.0 || g <= 0.0 {
+        return (v, false);
+    }
+    let sx = if (target.x - p.x).abs() > 1e-3 { (target.x - p.x).signum() } else { v.x.signum() };
+    let (dx, dy) = ((target.x - p.x).abs().max(1.0), target.y - p.y);
+    // Angle below horizontal, towards the target side.
+    let current = v.y.atan2(v.x * sx);
+    // dy = dx*u + k (1 + u^2), u = tan(angle), k = g dx^2 / (2 speed^2).
+    let k = g * dx * dx / (2.0 * speed * speed);
+    let disc = dx * dx - 4.0 * k * (k - dy);
+    let (wanted, reachable) = if disc < 0.0 {
+        ((-dx / (2.0 * k)).atan(), false)
+    } else {
+        let r = disc.sqrt();
+        let (a, b) = (((-dx + r) / (2.0 * k)).atan(), ((-dx - r) / (2.0 * k)).atan());
+        (if (a - current).abs() <= (b - current).abs() { a } else { b }, true)
+    };
+    let angle = current + (wanted - current).clamp(-max_rad, max_rad);
+    (Vec2::new(angle.cos() * sx, angle.sin()) * speed, reachable)
+}
+
+/// The x at which a ball launched from `p` with `v` reaches height `y` on the way down.
+fn landing_x(p: Vec2, v: Vec2, y: f32, g: f32) -> Option<f32> {
+    let (a, c) = (g * 0.5, p.y - y);
+    let disc = v.y * v.y - 4.0 * a * c;
+    (disc >= 0.0).then(|| p.x + v.x * ((-v.y + disc.sqrt()) / (2.0 * a)))
+}
+
+/// Apply the aim once, on the first tick the ball is no longer a part of the
+/// character (the unregister was processed), as a velocity change `dv` delivered
+/// as an impulse `dv / inv_mass` on each frame particle.
+fn aim_ball(
+    mut ball: ResMut<Ball>,
+    attached: Query<(), With<Connectivity>>,
+    colliders: Query<&VelloCollider>,
+    world: Res<VelloConstraintWorld>,
+    time: Res<Time<Fixed>>,
+    mut impulses: EventWriter<ColliderExternalImpulseEvent>,
+) {
+    let (Some(entity), Some(target)) = (ball.entity, ball.target) else { return };
+    // Free of the character AND in pure ballistic flight: for a couple of ticks after
+    // the release the joints are still carrying (and accelerating) the ball, and a
+    // velocity measured then is not the one it flies away with.
+    let dt = time.delta_secs();
+    let accel = (ball.vel - ball.prev_vel) / dt;
+    let ballistic = ball.aim_tick_free >= 1 && (accel - world.gravity()).length() < 0.1 * world.gravity().length();
+    if !attached.contains(entity) {
+        ball.aim_tick_free += 1;
+    }
+    if ball.aim_pending && !attached.contains(entity) && ballistic {
+        let Ok(c) = colliders.get(entity) else { return };
+        let g = world.gravity().length();
+        let (want, reachable) =
+            aim_velocity(ball.centre, ball.vel, target, g, ball.max_deg.to_radians());
+        let dv = want - ball.vel;
+        let mut impulse = [Vec2::ZERO; 4];
+        for (i, p) in c.frame_particles.iter().enumerate().take(4) {
+            if p.inv_mass > 0.0 {
+                impulse[i] = dv / p.inv_mass;
+            }
+        }
+        impulses.write(ColliderExternalImpulseEvent { entity, impulse });
+        let deg = |v: Vec2| v.y.atan2(v.x.abs()).to_degrees();
+        info!(
+            "ball: aim at ({:.0}, {:.0}): {} speed {:.0} px/s, direction {:.1} -> {:.1} deg below horizontal (cap {:.0}), predicted landing x {}",
+            target.x,
+            target.y,
+            if reachable { "reachable at" } else { "OUT OF RANGE at" },
+            ball.vel.length(),
+            deg(ball.vel),
+            deg(want),
+            ball.max_deg,
+            landing_x(ball.centre, want, target.y, g).map_or("none".into(), |x| format!("{x:.0}")),
+        );
+        ball.wanted_vel = Some(want);
+        ball.aim_pending = false;
+        ball.aim_tick = 0;
+    } else if ball.wanted_vel.is_some() {
+        ball.aim_tick += 1;
+        if ball.aim_tick == 4 {
+            let want = ball.wanted_vel.unwrap();
+            info!(
+                "ball: 4 ticks after the aim: wanted v ({:.0}, {:.0}), measured ({:.0}, {:.0})",
+                want.x, want.y, ball.vel.x, ball.vel.y
+            );
+        }
+    }
+}
+
+/// One row per walker tick once the ball exists: centre from the frame corners,
+/// velocity by differencing the centre.
+fn record_ball(
+    mut ball: ResMut<Ball>,
+    colliders: Query<&VelloCollider>,
+    walker_buf: Res<WalkerTelemetryBuffer>,
+    time: Res<Time<Fixed>>,
+    mut prev: Local<Option<Vec2>>,
+    mut last_flushed: Local<usize>,
+) {
+    let Some(entity) = ball.entity else { return };
+    let Ok(c) = colliders.get(entity) else { return };
+    let n = c.frame_particles.len() as f32;
+    let centre = c.frame_particles.iter().map(|p| p.pos).sum::<Vec2>() / n;
+    let dt = time.delta_secs();
+    let v = prev.map(|p| (centre - p) / dt).unwrap_or(Vec2::ZERO);
+    *prev = Some(centre);
+    ball.centre = centre;
+    ball.prev_vel = ball.vel;
+    ball.vel = v;
+    if let (Some(target), Phase::Released, false) = (ball.target, ball.phase, ball.crossed) {
+        if v.y > 0.0 && centre.y >= target.y {
+            ball.crossed = true;
+            info!(
+                "ball: reached the target height {:.0} at x {:.0} (target x {:.0}, miss {:+.0} px)",
+                target.y,
+                centre.x,
+                target.x,
+                centre.x - target.x
+            );
+        }
+    }
+    let t = walker_buf.rows.len() as f32 * dt;
+    let state = match ball.phase {
+        Phase::Held => "held",
+        Phase::Released => "flying",
+        _ => "spawned",
+    };
+    ball.rows.push(format!("{t:.4},{state},{:.2},{:.2},{:.1},{:.1}", centre.x, centre.y, v.x, v.y));
+    if ball.rows.len() >= *last_flushed + 90 {
+        flush_rows(BALL_CSV_PATH, "t,state,x,y,vx,vy", &ball.rows);
+        *last_flushed = ball.rows.len();
+    }
+}
+
+/// The last rows, written when the scripted run ends the app.
+fn flush_on_exit(mut exit: EventReader<AppExit>, ball: Res<Ball>) {
+    if exit.read().next().is_some() && !ball.rows.is_empty() {
+        flush_rows(BALL_CSV_PATH, "t,state,x,y,vx,vy", &ball.rows);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const G: f32 = 980.0;
+    const P: Vec2 = Vec2::new(187.0, 91.0);
+    const V: Vec2 = Vec2::new(1034.0, 179.0);
+
+    fn deg_below(v: Vec2) -> f32 {
+        v.y.atan2(v.x.abs()).to_degrees()
+    }
+
+    #[test]
+    fn a_target_on_the_natural_arc_needs_no_steer() {
+        // The natural landing of this throw at the floor height.
+        let x = landing_x(P, V, 300.0, G).unwrap();
+        let (v, ok) = aim_velocity(P, V, Vec2::new(x, 300.0), G, 1.0);
+        assert!(ok);
+        assert!((v - V).length() < 2.0, "{v:?}");
+    }
+
+    #[test]
+    fn the_aimed_velocity_lands_on_the_target_and_keeps_its_speed() {
+        for tx in [500.0, 600.0, 800.0, 900.0] {
+            let (v, ok) = aim_velocity(P, V, Vec2::new(tx, 300.0), G, 1.0);
+            assert!(ok);
+            assert!((v.length() - V.length()).abs() < 1e-2);
+            let x = landing_x(P, v, 300.0, G).unwrap();
+            assert!((x - tx).abs() < 1.0, "target {tx}: landed {x}");
+        }
+    }
+
+    #[test]
+    fn the_steer_is_capped() {
+        let cap = 15.0f32.to_radians();
+        let (v, _) = aim_velocity(P, V, Vec2::new(300.0, 300.0), G, cap);
+        assert!((deg_below(v) - deg_below(V) - 15.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn a_target_behind_the_thrower_mirrors() {
+        let (v, ok) = aim_velocity(P, Vec2::new(-V.x, V.y), Vec2::new(-200.0, 300.0), G, 1.0);
+        assert!(ok);
+        assert!(v.x < 0.0);
+        let x = landing_x(P, v, 300.0, G).unwrap();
+        assert!((x + 200.0).abs() < 1.0, "landed {x}");
+    }
+
+    #[test]
+    fn a_target_beyond_range_aims_for_maximum_range() {
+        // ~1100 px is the most this speed reaches on level ground.
+        let (v, ok) = aim_velocity(P, V, Vec2::new(5000.0, 300.0), G, 1.0);
+        assert!(!ok);
+        assert!(v.x > 0.0 && deg_below(v) < 0.0, "should aim upward: {v:?}");
+    }
+}

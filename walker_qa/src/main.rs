@@ -55,6 +55,7 @@ use walker_control::{
 };
 use walker_nn::PolicyBundle;
 
+mod ball;
 mod env;
 mod maps;
 
@@ -265,6 +266,8 @@ fn main() {
         // The walk control: AttachWalker observer + the
         // Input→Observe→Control→Actuate→Assemble chain (before the solver).
         .add_plugins(WalkerControlPlugin)
+        // `BALL=1`: a circle held in the throwing hand until the clip's release event.
+        .add_plugins(ball::BallPlugin)
         // Optional scripted command track: `SCRIPT=path.json` drives the state
         // machine through the JSON cells (boost/move/wait). Absent ⇒ keyboard.
         .init_resource::<ScriptSlot>()
@@ -395,6 +398,21 @@ fn apply_control_env(cfg: &mut walker_control::control::ControlConfig) {
     }
     if let Some(v) = env_f32("MOCAP_MIN_HEIGHT") {
         cfg.mocap_min_height = v;
+    }
+    // With a `BALL_TARGET` the throw is steered by the arm; an explicit
+    // `MOCAP_THROW_ROT` (deg) overrides that.
+    if let Some(r) = ball::throw_steer(GRAVITY.length()) {
+        cfg.mocap_throw_rot = r;
+        info!("throw steer: hand path rotated {:.1} deg toward the floor", r.to_degrees());
+    }
+    if let Some(v) = env_f32("MOCAP_THROW_ROT") {
+        cfg.mocap_throw_rot = v.to_radians();
+    }
+    if let Some(v) = env_f32("MOCAP_THROW_IN") {
+        cfg.mocap_throw_in = v;
+    }
+    if let Some(v) = env_f32("MOCAP_THROW_OUT") {
+        cfg.mocap_throw_out = v;
     }
     if let Some(v) = env_f32("MOCAP_MAX_LIFT") {
         cfg.mocap_max_lift = v;

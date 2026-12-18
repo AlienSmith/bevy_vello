@@ -139,6 +139,21 @@ tools/physics-qa/run_walker_qa.sh pickup $COMMON MOCAP_CLIP=tmp/mocap/pickup_02_
 tools/physics-qa/run_walker_qa.sh pitch  $COMMON MOCAP_CLIP=tmp/mocap/pitch_124_01.anim2d.json
 ```
 
+**Throwing a ball.** Add `BALL=1` to the pitch run: a circle (`BALL_RADIUS`, default 12 px)
+is held in the throwing hand (`BALL_HAND=right|left`) and let go at the clip's `release`
+event; `tmp/walker_qa/ball.csv` has its path (see `CSV_USAGE.md`). `BALL_TARGET=x,y`
+(physics px, y down; the floor is about y 312, so a floor target for the ball centre is
+y 300) steers the throw **in the animation**: the throwing hand's clip path is rotated
+about the shoulder (`MOCAP_THROW_ROT`, set from the target; ramped in over `MOCAP_THROW_IN`
+= 0.35 s before the release and out over `MOCAP_THROW_OUT` = 0.25 s after), which turns the
+hand's own release velocity by about 0.85 x the rotation at the same speed (measured on
+the pitch). The ball-side aim then trims the remainder in flight, capped at
+`BALL_AIM_MAX_DEG` (default 5 with the steer, 15 without). `BALL_STEER=0` leaves the arm alone
+and aims the ball only; `BALL_STEER_MAX_DEG` (default 30) caps the direction change asked
+of the arm. The pitch's natural release is about 1047 px/s, 9 deg below horizontal, landing at
+x about 725. Misses at the floor height: target 400 (arm rotated 35 deg) +7 px, 500 +4,
+600 +5, 850 -1, 1000 (arm rotated -18 deg) -7; the ball trim needed 0.4-4 deg.
+
 Outputs per run, under `tmp/walker_qa/`: `<tag>.hips_feet.png` (hip and feet),
 `<tag>.upper_body.png` (waist, chest and hands in px; the mocap phase is shaded
 orange), `<tag>.body.png` (whole-body snapshots with the

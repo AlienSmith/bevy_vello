@@ -204,3 +204,14 @@ The old always-zero columns were removed from the header rather than exported
 as zeros: the harness playhead/classifier block, the loop-3/DCM internals,
 `vphase`, `ext_pin`, the rest basis, `P0`/`PH`, and the knee velocities. (`P1`,
 `P2`, the elbows and the hands are back, position only.) If an old analysis script asks for one of those, it is stale.
+
+## Ball telemetry (`BALL=1`)
+
+`walker_qa` with `BALL=1` holds a circle collider in the throwing hand and lets it
+go on the clip's `release` event (`BALL_RADIUS` px, default 12; `BALL_HAND=right|left`,
+default right). It writes a separate `tmp/walker_qa/ball.csv` (the run script leaves it
+there, not renamed to the tag): one row per walker tick from the spawn,
+`t,state,x,y,vx,vy` with `t` on the walker CSV's clock, `state` `held` or `flying`
+(`spawned` for the ticks before it is bound), position and velocity of the ball
+centre in px and px/s, physics y-down. Velocity is the difference of the centre between
+ticks, so the first row is 0.
