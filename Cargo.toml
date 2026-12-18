@@ -9,7 +9,8 @@ members = [
   "walker_qa",
   "walker_ppo",
   "walker_terrain",
-  "walker_mocap"
+  "walker_mocap",
+  "walker_fracture"
 ]
 
 [workspace.package]

@@ -60,6 +60,14 @@ impl VelloConstraintWorld {
         self.data.get_all_frame_info(root)
     }
 
+    /// The outline ring (fine particles: position, velocity, inverse mass; world space) of a
+    /// soft body keyed by its collider root, in ring order: curve `i` is particles `2i`,
+    /// `2i + 1` (its control point) and `2i + 2`, wrapping. Read-only, for game-side logic
+    /// that needs the live deformed outline (splitting a body on impact).
+    pub fn fine_info(&self, root: Entity) -> Option<Vec<vello_physics::soft_body::FineParticleInfo>> {
+        self.data.get_all_fine_info(root)
+    }
+
     /// Queue an external force on a soft body keyed by its collider root.
     /// Applied at the next physics step. Debug/probe helper.
     pub fn queue_external_force(
@@ -182,7 +190,7 @@ pub use plugin::VelloCollisionResponsePlugin;
 pub use thunderdome::Index;
 pub use vello_physics::collision_response::Particle;
 pub use vello_physics::soft_body::ExternalForce;
-pub use vello_physics::soft_body::ParticleInfo;
+pub use vello_physics::soft_body::{FineParticleInfo, ParticleInfo};
 pub use vello_physics::soft_body_connection::ConnectionInitConfig;
 pub use vello_physics::ConnectionConstraintInitConfig;
 use vello_physics::{

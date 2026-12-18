@@ -1,0 +1,11 @@
+[package]
+name = "walker_fracture"
+description = "Voronoi fracture of shapes bounded by quadratic Bezier curves, for splitting a soft-body collider on impact. Pure, no Bevy."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+glam = "0.29"

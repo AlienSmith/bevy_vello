@@ -56,6 +56,7 @@ use walker_control::{
 use walker_nn::PolicyBundle;
 
 mod ball;
+mod burst;
 mod env;
 mod maps;
 

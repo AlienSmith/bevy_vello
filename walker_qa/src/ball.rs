@@ -117,6 +117,9 @@ impl Plugin for BallPlugin {
         })
         .add_systems(Startup, register_ball_assets)
         .add_systems(Last, flush_on_exit)
+        .init_resource::<crate::burst::Burst>()
+        .add_systems(FixedUpdate, crate::burst::burst_ball.after(record_ball))
+        .add_systems(FixedUpdate, crate::burst::watch_pieces.after(crate::burst::burst_ball))
         .add_systems(Update, (mark_ball_assets_loaded, spawn_ball, attach_ball).chain())
         .add_systems(
             FixedUpdate,
@@ -126,37 +129,39 @@ impl Plugin for BallPlugin {
 }
 
 #[derive(Default, PartialEq, Eq, Clone, Copy)]
-enum Phase {
+pub(crate) enum Phase {
     #[default]
     Waiting,
     Spawned,
     Held,
     Released,
+    /// Split into pieces on a hard hit (`BALL_BURST=1`).
+    Burst,
 }
 
 #[derive(Resource, Default)]
-struct Ball {
-    radius: f32,
-    right: bool,
-    phase: Phase,
-    entity: Option<Entity>,
-    character: Option<Entity>,
-    rows: Vec<String>,
+pub(crate) struct Ball {
+    pub(crate) radius: f32,
+    pub(crate) right: bool,
+    pub(crate) phase: Phase,
+    pub(crate) entity: Option<Entity>,
+    pub(crate) character: Option<Entity>,
+    pub(crate) rows: Vec<String>,
     /// Aim target (physics coordinates, y down) and the cap on the steer.
-    target: Option<Vec2>,
-    max_deg: f32,
+    pub(crate) target: Option<Vec2>,
+    pub(crate) max_deg: f32,
     /// Waiting for the ball to be free so the aim can be applied once.
-    aim_pending: bool,
+    pub(crate) aim_pending: bool,
     /// Latest centre and finite-difference velocity (px, px/s, y down).
-    centre: Vec2,
-    vel: Vec2,
-    prev_vel: Vec2,
+    pub(crate) centre: Vec2,
+    pub(crate) vel: Vec2,
+    pub(crate) prev_vel: Vec2,
     /// The velocity the aim asked for, to report what was achieved.
-    wanted_vel: Option<Vec2>,
-    aim_tick: u32,
+    pub(crate) wanted_vel: Option<Vec2>,
+    pub(crate) aim_tick: u32,
     /// Ticks since the ball stopped being a part of the character.
-    aim_tick_free: u32,
-    crossed: bool,
+    pub(crate) aim_tick_free: u32,
+    pub(crate) crossed: bool,
 }
 
 fn register_ball_assets(
@@ -251,6 +256,9 @@ fn spawn_ball(
             },
         ))
         .id();
+    if crate::burst::enabled() {
+        commands.entity(entity).observe(crate::burst::on_ball_hit);
+    }
     ball.entity = Some(entity);
     ball.character = Some(character);
     ball.phase = Phase::Spawned;
@@ -462,6 +470,7 @@ fn record_ball(
     let state = match ball.phase {
         Phase::Held => "held",
         Phase::Released => "flying",
+        Phase::Burst => "burst",
         _ => "spawned",
     };
     ball.rows.push(format!("{t:.4},{state},{:.2},{:.2},{:.1},{:.1}", centre.x, centre.y, v.x, v.y));
