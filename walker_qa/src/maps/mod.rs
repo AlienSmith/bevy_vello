@@ -183,6 +183,17 @@ fn spawn_slab(
     info!("slab: x={center_x:.0}±{half_w:.0}, top y={top_surface_y:.0}");
 }
 
+/// `WALL_X=<px>` (physics, y-down) adds a vertical wall on top of any map: its left face at
+/// that x, standing on the floor line, `WALL_H` px tall (default 220) and 40 px thick. For the
+/// ball's wall impacts; the walker is not meant to meet it.
+pub fn spawn_wall_from_env(commands: &mut Commands) {
+    let Some(x) = std::env::var("WALL_X").ok().and_then(|v| v.trim().parse::<f32>().ok()) else {
+        return;
+    };
+    let h = std::env::var("WALL_H").ok().and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(220.0);
+    spawn_slab(commands, x + SLAB_HALF_THICKNESS, SLAB_HALF_THICKNESS, FOOT_SURFACE_Y - h, 0.5 * h);
+}
+
 /// Spawn the level floor covering `±half_len` as a row of flush
 /// [`FLOOR_CHUNK_HALF_LEN`] slabs (see that constant for why the floor is not a
 /// single slab). Every chunk shares the same top surface, so the walkable

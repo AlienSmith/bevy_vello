@@ -147,7 +147,8 @@ keep 0.4, `BURST_E` restitution 0.15) plus a splash (`BURST_SPLASH` 0.35 x impac
 Crumbs are skipped until they are particles (`BURST_CRUMBS=collide` spawns them as tiny
 colliders; they come out broken). The run writes `tmp/walker_qa/burst_rings.csv`; render the
 strip of snapshots with `python3 tools/splash/rings.py [--after S --fps F --cols C]`
-(-> `tmp/walker_qa/burst_strip.png`). `tools/splash/fracture.py` is the Python preview.
+(-> `tmp/walker_qa/burst_strip.png`; `--wall X` draws the wall). `WALL_X=<px>` (with `WALL_H`, default 220)
+adds a 40 px thick wall standing on the floor to any map, left face at that x. `tools/splash/fracture.py` is the Python preview.
 
 **Throwing a ball.** Add `BALL=1` to the pitch run: a circle (`BALL_RADIUS`, default 12 px)
 is held in the throwing hand (`BALL_HAND=right|left`) and let go at the clip's `release`

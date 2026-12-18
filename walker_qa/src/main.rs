@@ -723,6 +723,7 @@ fn setup_scene(mut commands: Commands, map: Res<Map>) {
 
     // Static level geometry: one map, one `spawn`.
     map.spawn(&mut commands);
+    crate::maps::spawn_wall_from_env(&mut commands);
     info!("map: {}", map.name());
 }
 

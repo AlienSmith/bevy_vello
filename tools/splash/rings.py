@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Strip of snapshots of the snowball's burst from tmp/walker_qa/burst_rings.csv.
 
-    python3 tools/splash/rings.py [in.csv] [out.png] [--before S] [--after S] [--fps F] [--cols C] [--floor Y]
+    python3 tools/splash/rings.py [in.csv] [out.png] [--before S] [--after S] [--fps F] [--cols C] [--floor Y] [--wall X [--wall-h H]]
 
 The CSV (written by walker_qa with BALL_BURST=1) holds, every tick, the closed ring of fine
 particles of the ball (id 0) and of every piece (id 1..): control points 2i, 2i+1, 2i+2 are
@@ -17,7 +17,7 @@ from matplotlib.path import Path
 from matplotlib.patches import PathPatch
 
 a = [x for x in sys.argv[1:]]
-opt = {"--before": 0.05, "--after": 0.5, "--fps": 20.0, "--cols": 6, "--floor": 312.0}
+opt = {"--before": 0.05, "--after": 0.5, "--fps": 20.0, "--cols": 6, "--floor": 312.0, "--wall": None, "--wall-h": 220.0}
 pos = []
 i = 0
 while i < len(a):
@@ -60,6 +60,9 @@ for ax, t in zip(axs.flat, want):
     ax.set_xlim(cx - half, cx + half); ax.set_ylim(opt["--floor"] + 20, opt["--floor"] - 2 * half * 0.8 + 20)
     ax.set_aspect("equal")
     ax.axhline(opt["--floor"], color="#888", lw=1)
+    if opt["--wall"] is not None:
+        w = opt["--wall"]; h = opt["--wall-h"]
+        ax.add_patch(plt.Rectangle((w, opt["--floor"] - h), 40, h, fc="#adb5bd", ec="#868e96"))
     for k, ring in frames[t].items():
         ax.add_patch(PathPatch(path_of(ring), fc=("#e9ecef" if k == 0 else cm(k % 10)), ec="#212529", lw=0.8, alpha=0.9))
     ax.set_title(f"t={t:.3f} ({t - t_burst:+.3f})", fontsize=8)
