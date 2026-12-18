@@ -139,6 +139,16 @@ tools/physics-qa/run_walker_qa.sh pickup $COMMON MOCAP_CLIP=tmp/mocap/pickup_02_
 tools/physics-qa/run_walker_qa.sh pitch  $COMMON MOCAP_CLIP=tmp/mocap/pitch_124_01.anim2d.json
 ```
 
+**Bursting the ball (`BALL_BURST=1`, with `BALL=1`).** On its first hit at >= 350 px/s after
+the release the ball is replaced by pieces: `walker_fracture` cuts its live outline
+(`VelloConstraintWorld::fine_info`) with a Voronoi fracture, and each chunk is spawned as a free
+soft-body collider carrying the ball's velocity there, damped (`BURST_KEEP_T` tangential
+keep 0.4, `BURST_E` restitution 0.15) plus a splash (`BURST_SPLASH` 0.35 x impact speed).
+Crumbs are skipped until they are particles (`BURST_CRUMBS=collide` spawns them as tiny
+colliders; they come out broken). The run writes `tmp/walker_qa/burst_rings.csv`; render the
+strip of snapshots with `python3 tools/splash/rings.py [--after S --fps F --cols C]`
+(-> `tmp/walker_qa/burst_strip.png`). `tools/splash/fracture.py` is the Python preview.
+
 **Throwing a ball.** Add `BALL=1` to the pitch run: a circle (`BALL_RADIUS`, default 12 px)
 is held in the throwing hand (`BALL_HAND=right|left`) and let go at the clip's `release`
 event; `tmp/walker_qa/ball.csv` has its path (see `CSV_USAGE.md`). `BALL_TARGET=x,y`

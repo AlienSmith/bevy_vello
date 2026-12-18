@@ -15,7 +15,14 @@ pub fn collect_removed_colliders(
     mut removed: RemovedComponents<VelloCollider>,
     mut collection: ResMut<RemovedColliders>,
 ) {
-    collection.colliders = removed.read().collect();
+    // Accumulate: the consumers run in FixedUpdate, and a frame can pass without a fixed
+    // tick; overwriting here lost the removals made in the frame before such a frame (the
+    // despawned body kept being simulated with no collisions). Cleared after the fixed tick.
+    collection.colliders.extend(removed.read());
+}
+
+pub fn clear_removed_colliders(mut collection: ResMut<RemovedColliders>) {
+    collection.colliders.clear();
 }
 
 pub fn make_collision_scene(

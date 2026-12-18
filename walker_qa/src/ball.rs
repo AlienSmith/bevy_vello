@@ -120,6 +120,7 @@ impl Plugin for BallPlugin {
         .init_resource::<crate::burst::Burst>()
         .add_systems(FixedUpdate, crate::burst::burst_ball.after(record_ball))
         .add_systems(FixedUpdate, crate::burst::watch_pieces.after(crate::burst::burst_ball))
+            .add_systems(FixedUpdate, crate::burst::record_rings.after(crate::burst::watch_pieces).run_if(|| crate::burst::enabled()))
         .add_systems(Update, (mark_ball_assets_loaded, spawn_ball, attach_ball).chain())
         .add_systems(
             FixedUpdate,

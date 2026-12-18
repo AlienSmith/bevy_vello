@@ -37,6 +37,7 @@ impl Plugin for VelloCollisionPlugin {
                 PostUpdate,
                 collect_removed_colliders.in_set(CollisionSystems::CollectRemovedColliders),
             )
+            .add_systems(FixedPostUpdate, crate::collision::systems::clear_removed_colliders)
             .add_systems(
                 PostUpdate,
                 collision_event_redistribute.in_set(CollisionSystems::SendCollisionEvent),

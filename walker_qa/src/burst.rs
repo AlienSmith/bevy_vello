@@ -59,6 +59,9 @@ pub struct Burst {
     /// Pieces spawned, to compare their motion with what was asked of them.
     watch: Vec<Watch>,
     watch_ticks: u32,
+    /// Spawned pieces, for the outline recording.
+    pieces: Vec<Entity>,
+    started: bool,
 }
 
 struct Watch {
@@ -86,9 +89,30 @@ fn pt(p: DVec2) -> kurbo::Point {
 /// turns a line into a quad with its midpoint nudged off the line so the bend constraint
 /// does not degenerate, which a hand-made collinear quad would not get.
 fn piece_path(p: &Piece) -> kurbo::BezPath {
+    // The engine builds its particle ring by walking the path and stops at the first segment
+    // that ends on the start point, so a zero-length segment (the cutter can leave one where
+    // two cuts meet at a vertex) would cut the ring short: drop them.
+    const MIN_LEN: f64 = 0.05;
+    // Chords shorter than this are skipped too: the neighbours just meet (a <1.5 px shift);
+    // such slivers made the engine's ring come out with 2 particles in one test.
+    const MIN_CHORD: f64 = 1.5;
+    let mut segs: Vec<&Seg> = p
+        .segs
+        .iter()
+        .filter(|s| match s {
+            Seg::Arc(q) => (q[2] - q[0]).length() > MIN_LEN || (q[1] - q[0]).length() > MIN_LEN,
+            Seg::Chord(a, b) => (*b - *a).length() > MIN_CHORD,
+        })
+        .collect();
+    // A closing chord is left to `close_path`: emitting it as a `LineTo` that lands on the
+    // start point gave the engine a degenerate first quad (start == end) and a 2-particle
+    // body that fell through the floor.
+    if matches!(segs.last(), Some(Seg::Chord(..))) {
+        segs.pop();
+    }
     let mut path = kurbo::BezPath::new();
-    path.move_to(pt(p.segs[0].start()));
-    for s in &p.segs {
+    path.move_to(pt(segs[0].start()));
+    for s in &segs {
         match s {
             Seg::Arc(q) => path.quad_to(pt(q[1]), pt(q[2])),
             Seg::Chord(_, b) => path.line_to(pt(*b)),
@@ -158,7 +182,12 @@ pub fn burst_ball(
     let tangent = DVec2::new(-out_n.y, out_n.x);
     let splash_speed = (impact_v.length() as f64) * env_f32("BURST_SPLASH").unwrap_or(0.35) as f64;
     let reach = (result.shape_area as f64 / std::f64::consts::PI).sqrt() * 2.0;
-    let skip_crumbs = std::env::var("BURST_CRUMBS").map(|v| v.trim() == "skip").unwrap_or(false);
+    // Crumbs are left out until they are particles: as colliders they come out with only a
+    // couple of fine particles and fall through the floor. `BURST_CRUMBS=collide` brings them back.
+    let skip_crumbs = std::env::var("BURST_CRUMBS").map(|v| v.trim() != "collide").unwrap_or(true);
+    // Snow does not bounce off a wall: most of the momentum goes into the surface and along it.
+    let keep_tangent = env_f32("BURST_KEEP_T").unwrap_or(0.4) as f64;
+    let restitution = env_f32("BURST_E").unwrap_or(0.15) as f64;
 
     let mut spawned = 0;
     let all = result.chunks.iter().map(|p| (p, true)).chain(result.crumbs.iter().map(|p| (p, false)));
@@ -169,13 +198,25 @@ pub fn burst_ball(
         // What the soft body was doing there, plus a splash along the surface that fades
         // with distance from the contact.
         let mut v = piece_velocity(piece.centroid, &pos, &vel);
+        let vn = v.dot(out_n);
+        v = (v - out_n * vn) * keep_tangent + out_n * (if vn < 0.0 { -vn * restitution } else { vn });
         let from = piece.centroid - contact;
         let dist = from.length() / reach;
         let side = from.dot(tangent);
-        v += tangent * side.signum() * splash_speed * (-2.2 * dist).exp();
+        let fall = (-2.2 * dist).exp();
+        v += tangent * side.signum() * splash_speed * fall + out_n * splash_speed * 0.8 * fall;
         let v_phys = Vec2::new(v.x as f32, v.y as f32);
 
         let path = path_to_ccw_quad_path(&piece_path(piece));
+        info!(
+            "burst piece spec: {} segs ({} arcs), area {:.1}, path elements {}",
+            piece.segs.len(),
+            piece.segs.iter().filter(|s| matches!(s, Seg::Arc(_))).count(),
+            piece.area,
+            path.elements().len()
+        );
+
+        info!("   lens {:?}", piece.segs.iter().map(|s| ((s.end() - s.start()).length() * 10.0).round() / 10.0).collect::<Vec<_>>());
         let rect = path.bounding_box();
         let cfg = SoftBodyInitConfig {
             total_inv_mass: (BALL_INV_MASS * result.shape_area / piece.area.max(1e-3)).min(MAX_PIECE_INV_MASS),
@@ -199,6 +240,7 @@ pub fn burst_ball(
             VELLO_COLLISION_COOL_DOWN_TIME,
         );
         let e = commands.spawn((VelloSceneBundle::default(), collider)).id();
+        burst.pieces.push(e);
         burst.watch.push(Watch {
             entity: e,
             centroid: Vec2::new(piece.centroid.x as f32, piece.centroid.y as f32),
@@ -247,5 +289,47 @@ pub fn watch_pieces(mut burst: ResMut<Burst>, world: Res<VelloConstraintWorld>) 
     }
     if ready == 0 && burst.watch_ticks < 30 {
         burst.watch = watch; // the bodies are not created yet: look again next tick
+    }
+}
+
+pub const RINGS_CSV_PATH: &str = "tmp/walker_qa/burst_rings.csv";
+
+/// Every tick while the ball is in flight and after the burst: the fine-particle outline of
+/// the ball and of every piece, `t,id,k,x,y` (id 0 = the ball, 1.. = pieces in spawn order;
+/// k = ring index, closed; y-down). `tools/splash/rings.py` draws it as a strip of snapshots.
+pub fn record_rings(
+    mut burst: ResMut<Burst>,
+    ball: Res<Ball>,
+    world: Res<VelloConstraintWorld>,
+    walker_buf: Res<walker_control::plugin::WalkerTelemetryBuffer>,
+    time: Res<Time<Fixed>>,
+) {
+    use std::io::Write;
+    if ball.phase != Phase::Released && ball.phase != Phase::Burst {
+        return;
+    }
+    let t = walker_buf.rows.len() as f32 * time.delta_secs();
+    let mut out = String::new();
+    let mut add = |id: usize, ring: &[vello_physics::soft_body::FineParticleInfo]| {
+        for (k, p) in ring.iter().enumerate() {
+            out.push_str(&format!("{t:.4},{id},{k},{:.2},{:.2}\n", p.pos.x, p.pos.y));
+        }
+    };
+    if let Some(ring) = ball.entity.and_then(|e| world.fine_info(e)) {
+        add(0, &ring);
+    }
+    for (i, e) in burst.pieces.iter().enumerate() {
+        if let Some(ring) = world.fine_info(*e) {
+            add(i + 1, &ring);
+        }
+    }
+    let file = if burst.started {
+        std::fs::OpenOptions::new().append(true).open(RINGS_CSV_PATH)
+    } else {
+        std::fs::File::create(RINGS_CSV_PATH).and_then(|mut f| f.write_all(b"t,id,k,x,y\n").map(|_| f))
+    };
+    burst.started = true;
+    if let Ok(mut f) = file {
+        let _ = f.write_all(out.as_bytes());
     }
 }
