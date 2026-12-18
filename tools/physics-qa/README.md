@@ -118,6 +118,13 @@ target/release/mocap_convert tmp/mocap/bvh/02_06.bvh  tmp/mocap/pickup_02_06.ani
     --start 0.3 --end 1.4 --fps 30 --side left --name pickup_02_06
 target/release/mocap_convert tmp/mocap/bvh/124_01.bvh tmp/mocap/pitch_124_01.anim2d.json \
     --start 1.6 --end 4.6 --fps 30 --side left --name pitch_124_01
+# The converter filters each hand's 2D direction where the arm points out of the
+# view plane (the pitch's glove arm during the wind-up): the direction is held and
+# relaxes toward hanging, the arm shortens, and it re-acquires at a capped rate.
+# In-plane hands are bit-identical. `--no-hand-filter` gives the raw projection;
+# `--hand-r LO HI`, `--hand-tuck-rate`, `--hand-max-rate` tune it. In the sim the
+# pitch's left elbow peak rate about the chest is ~430 deg/s with the filter
+# against ~930 without; the throwing arm and the release (~880 px/s) are unchanged.
 # The converter also prints the clip's events. The pitch has
 #   event Release limb Some(1) at 2.10 s (hand speed 12.5 arm lengths/s)
 # and the pick-up has none (its hand peaks far below the 4 arm lengths/s threshold).

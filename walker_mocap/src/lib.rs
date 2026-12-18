@@ -22,7 +22,7 @@ pub mod skeleton;
 
 pub use anim::{Anim2d, Event, EventKind, Frame2d, Rig, ScaledFrame};
 pub use process::ProcessOpts;
-pub use project::{Facing, ProjectOpts, ViewSide};
+pub use project::{Facing, HandFilter, ProjectOpts, ViewSide};
 
 /// Everything the converter needs besides the BVH text.
 #[derive(Debug, Clone)]
@@ -39,6 +39,7 @@ impl Default for ConvertOpts {
                 side: ViewSide::Left,
                 facing: Facing::PerFrame,
                 window: None,
+                hand_filter: HandFilter::default(),
             },
             process: ProcessOpts::default(),
             name: String::new(),

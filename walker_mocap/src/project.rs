@@ -10,6 +10,14 @@
 //! but a foot swung sideways does not become a long forward foot.
 //! [`Pf::quality`] reports how in-plane the limbs were.
 //!
+//! # The hand direction near the view-plane normal
+//! An arm pointing mostly out of the view plane has a tiny in-plane residual, so
+//! its 2D angle swings wildly for a small 3D move. Each hand therefore runs
+//! through a stateful filter ([`HandFilter`]): where the arm is in-plane
+//! (`r >= HAND_R_HI`) the raw direction is kept exactly; where it is not, the
+//! direction is held and slowly relaxes toward a hanging tuck, and the length is
+//! the short projected one, so the arm shortens instead of spinning.
+//!
 //! # The view plane
 //! BVH here is Y-up with the actor facing `+Z` and their left on `+X`
 //! (`forward = left × up`). The plane is spanned by a horizontal heading `f` and
@@ -106,6 +114,97 @@ pub struct ProjectOpts {
     /// Frame range (in motion frames, after the T-pose skip) used to derive a
     /// fixed heading. `None` = the whole clip.
     pub window: Option<(usize, usize)>,
+    /// Filter the hand direction where the arm points out of the view plane.
+    pub hand_filter: HandFilter,
+}
+
+/// Tuning of the out-of-plane hand-direction filter (see the module docs).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HandFilter {
+    pub enabled: bool,
+    /// In-plane fraction `r = |projected| / |3D|` below which the raw direction is
+    /// not trusted at all.
+    pub r_lo: f32,
+    /// ... and above which it is trusted fully (the filter is the identity).
+    pub r_hi: f32,
+    /// Rate (1/s) at which an untrusted direction relaxes toward the tuck.
+    pub tuck_rate: f32,
+    /// Fastest the direction may chase the raw one while it is not fully trusted,
+    /// rad/s. A fully trusted hand is never limited.
+    pub max_rate: f32,
+}
+
+impl Default for HandFilter {
+    fn default() -> Self {
+        Self { enabled: true, r_lo: 0.20, r_hi: 0.40, tuck_rate: 8.0, max_rate: 6.0 }
+    }
+}
+
+/// The direction an untrusted hand relaxes toward: hanging (x forward, y DOWN),
+/// the controller's idle hand direction.
+const HAND_TUCK_DIR: [f32; 2] = [0.12, 0.9];
+
+/// One hand's raw projection for one frame.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HandRaw {
+    /// In-plane residual (x forward, y DOWN), BVH units.
+    pub v2: [f32; 2],
+    /// Full 3D length of the shoulder-to-hand vector.
+    pub l3: f32,
+}
+
+fn wrap_pi(mut d: f32) -> f32 {
+    let tau = std::f32::consts::TAU;
+    while d > std::f32::consts::PI {
+        d -= tau;
+    }
+    while d < -std::f32::consts::PI {
+        d += tau;
+    }
+    d
+}
+
+/// The per-limb hand-direction pass: one hand's offsets from its shoulder.
+///
+/// `w` is the trust in the raw direction, a smoothstep of `r` between `r_lo` and
+/// `r_hi`. The held angle `phi` follows the raw angle by `w` each frame (so
+/// `w = 1` reproduces it exactly) and relaxes toward the tuck by `(1 - w)`. The
+/// length is the existing blend: the full 3D length where in-plane, the short
+/// projected one where not.
+pub(crate) fn filter_hand(raw: &[HandRaw], dt: f32, f: &HandFilter) -> Vec<[f32; 2]> {
+    let tuck = HAND_TUCK_DIR[1].atan2(HAND_TUCK_DIR[0]);
+    let mut phi: Option<f32> = None;
+    // Set once the direction has been (nearly) fully untrusted; cleared when it has caught up
+    // with the raw one. The rate cap applies while set, so a hand that was never
+    // untrusted (a fast but in-plane whip) is never slowed.
+    let mut catching = false;
+    raw.iter()
+        .map(|h| {
+            let l2 = (h.v2[0] * h.v2[0] + h.v2[1] * h.v2[1]).sqrt();
+            let r = if h.l3 > 1e-6 { (l2 / h.l3).min(1.0) } else { 1.0 };
+            let usable = l2 > 1e-5;
+            let raw_ang = h.v2[1].atan2(h.v2[0]);
+            let t = ((r - f.r_lo) / (f.r_hi - f.r_lo).max(1e-6)).clamp(0.0, 1.0);
+            let w = if usable { t * t * (3.0 - 2.0 * t) } else { 0.0 };
+            // Seed from the first frame that has a usable direction.
+            let mut a = phi.unwrap_or(if usable { raw_ang } else { tuck });
+            let mut step = w * wrap_pi(raw_ang - a);
+            catching |= w < 0.1;
+            if catching {
+                let cap = f.max_rate * dt;
+                step = step.clamp(-cap, cap);
+            }
+            a += step;
+            if w >= 1.0 && wrap_pi(raw_ang - a).abs() < 0.02 {
+                catching = false;
+            }
+            a += ((1.0 - w) * f.tuck_rate * dt).min(1.0) * wrap_pi(tuck - a);
+            phi = Some(a);
+            let wl = ((r - 0.3) / 0.5).clamp(0.0, 1.0);
+            let l = l2 + (h.l3 - l2) * wl;
+            [a.cos() * l, a.sin() * l]
+        })
+        .collect()
 }
 
 type V3 = [f32; 3];
@@ -248,6 +347,7 @@ pub fn project(motion: &Motion3d, opts: &ProjectOpts) -> Result<Projected, Strin
     };
 
     let mut frames = Vec::with_capacity(n);
+    let mut raw_hands: [Vec<HandRaw>; 2] = [Vec::with_capacity(n), Vec::with_capacity(n)];
     for (fi, p) in motion.frames.iter().enumerate() {
         let h = headings[fi];
         // Horizontal heading f = (sin h, 0, cos h); lateral n = (cos h, 0, -sin h).
@@ -293,9 +393,20 @@ pub fn project(motion: &Motion3d, opts: &ProjectOpts) -> Result<Projected, Strin
         };
         for (rig, &actor) in near.iter().enumerate() {
             pf.ankle[rig] = restore(sub(p[m.ankle[actor]], hip3), [0.0, 1.0]);
-            pf.hand_rel[rig] = restore(sub(p[m.hand[actor]], p[m.arm[actor]]), [0.0, 1.0]);
+            let d = sub(p[m.hand[actor]], p[m.arm[actor]]);
+            pf.hand_rel[rig] = restore(d, [0.0, 1.0]);
+            raw_hands[rig].push(HandRaw { v2: [d[0] * f[0] + d[2] * f[2], -d[1]], l3: len(d) });
         }
         frames.push(pf);
+    }
+
+    if opts.hand_filter.enabled {
+        for rig in 0..2 {
+            let out = filter_hand(&raw_hands[rig], motion.dt, &opts.hand_filter);
+            for (pf, v) in frames.iter_mut().zip(out) {
+                pf.hand_rel[rig] = v;
+            }
+        }
     }
 
     Ok(Projected {
@@ -304,4 +415,63 @@ pub fn project(motion: &Motion3d, opts: &ProjectOpts) -> Result<Projected, Strin
         arm_len,
         frames,
     })
+}
+
+#[cfg(test)]
+mod hand_filter_tests {
+    use super::*;
+
+    const DT: f32 = 1.0 / 30.0;
+
+    fn ang(v: [f32; 2]) -> f32 {
+        v[1].atan2(v[0])
+    }
+
+    /// A hand at 3D length 1 whose in-plane fraction is `r` and raw angle `a`.
+    fn raw(r: f32, a: f32) -> HandRaw {
+        HandRaw { v2: [a.cos() * r, a.sin() * r], l3: 1.0 }
+    }
+
+    #[test]
+    fn an_in_plane_hand_is_untouched() {
+        // A fast whip entirely in plane: r = 0.9 throughout, 40 deg per frame.
+        let seq: Vec<HandRaw> = (0..40).map(|i| raw(0.9, i as f32 * 0.7)).collect();
+        let out = filter_hand(&seq, DT, &HandFilter::default());
+        for (o, h) in out.iter().zip(&seq) {
+            // Same direction and same length as the raw projection.
+            let l2 = (h.v2[0] * h.v2[0] + h.v2[1] * h.v2[1]).sqrt();
+            assert!((o[0] - h.v2[0] / l2 * (l2 + (1.0 - l2) * ((l2 - 0.3) / 0.5).clamp(0.0, 1.0))).abs() < 1e-4);
+            assert!(wrap_pi(ang(*o) - h.v2[1].atan2(h.v2[0])).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn a_hand_through_the_view_normal_does_not_spin() {
+        // r dips from 0.9 to 0.05 and back while the raw angle sweeps 300 deg
+        // (what a projection does as the arm passes through the plane normal).
+        let n = 60;
+        let seq: Vec<HandRaw> = (0..n)
+            .map(|i| {
+                let u = i as f32 / (n - 1) as f32;
+                let r = 0.05 + 0.85 * (2.0 * u - 1.0).abs();
+                raw(r, -0.5 + 5.2 * u)
+            })
+            .collect();
+        let f = HandFilter::default();
+        let out = filter_hand(&seq, DT, &f);
+        let mut worst = 0.0f32;
+        for w in out.windows(2) {
+            worst = worst.max(wrap_pi(ang(w[1]) - ang(w[0])).abs() / DT);
+        }
+        // The raw angle sweeps 5.2 rad over 2 s: 2.6 rad/s on average but far
+        // faster at the dip. The filtered direction stays within the follow cap
+        // plus the tuck pull.
+        assert!(worst < f.max_rate + f.tuck_rate * 2.0, "peak rate {worst}");
+        // The arm is short where the raw direction is meaningless.
+        let mid = out[n / 2];
+        assert!((mid[0] * mid[0] + mid[1] * mid[1]).sqrt() < 0.2);
+        // And it re-acquires the raw direction by the end (r back to 0.9).
+        let end = seq[n - 1];
+        assert!(wrap_pi(ang(out[n - 1]) - end.v2[1].atan2(end.v2[0])).abs() < 1e-3);
+    }
 }

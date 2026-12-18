@@ -5,6 +5,10 @@
 //!   --start S --end E      keep source seconds [S, E] (after the T-pose frame)
 //!   --fps N                output samples per second (default 30)
 //!   --side left|right      which actor side is rig limb 0 (default left)
+//!   --no-hand-filter       keep the raw hand direction near the view-plane normal
+//!   --hand-r LO HI         in-plane fraction where the hand direction is untrusted/trusted (0.20 0.40)
+//!   --hand-tuck-rate R     1/s an untrusted hand relaxes toward hanging (8)
+//!   --hand-max-rate R      rad/s cap on re-acquiring a trusted direction (6)
 //!   --facing frame|clip|hand|<degrees>
 //!                          view heading: per-frame body facing (default), the
 //!                          window's mean facing, the hand-travel plane, or fixed
@@ -69,6 +73,13 @@ fn run() -> Result<(), String> {
                     ),
                 }
             }
+            "--no-hand-filter" => o.project.hand_filter.enabled = false,
+            "--hand-r" => {
+                o.project.hand_filter.r_lo = f32v(val(&mut i)?)?;
+                o.project.hand_filter.r_hi = f32v(val(&mut i)?)?;
+            }
+            "--hand-max-rate" => o.project.hand_filter.max_rate = f32v(val(&mut i)?)?,
+            "--hand-tuck-rate" => o.project.hand_filter.tuck_rate = f32v(val(&mut i)?)?,
             a if a.starts_with("--") => return Err(format!("unknown option `{a}`")),
             a => pos.push(a.to_string()),
         }
