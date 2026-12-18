@@ -1,0 +1,86 @@
+//! The **upper body** of the mocap controller: the torso lean and the hands.
+//!
+//! - **Torso**: `upper_angle` is the entry lean plus the clip's lean change.
+//! - **Hands**: the clip's hand-from-shoulder keys, scaled by the rig arm length and
+//!   mirrored for facing, become the pose's shoulder-relative hands. The actuator
+//!   solves the arm IK (elbow bends toward the back of the body) exactly as it does
+//!   for the legs; the arm controller stays disabled. The hands are commanded only
+//!   while the clip plays; before and after, the pose leaves them `None` and the
+//!   actuator holds its idle arm pose, so the controller provides just the target and
+//!   the joints, IK and physics carry the arm between the idle pose and the clip.
+//! - **Throw steer**: the hand of a limb with a `release` event is rotated about its
+//!   shoulder (`mocap_throw_rot`), weighted 0 -> 1 over `mocap_throw_in` before the
+//!   release and back to 0 over `mocap_throw_out` after it.
+//!
+//! It reads the clip and the playhead and the measured lean at entry; it never looks at
+//! the feet, so it can run without the lower body.
+
+use glam::Vec2;
+use walker_mocap::Anim2d;
+
+use crate::actuate::{HandPose, TorsoPose};
+use crate::control::math::smoothstep01;
+
+use super::Ctx;
+
+#[derive(Debug, Clone)]
+pub(super) struct UpperPart {
+    seeded: bool,
+    /// The measured lean at entry.
+    entry_lean: f32,
+}
+
+/// What the upper body asks for this tick.
+pub(super) struct UpperOut {
+    pub upper_angle: f32,
+    pub left_hand: Option<HandPose>,
+    pub right_hand: Option<HandPose>,
+    pub torso: TorsoPose,
+}
+
+impl UpperPart {
+    pub fn new() -> Self {
+        Self { seeded: false, entry_lean: 0.0 }
+    }
+
+    /// The throw steer angle for limb `i` at the current clip time, radians.
+    fn steer(clip: &Anim2d, c: &Ctx, i: usize) -> f32 {
+        let Some(ev) = clip
+            .events
+            .iter()
+            .find(|e| e.kind == walker_mocap::EventKind::Release && e.limb == Some(i as u8))
+        else {
+            return 0.0;
+        };
+        let (tin, tout) = (c.cfg.mocap_throw_in.max(1e-3), c.cfg.mocap_throw_out.max(1e-3));
+        let w = if c.ph.t <= ev.t {
+            smoothstep01(((c.ph.t - (ev.t - tin)) / tin).clamp(0.0, 1.0))
+        } else {
+            1.0 - smoothstep01(((c.ph.t - ev.t) / tout).clamp(0.0, 1.0))
+        };
+        c.cfg.mocap_throw_rot * w
+    }
+
+    pub fn step(&mut self, clip: &Anim2d, c: &Ctx) -> UpperOut {
+        if !self.seeded {
+            self.seeded = true;
+            self.entry_lean = c.fiction.lean;
+        }
+        let upper_angle = self.entry_lean * (1.0 - c.ph.w_in)
+            + (c.f.lean - c.f0.lean) * c.cfg.mocap_lean_gain * c.fwd * (1.0 - c.ph.w_out);
+
+        let hands_on = c.cfg.mocap_hands && c.ph.playing();
+        let hand = |i: usize| {
+            let a = Self::steer(clip, c, i);
+            let (sa, ca) = a.sin_cos();
+            let (x, y) = (c.s.hands[i][0], c.s.hands[i][1]);
+            HandPose { offset: Vec2::new((x * ca - y * sa) * c.fwd, x * sa + y * ca) }
+        };
+        UpperOut {
+            upper_angle,
+            left_hand: hands_on.then(|| hand(0)),
+            right_hand: hands_on.then(|| hand(1)),
+            torso: TorsoPose { lean: upper_angle, chest_bend: 0.0 },
+        }
+    }
+}

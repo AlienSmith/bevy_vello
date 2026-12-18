@@ -1,0 +1,398 @@
+//! Tests for the mocap controller (see `mod.rs`).
+
+use super::*;
+use crate::control::test_support::*;
+use crate::control::command::Command;
+use crate::control::config::ControlConfig;
+use crate::control::output::ControlOut;
+use crate::observe::Fiction;
+use walker_math::LowerBodyConfig;
+use walker_mocap::{Anim2d, Frame2d};
+use glam::Vec2;
+use std::sync::Arc;
+
+fn clip() -> Arc<Anim2d> {
+    let mut a = Frame2d::default();
+    let mut b = Frame2d::default();
+    a.feet = [[0.0, 0.95]; 2];
+    b.feet = [[0.0, 0.6]; 2];
+    b.lean = 0.5;
+    b.hands = [[0.5, 0.5]; 2];
+    Arc::new(Anim2d {
+        name: "t".into(),
+        source: "test".into(),
+        fps: 10.0,
+        frames: vec![a, b],
+        events: Vec::new(),
+    })
+}
+
+/// The pure-clip config: no ready pose and no blends, so the tests read the
+/// clip's own motion. The blend and ready behaviour has its own tests below.
+fn cfg0() -> ControlConfig {
+    let mut c = ControlConfig::default();
+    c.mocap_ready_height = 0.0;
+    c.mocap_blend_in = 0.0;
+    c.mocap_blend_out = 0.0;
+    c.mocap_foot_ramp = 0.0;
+    c
+}
+
+fn ctrl() -> MocapCtrl {
+    MocapCtrl::new(clip(), &LowerBodyConfig::default())
+}
+
+#[test]
+fn entry_does_not_snap_and_the_squat_follows_the_clip() {
+    let cfg = cfg0();
+    let f = fiction(
+        Vec2::new(0.0, -140.0),
+        [Vec2::new(-33.0, -34.0), Vec2::new(39.5, -37.0)],
+        [true, true],
+        0.0,
+        Vec2::ZERO,
+    );
+    let mut c = ctrl();
+    let first = c.step(&Command::mocap_clip(), &f, &cfg, 1e-4, 1.0);
+    let entry = f.feet[0].pos - f.hip;
+    let got = first.pose.left_foot.pos - first.pose.hip;
+    assert!((got - entry).length() < 0.5, "entry must not snap: {got:?} vs {entry:?}");
+    // End of the clip: the chord shortened by the clip's change (0.35 leg).
+    let mut last = first;
+    for _ in 0..4 {
+        last = c.step(&Command::mocap_clip(), &f, &cfg, 0.05, 1.0);
+    }
+    let end = last.pose.left_foot.pos - last.pose.hip;
+    assert!(end.y < entry.y - 20.0, "the legs must fold with the clip: {end:?}");
+    assert!(last.pose.upper_angle > 0.4, "lean follows the clip");
+    for _ in 0..30 {
+        last = c.step(&Command::mocap_clip(), &f, &cfg, 0.05, 1.0);
+    }
+    assert!(c.done(), "the clip plus the end hold has played out");
+    assert!(last.pose.left_foot.stance && last.pose.right_foot.stance);
+}
+
+#[test]
+fn planted_feet_are_fixed_world_points_and_the_squat_lowers_the_hip() {
+    let cfg = cfg0();
+    let f = fiction(
+        Vec2::new(0.0, -140.0),
+        [Vec2::new(-33.0, -34.0), Vec2::new(39.5, -37.0)],
+        [true, true],
+        0.0,
+        Vec2::ZERO,
+    );
+    let mut c = ctrl();
+    let first = c.step(&Command::mocap_clip(), &f, &cfg, 0.0, 1.0);
+    let mut last = first;
+    for _ in 0..4 {
+        // The live hip does not move here; only the commands are under test.
+        last = c.step(&Command::mocap_clip(), &f, &cfg, 0.05, 1.0);
+    }
+    assert_eq!(last.pose.left_foot.pos, f.feet[0].pos, "planted foot stays at its world point");
+    assert_eq!(last.pose.right_foot.pos, f.feet[1].pos);
+    assert!(last.pose.hip.y > first.pose.hip.y + 20.0, "the commanded hip goes down (y-down)");
+    assert!(last.pose.hip.y - first.pose.hip.y <= cfg.mocap_max_drop + 1e-3);
+}
+
+#[test]
+fn feet_x_stays_planted_by_default() {
+    let cfg = cfg0();
+    assert_eq!(cfg.mocap_x_follow, 0.0);
+    let mut a = Frame2d::default();
+    let mut b = Frame2d::default();
+    a.feet = [[0.0, 0.9]; 2];
+    b.feet = [[0.5, 0.9]; 2];
+    let clip = Arc::new(Anim2d {
+        name: "x".into(),
+        source: "t".into(),
+        fps: 10.0,
+        frames: vec![a, b],
+        events: Vec::new(),
+    });
+    let f = fiction(
+        Vec2::new(0.0, -140.0),
+        [Vec2::new(-33.0, -34.0), Vec2::new(39.5, -37.0)],
+        [true, true],
+        0.0,
+        Vec2::ZERO,
+    );
+    let mut c = MocapCtrl::new(clip, &LowerBodyConfig::default());
+    let mut out = c.step(&Command::mocap_clip(), &f, &cfg, 0.0, 1.0);
+    for _ in 0..10 {
+        out = c.step(&Command::mocap_clip(), &f, &cfg, 0.05, 1.0);
+    }
+    assert!(((out.pose.left_foot.pos.x - out.pose.hip.x) - (-33.0)).abs() < 0.5);
+}
+
+#[test]
+fn hands_are_shoulder_relative_and_mirrored_by_facing() {
+    let cfg = cfg0();
+    let f = fiction(
+        Vec2::new(0.0, -140.0),
+        [Vec2::new(-33.0, -34.0), Vec2::new(39.5, -37.0)],
+        [true, true],
+        0.0,
+        Vec2::ZERO,
+    );
+    let mut c = ctrl();
+    let mut out = c.step(&Command::mocap_clip(), &f, &cfg, 0.0, 1.0);
+    for _ in 0..4 {
+        out = c.step(&Command::mocap_clip(), &f, &cfg, 0.05, 1.0);
+    }
+    let right_facing = out.pose.left_hand.expect("the clip commands the hands").offset;
+    let mut c = ctrl();
+    for _ in 0..4 {
+        out = c.step(&Command::mocap_clip(), &f, &cfg, 0.05, -1.0);
+    }
+    let left_facing = out.pose.left_hand.unwrap().offset;
+    // The final key puts the hand 0.5 arm lengths forward and 0.5 down.
+    assert!((right_facing.x - 0.5 * cfg.mocap_arm_len).abs() < 1.0);
+    assert!((left_facing.x + 0.5 * cfg.mocap_arm_len).abs() < 1.0);
+    assert!((right_facing.y - 0.5 * cfg.mocap_arm_len).abs() < 1.0);
+}
+
+fn standing_fiction() -> Fiction {
+    fiction(
+        Vec2::new(0.0, -140.0),
+        [Vec2::new(-33.0, -34.0), Vec2::new(39.5, -37.0)],
+        [true, true],
+        0.0,
+        Vec2::ZERO,
+    )
+}
+
+#[test]
+fn the_in_blend_lowers_the_hip_to_the_ready_height_before_the_clip_moves() {
+    let mut cfg = ControlConfig::default();
+    cfg.mocap_blend_in = 0.2;
+    cfg.mocap_ready_height = 88.0;
+    let f = standing_fiction();
+    let mut c = ctrl();
+    let first = c.step(&Command::mocap_clip(), &f, &cfg, 0.0, 1.0);
+    let mut mid = first;
+    for _ in 0..4 {
+        mid = c.step(&Command::mocap_clip(), &f, &cfg, 0.05, 1.0);
+    }
+    // Foot world y is pinned at entry (hip y + 34 / 37 below it); the ready hip
+    // sits `mocap_ready_height` above the mean of those.
+    let feet_y = (f.feet[0].pos.y + f.feet[1].pos.y) * 0.5;
+    assert!(
+        (mid.pose.hip.y - (feet_y - 88.0)).abs() < 1.0,
+        "ready hip {} vs {}",
+        mid.pose.hip.y,
+        feet_y - 88.0
+    );
+    assert!(mid.pose.hip.y > first.pose.hip.y + 10.0, "it moved down from the entry stance");
+    assert!(mid.pose.upper_angle.abs() < 1e-3, "spine vertical in the ready pose");
+    // Before the clip plays the hands are left `None`: the actuator holds its idle
+    // arm pose, so the controller commands no hand during the in-blend.
+    assert!(first.pose.left_hand.is_none() && first.pose.right_hand.is_none());
+}
+
+#[test]
+fn the_out_blend_returns_to_the_ready_pose_then_finishes() {
+    let mut cfg = ControlConfig::default();
+    cfg.mocap_blend_in = 0.1;
+    cfg.mocap_blend_out = 0.3;
+    cfg.mocap_ready_height = 88.0;
+    let f = standing_fiction();
+    let mut c = ctrl();
+    let mut out = c.step(&Command::mocap_clip(), &f, &cfg, 0.0, 1.0);
+    let mut deepest: f32 = out.pose.hip.y;
+    let mut steps = 0;
+    while !c.done() && steps < 200 {
+        out = c.step(&Command::mocap_clip(), &f, &cfg, 0.02, 1.0);
+        deepest = deepest.max(out.pose.hip.y);
+        steps += 1;
+    }
+    assert!(c.done(), "the blends end the controller");
+    let feet_y = (f.feet[0].pos.y + f.feet[1].pos.y) * 0.5;
+    // The squat is capped at `ready_height - min_height` below the ready pose.
+    let cap = cfg.mocap_ready_height - cfg.mocap_min_height;
+    assert!(deepest > feet_y - 88.0 + cap - 1.0, "the clip squatted to the cap below the ready pose");
+    assert!(deepest <= feet_y - 88.0 + cap + 1.0, "and not past it");
+    assert!((out.pose.hip.y - (feet_y - 88.0)).abs() < 1.0, "back at the ready hip height");
+    assert!(out.pose.upper_angle.abs() < 1e-3, "spine vertical again");
+    assert!(out.pose.right_hand.is_none(), "hands handed back to the idle pose");
+}
+
+/// The left foot lifts, swings a stride forward and lands; the right stays put.
+fn stride_clip() -> Arc<Anim2d> {
+    let f = |lx: f32, ly: f32| {
+        let mut a = Frame2d::default();
+        a.feet = [[lx, ly], [0.0, 0.9]];
+        a
+    };
+    Arc::new(Anim2d {
+        name: "stride".into(),
+        source: "test".into(),
+        fps: 10.0,
+        frames: vec![f(0.0, 0.9), f(0.9, 0.2), f(0.9, 0.2), f(0.9, 0.9)],
+        events: Vec::new(),
+    })
+}
+
+fn run_stride(cfg: &ControlConfig) -> Vec<ControlOut> {
+    let f = standing_fiction();
+    let mut c = MocapCtrl::new(stride_clip(), &LowerBodyConfig::default());
+    (0..40)
+        .map(|_| c.step(&Command::mocap_clip(), &f, cfg, 1.0 / 90.0, 1.0))
+        .collect()
+}
+
+#[test]
+fn a_landing_re_pins_the_foot_where_it_was_commanded_not_at_its_entry_spot() {
+    let cfg = cfg0();
+    let outs = run_stride(&cfg);
+    let entry_x = standing_fiction().feet[0].pos.x;
+    let swing_x = outs
+        .iter()
+        .filter(|o| !o.pose.left_foot.stance)
+        .map(|o| o.pose.left_foot.pos.x)
+        .fold(f32::MIN, f32::max);
+    assert!(swing_x > entry_x + 60.0, "the swing foot must stride forward: {swing_x}");
+    let landed = outs.iter().position(|o| o.pose.left_foot.stance && o.pose.left_foot.pos.x > entry_x + 60.0);
+    let last = outs.last().unwrap().pose.left_foot;
+    assert!(last.stance && landed.is_some(), "the foot lands and is planted");
+    assert!(
+        (last.pos.x - swing_x).abs() < 25.0,
+        "the planted foot stays where it landed ({}), not back at its entry x ({entry_x}); swing reached {swing_x}",
+        last.pos.x
+    );
+}
+
+#[test]
+fn the_foot_target_ramps_instead_of_stepping_at_a_state_switch() {
+    let max_step = |cfg: &ControlConfig| {
+        let outs = run_stride(cfg);
+        outs.windows(2)
+            .map(|w| (w[1].pose.left_foot.pos - w[0].pose.left_foot.pos).length())
+            .fold(0.0f32, f32::max)
+    };
+    let mut stepped = cfg0();
+    stepped.mocap_foot_ramp = 0.0;
+    let mut ramped = cfg0();
+    ramped.mocap_foot_ramp = 0.10;
+    let (a, b) = (max_step(&stepped), max_step(&ramped));
+    assert!(b < a, "the ramp must smooth the switch: ramped {b} vs stepped {a}");
+}
+
+#[test]
+fn a_swing_foot_has_its_own_lift_cap_apart_from_the_squat_depth_cap() {
+    let mut cfg = cfg0();
+    cfg.mocap_max_drop = 5.0; // a tiny squat cap must not flatten the stride
+    cfg.mocap_max_lift = 90.0;
+    let entry_y = standing_fiction().feet[0].pos.y - standing_fiction().hip.y;
+    let outs = run_stride(&cfg);
+    let min_rel = outs
+        .iter()
+        .filter(|o| !o.pose.left_foot.stance)
+        .map(|o| o.pose.left_foot.pos.y - o.pose.hip.y)
+        .fold(f32::MAX, f32::min);
+    assert!(min_rel < entry_y - 30.0, "the swing foot lifts well above the entry offset: {min_rel} vs {entry_y}");
+    let mut capped = cfg.clone();
+    capped.mocap_max_lift = 5.0;
+    let c_min = run_stride(&capped)
+        .iter()
+        .filter(|o| !o.pose.left_foot.stance)
+        .map(|o| o.pose.left_foot.pos.y - o.pose.hip.y)
+        .fold(f32::MAX, f32::min);
+    assert!(c_min > min_rel + 20.0, "a small mocap_max_lift limits the lift: {c_min} vs {min_rel}");
+}
+
+#[test]
+fn a_clip_event_fires_once_when_the_clip_clock_crosses_it() {
+    // The stride clip is 0.3 s long; put a release at 0.15 s.
+    let mut clip = (*stride_clip()).clone();
+    clip.events.push(walker_mocap::Event {
+        t: 0.15,
+        kind: walker_mocap::EventKind::Release,
+        limb: Some(1),
+        speed: 9.0,
+    });
+    let cfg = cfg0();
+    let f = standing_fiction();
+    let mut c = MocapCtrl::new(Arc::new(clip), &LowerBodyConfig::default());
+    let mut fired = Vec::new();
+    let mut at = Vec::new();
+    for k in 0..60 {
+        c.step(&Command::mocap_clip(), &f, &cfg, 1.0 / 90.0, 1.0);
+        for e in c.take_events() {
+            fired.push(e);
+            at.push(k);
+        }
+    }
+    assert_eq!(fired.len(), 1, "exactly once over the whole clip and its hold");
+    assert_eq!(fired[0].limb, Some(1));
+    // 0.15 s at 90 Hz is tick ~13; allow a tick of slack either way.
+    assert!((12..=15).contains(&at[0]), "fires as the clock reaches 0.15 s, got tick {}", at[0]);
+    assert!(c.take_events().is_empty(), "taken events are not returned again");
+}
+
+#[test]
+fn the_throw_steer_rotates_only_the_releasing_hand_and_only_around_the_release() {
+    let mut clip = (*stride_clip()).clone();
+    clip.events.push(walker_mocap::Event {
+        t: 0.15,
+        kind: walker_mocap::EventKind::Release,
+        limb: Some(1),
+        speed: 9.0,
+    });
+    for fr in clip.frames.iter_mut() {
+        fr.hands = [[0.5, 0.2]; 2];
+    }
+    let clip = Arc::new(clip);
+    let f = standing_fiction();
+    let run = |rot_deg: f32| -> Vec<(Vec2, Vec2)> {
+        let mut cfg = cfg0();
+        cfg.mocap_throw_rot = rot_deg.to_radians();
+        cfg.mocap_throw_in = 0.1;
+        cfg.mocap_throw_out = 0.1;
+        let mut c = MocapCtrl::new(clip.clone(), &LowerBodyConfig::default());
+        (0..40)
+            .filter_map(|_| {
+                let o = c.step(&Command::mocap_clip(), &f, &cfg, 1.0 / 90.0, 1.0);
+                Some((o.pose.left_hand?.offset, o.pose.right_hand?.offset))
+            })
+            .collect()
+    };
+    let (plain, steered) = (run(0.0), run(20.0));
+    let ang = |v: Vec2| v.y.atan2(v.x).to_degrees();
+    let mut max_turn = 0.0f32;
+    for (p, s) in plain.iter().zip(&steered) {
+        assert!((p.0 - s.0).length() < 1e-3, "the left hand has no release: untouched");
+        assert!((p.1.length() - s.1.length()).abs() < 1e-2, "a rotation keeps the length");
+        max_turn = max_turn.max(ang(s.1) - ang(p.1));
+    }
+    assert!((max_turn - 20.0).abs() < 0.5, "the full rotation is reached at the release: {max_turn}");
+    // Rotated toward the floor (y down): a positive angle change.
+    assert!(steered.iter().zip(&plain).all(|(s, p)| ang(s.1) - ang(p.1) > -1e-3));
+    // Well before the ramp-in the hand is the clip's.
+    assert!((plain[0].1 - steered[0].1).length() < 1e-3);
+}
+
+#[test]
+fn playback_speed_moves_the_firing_time_but_not_the_event() {
+    let mut clip = (*stride_clip()).clone();
+    clip.events.push(walker_mocap::Event {
+        t: 0.15,
+        kind: walker_mocap::EventKind::Release,
+        limb: Some(1),
+        speed: 9.0,
+    });
+    let mut cfg = cfg0();
+    cfg.mocap_speed = 2.0;
+    let f = standing_fiction();
+    let mut c = MocapCtrl::new(Arc::new(clip), &LowerBodyConfig::default());
+    let mut tick = None;
+    for k in 0..60 {
+        c.step(&Command::mocap_clip(), &f, &cfg, 1.0 / 90.0, 1.0);
+        if !c.take_events().is_empty() {
+            tick = Some(k);
+            break;
+        }
+    }
+    // Twice as fast: the marker is reached in about half the real time.
+    assert!((5..=8).contains(&tick.unwrap()), "got {tick:?}");
+}
