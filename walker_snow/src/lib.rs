@@ -36,10 +36,15 @@
 //!
 //! # Invariants
 //!
-//! Compaction and the soft cap convert soft to hard at 10:1 **in place**, so
-//! `hard + soft/10` is unchanged in every touched cell and the support cannot
-//! move under a footstep. Deposit and dig are the only operations that change
-//! the support. Digging never enters the base terrain.
+//! Compaction converts soft to hard at 10:1 over each pressed column's whole
+//! contiguous run above the solid; the soft cap does the same for its settled
+//! excess. Both then repack from the solid outward (hard against the solid,
+//! soft above). The compressed sum `hard + soft/10` is unchanged, so the
+//! support cannot move under a footstep, while the removed soft lowers the
+//! visible top by `0.9 dS` (the footprint). With [`RESIDUAL_SOFT`] at zero the
+//! print reaches the support, so the visible surface meets the foot standing on
+//! it. Deposit and dig are the only operations that change the support.
+//! Digging never enters the base terrain.
 //!
 //! Coordinates are physics **y-down**.
 
@@ -58,9 +63,14 @@ pub const DEFAULT_OUTLINE_STEP: f32 = 2.0;
 pub const SOFT_CAP_DEPTH: f32 = 16.0;
 /// A pressed cell never loses its last soft fraction below this; this is the
 /// state floor that makes repeated contacts stop, with no per-foot history.
-pub const RESIDUAL_SOFT: f32 = 0.3;
-/// Maximum soft fraction converted per second by one pressing contact.
-pub const COMPACT_RATE: f32 = 3.0;
+///
+/// Zero: the footprint settles down to the compressed support the foot stands
+/// on, so the visible snow surface meets the foot (the look chosen for the QA
+/// walker). Raise it to leave loose snow in the print.
+pub const RESIDUAL_SOFT: f32 = 0.0;
+/// Maximum soft fraction converted per second by one pressing contact. Fast
+/// enough that a full print settles within the first ~0.1 s of a stance.
+pub const COMPACT_RATE: f32 = 10.0;
 /// Support chunks are cut at this arc length, px.
 pub const SUPPORT_CHUNK_LEN: f32 = 50.0;
 /// A support chunk thinner than this is left to the base terrain collider.

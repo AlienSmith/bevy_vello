@@ -2,8 +2,11 @@
 //!
 //! - deposit: fill empty cells that touch solid or snow, nearest the contact
 //!   first, stretched along the surface;
-//! - compact: convert soft to hard at a rate, down to a per-cell residual; the
-//!   compressed height is invariant because the conversion happens in place;
+//! - compact: convert soft to hard at a rate over the whole contiguous run of
+//!   each pressed column (the load ray), down to a per-cell residual; the run
+//!   is then repacked from the solid outward (hard first, soft above), so the
+//!   compressed height is invariant and the surface meets the foot instead of
+//!   leaving cells floating over a thinned contact cell;
 //! - cap: settle the soft snow above `SOFT_CAP_DEPTH` to hard at 10:1, which
 //!   also leaves the compressed height unchanged;
 //! - dig: remove soft first, then hard, up to a brush volume;
@@ -185,6 +188,15 @@ impl Snow {
     /// Compact the snow in a disk of `width` around `contact`, moving a
     /// rate-limited amount of soft to hard. Stops at [`crate::RESIDUAL_SOFT`] per
     /// cell, so repeated contacts converge and do nothing further.
+    ///
+    /// The disk selects the pressed **columns**; inside each one the **whole
+    /// contiguous snow run above the solid** (the load ray) loses soft at the
+    /// rate limit. Settling the full run — not only the cells nearest the
+    /// contact — is what lets the footprint reach the compressed support the
+    /// foot stands on: with no residual soft left above it, the visible top
+    /// meets the foot instead of burying it. The removed soft becomes hard at
+    /// 1/10 against the solid, so the compressed depth and the support collider
+    /// never move; the visible top drops by `0.9 dS`.
     pub fn compact(&mut self, contact: Vec2, normal: Vec2, width: f32, dt: f32) -> Option<Bounds> {
         if dt <= 0.0 {
             return None;
@@ -197,8 +209,9 @@ impl Snow {
         let center = contact + n * (cell * 0.5);
         let (cix, ciy) = self.grid.cell_of(center);
         let rc = (radius / cell).ceil() as i32 + 1;
-        let mut dirty = None;
-        let ds_max = (crate::COMPACT_RATE * dt).max(0.0);
+
+        // The disk chooses which columns take the load.
+        let mut bases: HashSet<(i32, i32)> = HashSet::new();
         for dy in -rc..=rc {
             for dx in -rc..=rc {
                 let (ix, iy) = (cix + dx, ciy + dy);
@@ -208,7 +221,35 @@ impl Snow {
                 if (self.grid.center(ix, iy) - center).length() > radius {
                     continue;
                 }
-                let c = self.grid.get(ix, iy);
+                if let Some(base) = self.column_base(ix, iy) {
+                    bases.insert((ix, base));
+                }
+            }
+        }
+        if bases.is_empty() {
+            return None;
+        }
+
+        let ds_max = (crate::COMPACT_RATE * dt).max(0.0);
+        let mut dirty = None;
+        let mut converted = false;
+        for (ix, base) in bases {
+            // The contiguous snow run above the solid is the load ray.
+            let mut run = Vec::new();
+            let mut y = base - 1;
+            while y >= 0 && !self.terrain.is_solid_cell(ix, y) {
+                if self.grid.get(ix, y).total() <= AIR_EPS {
+                    break;
+                }
+                run.push(y);
+                y -= 1;
+            }
+            if run.is_empty() {
+                continue;
+            }
+            let mut any = false;
+            for &sy in &run {
+                let c = self.grid.get(ix, sy);
                 if c.soft <= crate::RESIDUAL_SOFT + 1e-5 {
                     continue;
                 }
@@ -217,8 +258,75 @@ impl Snow {
                     continue;
                 }
                 self.grid
-                    .set(ix, iy, Cell::new(c.soft - ds, c.hard + ds / COMPRESS));
-                grow(&mut dirty, cell_box(self, ix, iy));
+                    .set(ix, sy, Cell::new(c.soft - ds, c.hard + ds / COMPRESS));
+                grow(&mut dirty, cell_box(self, ix, sy));
+                any = true;
+            }
+            if !any {
+                continue;
+            }
+            converted = true;
+            // Hard against the solid, soft above; both sums preserved, so the
+            // run stays contiguous and the lost occupancy comes off the top.
+            let hard_depth: f32 = run
+                .iter()
+                .map(|&sy| self.grid.get(ix, sy).hard * cell)
+                .sum();
+            let soft_depth: f32 = run
+                .iter()
+                .map(|&sy| self.grid.get(ix, sy).soft * cell)
+                .sum();
+            if let Some(b) = self.pack_run(ix, &run, hard_depth, soft_depth) {
+                grow(&mut dirty, b);
+            }
+        }
+        if converted {
+            dirty
+        } else {
+            None
+        }
+    }
+
+    /// The solid cell under the contiguous snow run containing `(ix, iy)`, or
+    /// `None` when the run does not reach the ground (floating snow).
+    fn column_base(&self, ix: i32, iy: i32) -> Option<i32> {
+        let rows = self.grid.rows() as i32;
+        let mut y = iy;
+        while y + 1 < rows {
+            let below = y + 1;
+            if self.terrain.is_solid_cell(ix, below) {
+                return Some(below);
+            }
+            if self.grid.get(ix, below).total() <= AIR_EPS {
+                return None;
+            }
+            y = below;
+        }
+        None
+    }
+
+    /// Write `rem_hard` px of hard and `rem_soft` px of soft into `run`
+    /// (bottom-first) from the solid outward: hard first, then soft in the
+    /// remaining space of each cell.
+    fn pack_run(
+        &mut self,
+        ix: i32,
+        run: &[i32],
+        mut rem_hard: f32,
+        mut rem_soft: f32,
+    ) -> Option<Bounds> {
+        let cell = self.grid.cell();
+        let mut dirty = None;
+        for &sy in run {
+            let h = rem_hard.min(cell).max(0.0);
+            rem_hard -= h;
+            let s = rem_soft.min(cell - h).max(0.0);
+            rem_soft -= s;
+            let packed = Cell::new(s / cell, h / cell);
+            let old = self.grid.get(ix, sy);
+            if (old.soft - packed.soft).abs() > 1e-6 || (old.hard - packed.hard).abs() > 1e-6 {
+                self.grid.set(ix, sy, packed);
+                grow(&mut dirty, cell_box(self, ix, sy));
             }
         }
         dirty
@@ -277,21 +385,10 @@ impl Snow {
                 // the hard slivers. Repacking keeps the visible column
                 // contiguous and keeps the compressed sum the same.
                 let excess = soft_depth - SOFT_CAP_DEPTH;
-                let mut rem_hard = hard_depth + excess / COMPRESS;
-                let mut rem_soft = SOFT_CAP_DEPTH;
-                for &sy in &run {
-                    let h = rem_hard.min(cell);
-                    rem_hard -= h;
-                    let s = rem_soft.min(cell - h);
-                    rem_soft -= s;
-                    let packed = Cell::new(s / cell, h / cell);
-                    let old = self.grid.get(ix, sy);
-                    if (old.soft - packed.soft).abs() > 1e-6
-                        || (old.hard - packed.hard).abs() > 1e-6
-                    {
-                        self.grid.set(ix, sy, packed);
-                        grow(&mut dirty, cell_box(self, ix, sy));
-                    }
+                if let Some(b) =
+                    self.pack_run(ix, &run, hard_depth + excess / COMPRESS, SOFT_CAP_DEPTH)
+                {
+                    grow(&mut dirty, b);
                 }
             }
         }

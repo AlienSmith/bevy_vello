@@ -10,12 +10,16 @@ and what the next steps must add. It is the honest companion to the invariants i
 - **The soft cap is vertical.** `Snow::cap` scans columns above solid cells. On a slope it
   measures vertical thickness, not thickness along the surface normal; on wall snow it does
   nothing. The plan wants the same normal-ray march the support uses.
-- **Foot compaction converts in place.** `Snow::compact` removes soft and adds hard in the
-  pressed cell instead of moving the hard to the nearest solid cell. This preserves the
-  compressed height (the support invariant) but leaves hard snow where it was pressed;
-  digging hits different material than the plan's physical ordering. The soft cap does
-  **not** share this limit: it repacks each vertical column (hard against the solid, soft
-  above), so its visible column stays contiguous.
+- **Foot compaction repacks vertical columns, not the contact's normal ray.** The disk
+  selects the pressed columns; each whole contiguous run above the solid (the load ray)
+  loses soft at the rate limit and is repacked from the solid outward (hard first, soft
+  above), which is the plan's "hard in the cell nearest the solid". `RESIDUAL_SOFT` is
+  **0**, so the footprint settles all the way to the compressed support and the visible
+  surface meets the foot standing on it. The visible run stays contiguous, the surface
+  drops by `0.9 dS`, and the compressed sum (hence the support) is unchanged. The column
+  is vertical rather than the contact's own normal, and "the solid" is the first solid
+  below the pressed cell; on a slope this approximates the plan's normal-ray march (the
+  same limit as the soft cap).
 - **Compaction uses a contact disk, not a load ray.** `Snow::compact` affects every
   non-solid cell within `width / 2` of `contact + normal * cell / 2`; it does not walk the
   cells along the load ray. The rate and residual are per cell.
@@ -70,9 +74,11 @@ and what the next steps must add. It is the honest companion to the invariants i
 
 - **The engine integration is a first slice.** `walker_qa` with `SNOW=1` builds the layer
   over the **flat or FBM** map, adds `WALL_X`, draws the visible shape at `z = 105`,
-  spawns a support collider per usable chunk, and deposits a ball's area once per ball on
-  its first hit after release. `SNOW_LAYER=<soft px>` replaces the test mounds with a
-  uniform layer for the walking test. Other maps log a warning and ignore `SNOW`. The
+  spawns a support collider per usable chunk, deposits a ball's area once per ball on its
+  first hit after release, and compacts under each foot from last tick's collision batch
+  (`SNOW_FOOT_WIDTH`, default 20 px), settling each print to the support so the visible
+  surface meets the foot. `SNOW_LAYER=<soft px>` replaces the test mounds with
+  a uniform layer for the walking test. Other maps log a warning and ignore `SNOW`. The
   standalone SVG preview remains the fast iteration path.
 - **Support colliders are rebuilt whole.** Every usable chunk becomes a closed static band
   (support top + 40 px into the ground). A deposit despawns and respawns all of them with
@@ -83,8 +89,10 @@ and what the next steps must add. It is the honest companion to the invariants i
   compressed support; the walk crosses it at the commanded speed (feet ≈303 vs 311.5,
   hip ≈200 vs 209, grounded 0.96). The 15/30 px layers and walking onto/off discrete bumps
   are not tried yet.
-- **The whole visual scene is rebuilt on a deposit.** No dirty chunking in the engine yet;
-  fine at this scale, but a footprint should re-encode one patch later.
+- **The whole visual scene is rebuilt whenever it changes.** No dirty chunking in the
+  engine yet; a deposit or one pressing foot re-encodes the whole layer (the colliders
+  rebuild only for deposit/dig). Fine at this scale (~0.15 ms), but a footprint should
+  re-encode one patch later.
 - **The snow draws over the character, not under it.** The view is above the character root
   (z = 105). Terrain-over-snow is not used; the snow's small ground lobe is drawn over the
   terrain instead. The walker's feet are visually covered when it is inside a mound.

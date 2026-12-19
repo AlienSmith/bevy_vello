@@ -1,10 +1,11 @@
 //! `SNOW=1`: draw the `walker_snow` layer in the QA scene, spawn its support
 //! colliders, and fill it from ball hits.
 //!
-//! This is plan steps 3-4. The layer is built over the static map: the flat floor
+//! This is plan steps 3-5. The layer is built over the static map: the flat floor
 //! or the FBM height field, plus `WALL_X` when set. Three startup mounds show the
 //! layer; the one at the v10 spawn pose makes the walker stand on it. A thrown
-//! ball deposits its area at the first hard hit after the release.
+//! ball deposits its area at the first hard hit after the release, and a foot
+//! presses the snow it stands in (footprint compaction).
 //!
 //! `SNOW_LAYER=<px>` replaces the test mounds with a uniform soft layer of that
 //! thickness over the whole map (settled by `cap`, so 60 px of soft becomes
@@ -18,16 +19,26 @@
 //! snow lobe overlaps the ground and is drawn over it instead.
 //!
 //! Every support chunk deeper than 1.5 px becomes a closed, static collider band
-//! (support top + the ground beneath). Both the visual and the colliders are
-//! rebuilt whole on a deposit; that is fine at this scale (~0.2 ms for the
-//! 2400 px FBM map), and chunked dirty-region rebuilds are a later step.
+//! (support top + the ground beneath). The visible shape and the support
+//! colliders have separate dirty flags: deposit moves the support and rebuilds
+//! both, while foot compaction settles the pressed columns to the support (the
+//! print's surface meets the foot) with the compressed depth invariant, and
+//! re-encodes only the visible shape. Both are rebuilt whole at this scale
+//! (~0.2 ms for the 2400 px FBM map); chunked dirty-region rebuilds are a later
+//! step.
 
 use bevy::prelude::*;
+use bevy::time::Fixed;
 use bevy_vello::{
-    collision::{path_to_ccw_quad_path, VelloCollisionTrigger, VELLO_COLLISION_COOL_DOWN_TIME},
+    collision::{
+        path_to_ccw_quad_path, CollisionEventBatch, VelloCollisionTrigger,
+        VELLO_COLLISION_COOL_DOWN_TIME,
+    },
+    integrations::physics::{systems::run_gpu_collision, VelloParticle},
     vello::{kurbo, peniko},
     VelloCollider, VelloScene, VelloSceneBundle,
 };
+use walker_control::plugin::WalkerRig;
 
 use walker_snow::{Bounds, Cell, Snow, Terrain, DEFAULT_CELL};
 
@@ -57,6 +68,9 @@ const FOOT_AREA: f32 = 4000.0;
 const BAND_BELOW: f32 = 40.0;
 /// Ignore gentle touches (Bevy px/s).
 const MIN_HIT_SPEED: f32 = 120.0;
+/// Width of the disk a foot presses into the snow, px. Two 10 px cells; the
+/// plan's "2-4 cells touched". `SNOW_FOOT_WIDTH` overrides it for tuning.
+const FOOT_WIDTH: f32 = 20.0;
 
 fn snow_fill() -> peniko::Color {
     peniko::Color::rgba(0.82, 0.90, 1.0, 0.95)
@@ -73,11 +87,17 @@ pub fn enabled() -> bool {
 #[derive(Resource)]
 pub struct SnowLayer {
     snow: Snow,
-    dirty: bool,
+    /// The visible shape needs re-encoding.
+    visual_dirty: bool,
+    /// The support surface moved: the static collider bands need rebuilding.
+    /// Compaction never sets this (it preserves the compressed depth).
+    support_dirty: bool,
+    /// Width of the disk a foot presses, px.
+    foot_width: f32,
     /// One deposit per ball entity; a ball that bounces again does not keep
     /// piling snow.
     last_ball: Option<Entity>,
-    /// Static support collider entities, rebuilt with the visual.
+    /// Static support collider entities, rebuilt with the support.
     colliders: Vec<Entity>,
 }
 
@@ -91,7 +111,10 @@ impl Plugin for SnowPlugin {
         if !enabled() {
             return;
         }
-        app.add_systems(Update, rebuild_view);
+        app.add_systems(Update, rebuild_view)
+            // Read last tick's collision batch before `run_gpu_collision`
+            // clears it, the same detect→respond lag the walking observer uses.
+            .add_systems(FixedUpdate, compact_feet.before(run_gpu_collision));
     }
 }
 
@@ -152,7 +175,11 @@ pub fn setup_snow(mut commands: Commands, map: Res<crate::maps::Map>) {
     let chunks = snow.support_chunks().iter().filter(|c| c.usable()).count();
     commands.insert_resource(SnowLayer {
         snow,
-        dirty: true,
+        visual_dirty: true,
+        support_dirty: true,
+        foot_width: crate::env::env_f32("SNOW_FOOT_WIDTH")
+            .unwrap_or(FOOT_WIDTH)
+            .max(1.0),
         last_ball: None,
         colliders: Vec::new(),
     });
@@ -237,7 +264,8 @@ pub fn on_snow_hit(
     layer.snow.cap();
     layer.last_ball = ball.entity;
     if dirty.is_some() {
-        layer.dirty = true;
+        layer.visual_dirty = true;
+        layer.support_dirty = true;
         info!(
             "snow: deposited {:.0} px² at ({:.0}, {:.0}), normal ({:.2}, {:.2})",
             area, contact.x, contact.y, normal.x, normal.y
@@ -253,19 +281,111 @@ fn rebuild_view(
     let Some(layer) = layer.as_mut() else {
         return;
     };
-    if !layer.dirty {
+    if !layer.visual_dirty && !layer.support_dirty {
         return;
     }
-    layer.dirty = false;
-    let built = build_scene(&layer.snow);
-    for mut target in &mut view {
-        *target = built.clone();
+    if layer.visual_dirty {
+        layer.visual_dirty = false;
+        let built = build_scene(&layer.snow);
+        for mut target in &mut view {
+            *target = built.clone();
+        }
     }
-    let old: Vec<Entity> = layer.colliders.drain(..).collect();
-    for entity in old {
-        commands.entity(entity).despawn();
+    // Deposit and dig are the only operations that move the support.
+    // Compaction repacks in place and leaves the compressed depth unchanged.
+    if layer.support_dirty {
+        layer.support_dirty = false;
+        let old: Vec<Entity> = layer.colliders.drain(..).collect();
+        for entity in old {
+            commands.entity(entity).despawn();
+        }
+        layer.colliders = spawn_support_colliders(&mut commands, &layer.snow);
     }
-    layer.colliders = spawn_support_colliders(&mut commands, &layer.snow);
+}
+
+/// Press the layer under each foot from last tick's collision batch.
+///
+/// Only contacts with a **snow support band** count: the base terrain and
+/// platforms are ignored, so a foot on bare ground cannot press snow that
+/// happens to sit above another cell. The contact point is taken on the static
+/// support side (the pair's other side can be the foot's deep, penetrating
+/// frame point). The normal is geometric — from the contact toward the foot
+/// particle — which matches the ball path and avoids depending on the event's
+/// normal ordering. Points are in Bevy space (y-up), flipped to physics y-down.
+fn compact_feet(
+    batch: Option<Res<CollisionEventBatch>>,
+    layer: Option<ResMut<SnowLayer>>,
+    rigs: Query<&WalkerRig>,
+    particles: Query<&VelloParticle>,
+    time: Res<Time<Fixed>>,
+    mut reported: Local<bool>,
+) {
+    let (Some(batch), Some(mut layer)) = (batch, layer) else {
+        return;
+    };
+    let dt = time.delta_secs();
+    if dt <= 0.0 {
+        return;
+    }
+    let width = layer.foot_width;
+    let mut changed = false;
+    for rig in &rigs {
+        for slot in 0..2 {
+            let foot = rig.handles.foot_colliders[slot];
+            let Ok(fp) = particles.get(rig.handles.feet[slot]) else {
+                continue;
+            };
+            let foot_pos = fp.particle.pos;
+            // Average the support-side contact points for this foot.
+            let mut sum = Vec2::ZERO;
+            let mut n = 0u32;
+            for entry in &batch.entries {
+                let ev = &entry.event;
+                let (foot_is_a, other) = if ev.entity_a == foot {
+                    (true, ev.entity_b)
+                } else if ev.entity_b == foot {
+                    (false, ev.entity_a)
+                } else {
+                    continue;
+                };
+                if !layer.colliders.contains(&other) {
+                    continue; // base terrain / platforms do not press snow
+                }
+                let p = if foot_is_a {
+                    ev.collision_point_b
+                } else {
+                    ev.collision_point_a
+                };
+                sum += Vec2::new(p.x, -p.y);
+                n += 1;
+            }
+            if n == 0 {
+                continue;
+            }
+            let contact = sum / n as f32;
+            // Support bands are floor-like by construction, so the press must
+            // point into the air (up, negative physics y). During a drop the
+            // foot particle can lag below the contact (penetration), which
+            // would otherwise aim the press into the ground.
+            let mut normal = (foot_pos - contact).try_normalize().unwrap_or(Vec2::NEG_Y);
+            if normal.y > 0.0 {
+                normal = -normal;
+            }
+            if layer.snow.compact(contact, normal, width, dt).is_some() {
+                changed = true;
+                if !*reported {
+                    *reported = true;
+                    info!(
+                        "snow: foot compaction at ({:.0}, {:.0}), normal ({:.2}, {:.2}), width {:.0}",
+                        contact.x, contact.y, normal.x, normal.y, width
+                    );
+                }
+            }
+        }
+    }
+    if changed {
+        layer.visual_dirty = true;
+    }
 }
 
 /// One closed support band per usable chunk: the support curve on top, dropped

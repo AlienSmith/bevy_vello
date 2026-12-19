@@ -40,7 +40,7 @@ fn deposit_conserves_visible_area() {
 }
 
 #[test]
-fn compaction_keeps_the_support_and_stops_at_the_residual() {
+fn compaction_keeps_the_support_and_stops_when_fully_pressed() {
     let mut snow = flat();
     // One full soft cell directly above the solid.
     snow.set_cell(20, 10, Cell::new(1.0, 0.0));
@@ -61,9 +61,10 @@ fn compaction_keeps_the_support_and_stops_at_the_residual() {
         before.compressed,
         after.compressed
     );
-    // 3.0/s * 0.5 s = 1.5, capped at 1.0 - 0.3 = 0.7; visible drops 0.9 * 0.7 * 10.
+    // 3.0/s * 0.5 s = 1.5, capped at the whole cell (residual 0): visible
+    // drops by 0.9 * 10.
     assert!(
-        (before.visible - after.visible - 6.3).abs() < 1e-2,
+        (before.visible - after.visible - 9.0).abs() < 1e-2,
         "visible {} -> {}",
         before.visible,
         after.visible
@@ -74,6 +75,7 @@ fn compaction_keeps_the_support_and_stops_at_the_residual() {
     let cell = snow.get_cell(20, 10);
     assert!((cell.compressed() - 0.1).abs() < 1e-5, "{cell:?}");
     assert!((cell.soft - RESIDUAL_SOFT).abs() < 1e-5, "{cell:?}");
+    assert!((cell.hard - 0.1).abs() < 1e-5, "{cell:?}");
     let support_after = snow.support_chunks();
     for (a, b) in support_before.iter().zip(support_after.iter()) {
         for (pa, pb) in a.points.iter().zip(b.points.iter()) {
@@ -83,6 +85,41 @@ fn compaction_keeps_the_support_and_stops_at_the_residual() {
 
     // At the residual the same contact is a no-op.
     assert!(snow.compact(contact, Vec2::NEG_Y, 20.0, 0.5).is_none());
+}
+
+#[test]
+fn compaction_repacks_the_pressed_column_against_the_solid() {
+    let mut snow = flat();
+    // Two full soft cells above the solid: 20 px visible, 2 px compressed.
+    for iy in 9..=10 {
+        snow.set_cell(20, iy, Cell::new(1.0, 0.0));
+    }
+    let contact = Vec2::new(5.0, SURFACE);
+    let before = snow.march(contact, Vec2::NEG_Y);
+    assert!((before.visible - 20.0).abs() < 1e-3);
+    assert!((before.compressed - 2.0).abs() < 1e-3);
+
+    // dt = 1 s saturates the rate: all of each cell's soft converts.
+    snow.compact(contact, Vec2::NEG_Y, 30.0, 1.0)
+        .expect("the contact compacts");
+
+    // 20 px of soft became 2 px of hard: the visible top drops by 0.9 * 20 to
+    // the compressed support, so the foot's surface is exposed.
+    let after = snow.march(contact, Vec2::NEG_Y);
+    assert!(
+        (after.visible - 2.0).abs() < 1e-2,
+        "visible {}",
+        after.visible
+    );
+    assert!((after.compressed - before.compressed).abs() < 1e-3);
+
+    // The hard sits against the solid: the run is contiguous and the cell that
+    // is now above the surface is empty (the old in-place conversion left both
+    // cells partly filled).
+    let bottom = snow.get_cell(20, 10);
+    assert!((bottom.hard - 0.2).abs() < 1e-4, "{bottom:?}");
+    assert!(bottom.soft.abs() < 1e-4, "{bottom:?}");
+    assert!(snow.get_cell(20, 9).is_empty());
 }
 
 #[test]
@@ -219,8 +256,8 @@ fn a_compacted_cell_is_kept_by_the_partial_cells() {
     snow.compact(contact, Vec2::NEG_Y, 20.0, 1.0)
         .expect("the contact compacts");
 
-    // 0.3 soft + 0.07 hard = 0.37: below the bulk iso, so the bulk contour is
-    // empty and the polygon carries the whole cell.
+    // 0.1 hard with no soft: below the bulk iso, so the bulk contour is empty
+    // and the polygon carries the whole cell.
     assert!(snow.contours().is_empty());
     let partials = snow.partial_cells();
     assert_eq!(partials.len(), 1);

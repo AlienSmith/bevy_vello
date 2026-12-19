@@ -1,7 +1,8 @@
 # Snow layer: a diggable, compressible snow skin on the terrain
 
 Status: design agreed in discussion; step 1 (pure prototype + preview + invariant tests)
-implemented in `walker_snow` on 2026-12-19. Steps 2-8 pending. Written for the engineers
+implemented in `walker_snow` on 2026-12-19. Steps 3-5 are partially integrated in
+`walker_qa` (`SNOW=1`); steps 6-8 pending. See Build order. Written for the engineers
 (and future us) who will build it; the decisions below were settled with the game's owner.
 
 ## Why
@@ -51,7 +52,7 @@ support. The character is drawn behind the snow layer so a sunk foot is covered.
 |---|---|
 | **Deposit** (ball hit, bits that come to rest) | Fill empty cells that touch solid or snow, in order of distance from the contact (stretched along the surface so lumps come out flatter), as *soft*, until the volume is used. On a wall this is a lump on the wall; on a floor a mound; in a corner it wraps both. |
 | **Soft cap** | Above ~16 px of soft snow along a march, the excess settles to hard at 10 : 1 (own weight). Support depth is unchanged. |
-| **Compact** (foot, hand, pressing contact) | Along the load ray, remove `ΔS` of soft, add `0.1 ΔS` of hard in the cell nearest the solid. **Compressed depth is invariant**, so trampling never moves the ground; the visible top drops by `0.9 ΔS` (footprints). Rate-limited sink towards a residual (~30%). Explicit update on the 2-4 cells touched. |
+| **Compact** (foot, hand, pressing contact) | Along the load ray, remove `ΔS` of soft, add `0.1 ΔS` of hard in the cell nearest the solid. **Compressed depth is invariant**, so trampling never moves the ground; the visible top drops by `0.9 ΔS` (footprints). Rate-limited over the whole contiguous run of each touched column (not only the cells at the contact), with residual `0`: the print reaches the support, so the visible surface meets the foot standing on it. Raise the residual to leave loose snow in a print. |
 | **Dig** | A brush removes soft first, then hard. Support changes by 0.1 per px of soft removed, 1.0 per px of hard. Removed area becomes pieces through the existing `walker_fracture` code (hard chunks bigger). |
 | **Collapse** | After a dig, flood fill from the terrain through snow, only from components next to the dug cells. Snow no longer connected to terrain is released as falling pieces. |
 
@@ -118,7 +119,11 @@ the new chunks.
    traces at 6, 15 and 30 px. *Started: closed static bands per usable chunk, rebuilt whole;
    a uniform ~6 px compressed layer is walked across cleanly; the 15/30 px layers and
    walking on discrete bumps are pending.*
-5. Compaction from foot contact.
+5. Compaction from foot contact. *Started: `compact` settles each pressed column's whole
+   run from the solid outward (hard against the solid, soft above) with residual 0, so
+   the print reaches the support and the surface meets the foot; `walker_qa` presses under
+   each foot from the collision batch (`SNOW_FOOT_WIDTH`). The deeper layers and
+   footprints on discrete mounds are still to be walked and judged.*
 6. Dig tool; removed area through the fracture code; collapse.
 7. Pieces at rest absorbed back into the layer (snow conserved).
 8. Later: caves (several solid intervals per column), snow friction, corner stitching.
@@ -161,16 +166,19 @@ area-exact polygon. The visible shape is the union of the two; the bulk stays sm
 the fringe is piecewise linear per cell. The tests check that a uniform sub-half layer is
 rebuilt cell-by-cell and that a compacted cell's polygon carries its whole area.
 
-**Engine slice (plan steps 3-4, partial).** `walker_qa` with `SNOW=1` builds the layer
+**Engine slice (plan steps 3-5, partial).** `walker_qa` with `SNOW=1` builds the layer
 over the flat or FBM map, adds `WALL_X`, draws the bulk + partial shape in one `z = 105`
-scene above the character, spawns a closed static support band per usable chunk, and
-deposits a ball's area once per ball on its first hit after release. Test mounds at
+scene above the character, spawns a closed static support band per usable chunk,
+deposits a ball's area once per ball on its first hit after release, and presses the
+layer under each foot from the collision batch. Test mounds at
 x = ±300 show the layer; a 4000 px² mound at the v10 feet (x ≈ 190) makes the walker stand
 on the compressed support — measured feet rise from ~311.5 to 308.5 and hip from ~209 to
 206 in the pitch run. A uniform layer (`SNOW_LAYER=60`, ~6 px compressed support under
 ~20 px visible) is walked across at the commanded speed with grounded 0.96 (feet ≈303,
-hip ≈200). Still open: other maps, replacing the splash's wall paint, dirty-region
-rebuilds, and the deeper 15/30 px support layers.
+hip ≈200). Foot compaction rebuilds only the visible shape (the support is invariant);
+the colliders still rebuild whole for a deposit. Still open: judging the footprints on
+the deeper 15/30 px layers and on discrete mounds, other maps, replacing the splash's
+wall paint, and dirty-region rebuilds.
 
 The full list of approximations and missing integration is in
 [`walker_snow/KNOWN_LIMITS.md`](../walker_snow/KNOWN_LIMITS.md). Prototype simplifications
@@ -178,9 +186,8 @@ to carry into the next step:
 
 - the soft cap scans vertical columns (the QA terrain is a height field); generalise it to
   the same normal rays the support uses;
-- compaction converts soft to hard in place rather than moving the hard to the nearest
-  solid cell; both preserve the compressed height, but the latter is the physical ordering
-  for digging;
+- compaction repacks vertical columns rather than the contact's own normal ray (the same
+  limitation as the soft cap; exact on a floor, approximate on a slope);
 - partial-cell polygons are straight within each cell (no curve fit on the fringe);
 - contours, partial cells and support rebuild the whole map; every operation returns a
   dirty AABB and support chunks share endpoints, so the engine glue can rebuild locally.
@@ -199,8 +206,9 @@ to carry into the next step:
 
 ## Open decisions
 
-- Soft-cap thickness (~16 px) and residual fraction under a foot (~30%) are starting values
-  to tune by eye.
+- Soft-cap thickness (~16 px) is a starting value to tune by eye. The residual soft
+  under a foot is `0` (the print reaches the support, feet on the surface); raise it if
+  prints should keep loose snow.
 - Whether removed hard snow should yield proportionally smaller or larger chunks (start with
   equal visible area).
 - Wall treatment is the same grid; whether walls get a collider at all (nothing walks on
