@@ -150,7 +150,9 @@ area-exact polygon. The visible shape is the union of the two; the bulk stays sm
 the fringe is piecewise linear per cell. The tests check that a uniform sub-half layer is
 rebuilt cell-by-cell and that a compacted cell's polygon carries its whole area.
 
-Prototype simplifications to carry into the next step:
+The full list of approximations and missing integration is in
+[`walker_snow/KNOWN_LIMITS.md`](../walker_snow/KNOWN_LIMITS.md). Prototype simplifications
+to carry into the next step:
 
 - the soft cap scans vertical columns (the QA terrain is a height field); generalise it to
   the same normal rays the support uses;

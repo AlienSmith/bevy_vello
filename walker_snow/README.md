@@ -55,7 +55,7 @@ cargo test -p walker_snow --release -- --ignored --nocapture
 
 ## Status
 
-Step 1 of the plan is complete. The invariants are tests; the thin-layer/PLIC finding,
-its fix, and the remaining prototype simplifications are recorded in the plan's
-**Prototype status** section. The engine glue (dirty chunks, colliders, character
-layering) is steps 3-4.
+Step 1 of the plan is complete. The invariants are tests; the thin-layer/PLIC finding and
+its fix are recorded in the plan's **Prototype status** section. What is deliberately
+approximate and what is not built yet is in [`KNOWN_LIMITS.md`](KNOWN_LIMITS.md). The
+engine glue (dirty chunks, colliders, character layering) is steps 3-4.

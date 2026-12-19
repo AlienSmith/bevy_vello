@@ -1,0 +1,80 @@
+# Known limits — snow prototype
+
+Step 1 of [`plans/snow-layer-design.md`](../plans/snow-layer-design.md) is implemented in
+this crate. This document lists what is deliberately approximate, what is not built yet,
+and what the next steps must add. It is the honest companion to the invariants in
+`src/tests.rs`.
+
+## Physics and state
+
+- **The soft cap is vertical.** `Snow::cap` scans columns above solid cells. On a slope it
+  measures vertical thickness, not thickness along the surface normal; on wall snow it does
+  nothing. The plan wants the same normal-ray march the support uses.
+- **Compaction converts in place.** It removes soft and adds hard in the pressed cell
+  instead of moving the hard to the nearest solid cell. This preserves the compressed height
+  (the support invariant) but leaves hard snow where it was pressed; digging hits different
+  material than the plan's physical ordering.
+- **Compaction uses a contact disk, not a load ray.** `Snow::compact` affects every
+  non-solid cell within `width / 2` of `contact + normal * cell / 2`; it does not walk the
+  cells along the load ray. The rate and residual are per cell.
+- **Deposit is bounded.** The heap grows through 4-connected non-solid neighbours and seeds
+  within ±2 cells (or a short walk into the surface). A very large deposit can exhaust the
+  reachable empty cells and silently drop the remainder; `deposit` does not report the
+  placed amount.
+- **Deposit does not call the soft cap.** Callers must call `Snow::cap` after a batch,
+  otherwise fresh deposits can exceed the cap.
+- **March depth is capped at `MAX_MARCH` (256 px).** Deeper snow is truncated; the support
+  and visible heights saturate.
+- **No caves or overhangs.** The march stops at the first air cell. A snow bridge is not
+  supported, and a base sample under a cave reports the ground, not the snow roof.
+- **Grid bounds are fixed.** Snow outside the `Bounds` given to `Terrain` is not
+  represented. The layer must be sized to cover the play area.
+- **One support value per base sample.** No multi-interval columns; caves are the extension
+  in plan step 8.
+- **Wall snow is visual only.** Only `floor_like` outline samples get support chunks.
+  Projectiles stop on the base wall, not on the visible snow (the accepted cheat), and wall
+  snow cannot be stood on.
+
+## Visible shape
+
+- **The visible shape is two pieces.** The bulk marching-squares contour treats cells below
+  `CONTOUR_ISO` (0.5) as empty; `Snow::partial_cells` reconstructs each of those as an
+  area-exact PLIC polygon. Consumers must draw both.
+- **The partial fringe is piecewise linear per cell.** Direction comes from a 5x5 solid
+  window, eight snow neighbours and the snow gradient; the line is placed by binary-searching
+  the clipped area. On a steep thin layer the fringe can show 10 px steps; it is not
+  curve-fitted.
+- **Contour winding is not normalised.** Fill the bulk loops with the even-odd rule. Draw
+  the partial polygons as a separate union (the preview uses one SVG group with `opacity`,
+  so overlaps do not darken).
+- **Only the bulk contour is smoothed.** Two Chaikin passes plus quadratic fitting; the
+  partial cells stay straight.
+- **10 px quantisation.** Deposits and footprints are quantised to the grid; PLIC keeps the
+  area and an approximate top, but features smaller than a cell are coarse.
+
+## Derived data and performance
+
+- **Full-map rebuilds.** `contours`, `partial_cells` and `support_chunks` scan the whole
+  grid/outline. Operations return dirty AABBs, but no `*_in(rect)` API exists yet. Release
+  timings on the 2400 px map: bulk contour 124 µs, partial 18 µs, support 52 µs.
+- **No visible chunking.** The bulk contour is one set of loops; the engine step should cut
+  it into chunks so a footprint re-encodes a small patch, not the whole layer.
+- **Support chunks are open curves.** They share endpoints and carry points/quads, but no
+  closed collider band is built and no colliders are spawned yet (plan step 4).
+- **No dirty tracking inside the crate.** Operations return `Option<Bounds>`; the caller
+  unions them and decides what to rebuild.
+
+## Engine and integration
+
+- **No Bevy integration.** There is no walker_qa plugin, scene entity or collider. The
+  preview is standalone SVG. Plan step 3 adds the visual layer; step 4 the support
+  colliders.
+- **Character layering is not implemented.** The intended draw order is character → snow →
+  terrain (terrain covers the snow lobe inside the ground). No engine draw-order hook yet.
+- **Ball hits do not deposit.** The burst/splash path does not call `Snow::deposit`; step 3
+  wires the contact into the layer (and replaces the splash's wall paint buffer).
+- **Dig and collapse do not spawn pieces.** They clear cells and report removed area; they
+  do not use `walker_fracture` or spawn falling pieces (steps 6-7).
+- **Pieces are not absorbed at rest.** Step 7.
+- **No snow physics beyond the support surface.** No friction, slowdown or gait change
+  (step 4/8).
