@@ -1,10 +1,10 @@
-//! `SNOW=1`: draw the `walker_snow` layer in the QA scene and fill it from ball
-//! hits.
+//! `SNOW=1`: draw the `walker_snow` layer in the QA scene, spawn its support
+//! colliders, and fill it from ball hits.
 //!
-//! This is plan step 3 (visual layer). The layer is built over the static map:
-//! the flat floor or the FBM height field, plus `WALL_X` when set. Two test
-//! mounds show the layer on startup; a thrown ball deposits its area at the
-//! first hard hit after the release.
+//! This is plan steps 3-4. The layer is built over the static map: the flat floor
+//! or the FBM height field, plus `WALL_X` when set. Three startup mounds show the
+//! layer; the one at the v10 spawn pose makes the walker stand on it. A thrown
+//! ball deposits its area at the first hard hit after the release.
 //!
 //! Coordinates: `walker_snow` is physics y-down; Bevy is y-up. The scene entity
 //! has an identity local transform at `z = 105`, so the layer draws above the
@@ -12,14 +12,16 @@
 //! by the visible shape. Terrain-over-snow is not needed for the seam here; the
 //! snow lobe overlaps the ground and is drawn over it instead.
 //!
-//! The whole visual is rebuilt on a deposit. That is fine at this scale (~0.2 ms
-//! for the 2400 px FBM map); chunked dirty-region rebuilds are a later step.
+//! Every support chunk deeper than 1.5 px becomes a closed, static collider band
+//! (support top + the ground beneath). Both the visual and the colliders are
+//! rebuilt whole on a deposit; that is fine at this scale (~0.2 ms for the
+//! 2400 px FBM map), and chunked dirty-region rebuilds are a later step.
 
 use bevy::prelude::*;
 use bevy_vello::{
-    collision::VelloCollisionTrigger,
+    collision::{path_to_ccw_quad_path, VelloCollisionTrigger, VELLO_COLLISION_COOL_DOWN_TIME},
     vello::{kurbo, peniko},
-    VelloScene, VelloSceneBundle,
+    VelloCollider, VelloScene, VelloSceneBundle,
 };
 
 use walker_snow::{Bounds, Snow, Terrain, DEFAULT_CELL};
@@ -38,8 +40,16 @@ const SNOW_BOUNDS: Bounds = Bounds {
 const OUTLINE_STEP: f32 = 2.0;
 /// Draw above the character root (z = 100) and terrain (z = 0).
 const SNOW_Z: f32 = 105.0;
-/// Two startup mounds so the layer is visible without throwing.
-const TEST_AREA: f32 = 900.0;
+/// The v10 spawn pose puts the feet near x = 190 in physics coordinates; the
+/// mound here is what the walker lands on.
+const FEET_X: f32 = 190.0;
+/// Small visual mounds at x = ±300.
+const SIDE_AREA: f32 = 900.0;
+/// The mound under the feet; large enough for a few px of compressed support.
+const FOOT_AREA: f32 = 4000.0;
+/// Support collider bands reach this far below their lowest support point, so
+/// they overlap the base terrain and cannot leave a gap.
+const BAND_BELOW: f32 = 40.0;
 /// Ignore gentle touches (Bevy px/s).
 const MIN_HIT_SPEED: f32 = 120.0;
 
@@ -62,6 +72,8 @@ pub struct SnowLayer {
     /// One deposit per ball entity; a ball that bounces again does not keep
     /// piling snow.
     last_ball: Option<Entity>,
+    /// Static support collider entities, rebuilt with the visual.
+    colliders: Vec<Entity>,
 }
 
 #[derive(Component)]
@@ -85,21 +97,22 @@ pub fn setup_snow(mut commands: Commands, map: Res<crate::maps::Map>) {
     }
 
     let mut terrain;
-    let mut tests = Vec::new();
+    let mut tests: Vec<(Vec2, f32)> = Vec::new();
     match &*map {
         crate::maps::Map::Flat(_) => {
             terrain =
                 Terrain::heightfield(SNOW_BOUNDS, DEFAULT_CELL, OUTLINE_STEP, |_| FOOT_SURFACE_Y);
-            tests.push(Vec2::new(-300.0, FOOT_SURFACE_Y));
-            tests.push(Vec2::new(300.0, FOOT_SURFACE_Y));
+            for (x, area) in [(-300.0, SIDE_AREA), (FEET_X, FOOT_AREA), (300.0, SIDE_AREA)] {
+                tests.push((Vec2::new(x, FOOT_SURFACE_Y), area));
+            }
         }
         crate::maps::Map::Fbm(FbmTerrain { height, .. }) => {
             let height = *height;
             terrain = Terrain::heightfield(SNOW_BOUNDS, DEFAULT_CELL, OUTLINE_STEP, |x| {
                 height.height(x)
             });
-            for x in [-300.0, 300.0] {
-                tests.push(Vec2::new(x, height.height(x)));
+            for (x, area) in [(-300.0, SIDE_AREA), (FEET_X, FOOT_AREA), (300.0, SIDE_AREA)] {
+                tests.push((Vec2::new(x, height.height(x)), area));
             }
         }
         other => {
@@ -120,17 +133,18 @@ pub fn setup_snow(mut commands: Commands, map: Res<crate::maps::Map>) {
     }
 
     let mut snow = Snow::new(terrain);
-    for contact in tests {
-        snow.deposit(contact, Vec2::NEG_Y, TEST_AREA);
+    for (contact, area) in tests {
+        snow.deposit(contact, Vec2::NEG_Y, area);
     }
     snow.cap();
 
     let visible = snow.total_area();
-    let chunks = snow.support_chunks().len();
+    let chunks = snow.support_chunks().iter().filter(|c| c.usable()).count();
     commands.insert_resource(SnowLayer {
         snow,
         dirty: true,
         last_ball: None,
+        colliders: Vec::new(),
     });
     commands.spawn((
         VelloSceneBundle {
@@ -191,6 +205,7 @@ pub fn on_snow_hit(
 }
 
 fn rebuild_view(
+    mut commands: Commands,
     mut layer: Option<ResMut<SnowLayer>>,
     mut view: Query<&mut VelloScene, With<SnowView>>,
 ) {
@@ -205,6 +220,91 @@ fn rebuild_view(
     for mut target in &mut view {
         *target = built.clone();
     }
+    let old: Vec<Entity> = layer.colliders.drain(..).collect();
+    for entity in old {
+        commands.entity(entity).despawn();
+    }
+    layer.colliders = spawn_support_colliders(&mut commands, &layer.snow);
+}
+
+/// One closed support band per usable chunk: the support curve on top, dropped
+/// to `BAND_BELOW` below its lowest point, closed across the base. Mimics
+/// `spawn_blob`'s local y-down frame and Bevy y-up bbox.
+fn spawn_support_colliders(commands: &mut Commands, snow: &Snow) -> Vec<Entity> {
+    let mut out = Vec::new();
+    for chunk in snow.support_chunks() {
+        if !chunk.usable() || chunk.points.len() < 2 {
+            continue;
+        }
+        let points = &chunk.points;
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for p in points {
+            min_x = min_x.min(p.x);
+            max_x = max_x.max(p.x);
+            min_y = min_y.min(p.y);
+            max_y = max_y.max(p.y);
+        }
+        let bottom = max_y + BAND_BELOW;
+        let cx = 0.5 * (min_x + max_x);
+        let cy = 0.5 * (min_y + bottom);
+        let local = |p: Vec2| kurbo::Point::new((p.x - cx) as f64, (p.y - cy) as f64);
+
+        let mut path = kurbo::BezPath::new();
+        path.move_to(local(points[0]));
+        for q in &chunk.quads {
+            path.quad_to(local(q[1]), local(q[2]));
+        }
+        let first = points[0];
+        let last = points[points.len() - 1];
+        path.line_to(kurbo::Point::new(
+            (last.x - cx) as f64,
+            (bottom - cy) as f64,
+        ));
+        path.line_to(kurbo::Point::new(
+            (first.x - cx) as f64,
+            (bottom - cy) as f64,
+        ));
+        path.close_path();
+
+        let shape = path_to_ccw_quad_path(&path);
+        let bbox = kurbo::Rect::new(
+            (min_x - cx) as f64,
+            (cy - bottom) as f64,
+            (max_x - cx) as f64,
+            (cy - min_y) as f64,
+        );
+        let transform = Transform::from_xyz(cx, -cy, 0.0);
+        let collider = VelloCollider::new(
+            &shape,
+            None,
+            &bbox,
+            Vec2::ZERO,
+            peniko::Brush::Solid(peniko::Color::rgb(1.0, 0.0, 0.0)),
+            0.0,
+            false,
+            None,
+            None,
+            None,
+            0,
+            transform,
+            VELLO_COLLISION_COOL_DOWN_TIME,
+        );
+        out.push(
+            commands
+                .spawn((
+                    VelloSceneBundle {
+                        transform,
+                        ..default()
+                    },
+                    collider,
+                ))
+                .id(),
+        );
+    }
+    out
 }
 
 fn pt(p: Vec2) -> kurbo::Point {

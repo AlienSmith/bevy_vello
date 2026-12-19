@@ -67,16 +67,22 @@ and what the next steps must add. It is the honest companion to the invariants i
 ## Engine and integration
 
 - **The engine integration is a first slice.** `walker_qa` with `SNOW=1` builds the layer
-  over the **flat or FBM** map, adds `WALL_X`, draws the visible shape at `z = 105`, and
-  deposits a ball's area once per ball on its first hit after release. Other maps log a
-  warning and ignore `SNOW`. The standalone SVG preview remains the fast iteration path.
+  over the **flat or FBM** map, adds `WALL_X`, draws the visible shape at `z = 105`,
+  spawns a support collider per usable chunk, and deposits a ball's area once per ball on
+  its first hit after release. Other maps log a warning and ignore `SNOW`. The standalone
+  SVG preview remains the fast iteration path.
+- **Support colliders are rebuilt whole.** Every usable chunk becomes a closed static band
+  (support top + 40 px into the ground). A deposit despawns and respawns all of them with
+  the visual; if the walker is standing on one when that happens, the despawn and respawn
+  land in one command batch rather than as a frame gap, but there is no per-chunk update
+  yet.
 - **The whole visual scene is rebuilt on a deposit.** No dirty chunking in the engine yet;
   fine at this scale, but a footprint should re-encode one patch later.
 - **The snow draws over the character, not under it.** The view is above the character root
   (z = 105). Terrain-over-snow is not used; the snow's small ground lobe is drawn over the
   terrain instead. The walker's feet are visually covered when it is inside a mound.
-- **No support colliders in the engine.** The walker still walks through the visible snow;
-  support chunks are generated but no closed bands/colliders are spawned (plan step 4).
+- **Support is a surface, not snow physics.** The walker stands on the compressed top but
+  gets no friction, slowdown or gait change; soft snow above it is only visual (step 8).
 - **One deposit per ball, no splash replacement.** The first hard hit deposits; a ball that
   bounces again does not. The splash's wall paint buffer is still used and is not replaced
   by real snow.

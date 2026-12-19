@@ -215,12 +215,17 @@ tools/physics-qa/run_walker_qa.sh snow $COMMON \
 - The layer is built over the map surface (`WALL_X` is added when set) and drawn in one
   scene at `z = 105`, above the character root (`z = 100`) and the terrain (`z = 0`), so a
   body inside a mound is covered by the snow.
-- Two test mounds at x = ±300 make it visible without throwing.
+- Two test mounds at x = ±300 make it visible without throwing. A 4000 px² mound at the
+  v10 spawn pose (x ≈ 190) is what the walker lands on: the feet rise from ~311.5 to ~308.5
+  and the hip from ~209 to ~206 in the pitch run.
+- Every support chunk deeper than 1.5 px becomes a closed static collider band (the
+  compressed support top plus 40 px into the ground). The walker and the ball collide with
+  it; soft snow above it is only visual.
 - With `BALL=1`, the thrown ball deposits its area once at its first hard hit after the
   release; the log shows `snow: deposited <area> px² at (x, y), normal (nx, ny)` (physics
   coordinates, y-down).
-- This is visual only for now: no support colliders, so the walker does not stand on the
-  snow; no dig/absorb; the whole scene is rebuilt on each deposit. See
+- The whole scene and all support colliders are rebuilt on each deposit. Still open: other
+  maps, splash replacement, dirty chunk updates, dig/absorb, and deeper support tests. See
   [`walker_snow/KNOWN_LIMITS.md`](../../walker_snow/KNOWN_LIMITS.md).
 
 Outputs per run, under `tmp/walker_qa/`: `<tag>.hips_feet.png` (hip and feet),
