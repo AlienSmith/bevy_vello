@@ -18,6 +18,36 @@ fn base(x: f32) -> Vec2 {
 }
 
 #[test]
+fn column_depth_does_not_depend_on_the_cell_row_alignment() {
+    // A half-cell terrain step puts the same two-cell snow run on different
+    // grid rows in the two halves. The column depth (the run's area) must be
+    // identical; a march from the exact surface is not (it reports 20 vs 17).
+    let bounds = Bounds::new(Vec2::new(-20.0, 200.0), Vec2::new(20.0, 340.0));
+    let terrain = Terrain::heightfield(bounds, 10.0, 2.0, |x| {
+        if x < 0.0 {
+            312.0
+        } else {
+            317.0
+        }
+    });
+    let mut snow = Snow::new(terrain);
+    for (x, surface) in [(-5.0f32, 312.0f32), (5.0, 317.0)] {
+        let (ix, iy) = snow.grid().cell_of(Vec2::new(x, surface));
+        let rows = snow.grid().rows() as i32;
+        let mut base = iy;
+        while base < rows && !snow.terrain().is_solid_cell(ix, base) {
+            base += 1;
+        }
+        snow.set_cell(ix, base - 1, Cell::new(1.0, 0.0));
+        snow.set_cell(ix, base - 2, Cell::new(1.0, 0.0));
+    }
+    let left = snow.column_depth(Vec2::new(-5.0, 312.0));
+    let right = snow.column_depth(Vec2::new(5.0, 317.0));
+    assert!((left - 20.0).abs() < 1e-3, "left {left}");
+    assert!((right - 20.0).abs() < 1e-3, "right {right}");
+}
+
+#[test]
 fn deposit_conserves_visible_area() {
     let mut snow = flat();
     let before = snow.total_area();

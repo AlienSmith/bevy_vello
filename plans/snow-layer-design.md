@@ -163,6 +163,17 @@ which the visible reconstruction drew as a floating band with air gaps above the
 in-place behavior remains only in `compact` (foot pressure), which the engine does not call
 yet.
 
+**Smooth visible surface on slopes.** The cell contour/top is quantised to the 10 px rows:
+on the FBM map a column's whole stack sits on cell boundaries, so the drawn top is flat
+until the terrain crosses a row and then drops a cell — continuous, but reading as
+intentional terraces. `walker_qa` therefore draws the visible snow from the *exact terrain
+outline*: each floor-like sample is lifted along its normal by `Snow::column_depth`, the
+summed cell area of the contiguous run above the solid. The area is the same for every
+column of a uniform layer and does not depend on the row alignment, so the surface follows
+a sloped terrain continuously (prints and digs still show as local depth changes). The
+cell contour + PLIC reconstruction stays in the crate for consumers that draw the cell
+field directly.
+
 **Sub-cell finding and fix.** The first cut contoured the raw field at iso 0.5: an
 interface cell with `total < 0.5` had no contour, and a compacted cell at the 0.3
 residual (`total ≈ 0.37`) vanished, so a shallow footprint lost its centre
@@ -173,8 +184,8 @@ the fringe is piecewise linear per cell. The tests check that a uniform sub-half
 rebuilt cell-by-cell and that a compacted cell's polygon carries its whole area.
 
 **Engine slice (plan steps 3-5, partial).** `walker_qa` with `SNOW=1` builds the layer
-over the flat or FBM map, adds `WALL_X`, draws the bulk + partial shape in one `z = 105`
-scene above the character, spawns a closed static support band per usable chunk,
+over the flat or FBM map, adds `WALL_X`, draws the visible snow in one `z = 105` scene
+above the character, spawns a closed static support band per usable chunk,
 deposits a ball's area once per ball on its first hit after release, and presses the
 layer under each foot from the collision batch. Test mounds at
 x = ±300 show the layer; a 4000 px² mound at the v10 feet (x ≈ 190) makes the walker stand

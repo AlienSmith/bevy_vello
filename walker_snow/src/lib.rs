@@ -166,6 +166,40 @@ impl Snow {
         self.march(p, normal).visible
     }
 
+    /// Visible snow depth of the column through `p`, px.
+    ///
+    /// The depth is the **area** of the contiguous snow run just above the solid
+    /// below `p`: `Σ (soft + hard) · cell`. Unlike [`Snow::visible_depth`] it does
+    /// not depend on where the cell rows happen to fall, so a surface rendered
+    /// at `p + n · column_depth` follows a sloped terrain continuously instead
+    /// of stepping between cell-aligned tops.
+    pub fn column_depth(&self, p: Vec2) -> f32 {
+        let cell = self.grid.cell();
+        let rows = self.grid.rows() as i32;
+        let (ix, mut iy) = self.grid.cell_of(p);
+        if !self.grid.in_bounds(ix, iy) {
+            return 0.0;
+        }
+        // The first solid cell at or below `p` is the base of this column.
+        while iy < rows && !self.terrain.is_solid_cell(ix, iy) {
+            iy += 1;
+        }
+        if iy >= rows {
+            return 0.0;
+        }
+        let mut depth = 0.0;
+        let mut y = iy - 1;
+        while y >= 0 && !self.terrain.is_solid_cell(ix, y) {
+            let c = self.grid.get(ix, y);
+            if c.total() <= AIR_EPS {
+                break;
+            }
+            depth += c.total() * cell;
+            y -= 1;
+        }
+        depth
+    }
+
     pub fn total_area(&self) -> f32 {
         self.grid.total_area()
     }

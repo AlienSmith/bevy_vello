@@ -701,54 +701,80 @@ fn pt(p: Vec2) -> kurbo::Point {
 fn build_scene(snow: &Snow) -> VelloScene {
     let mut scene = VelloScene::default();
 
-    // Bulk contour: smooth quad loops, even-odd so dug holes subtract.
-    let mut bulk = kurbo::BezPath::new();
-    for lp in snow.contour_quads() {
-        if lp.is_empty() {
-            continue;
-        }
-        bulk.move_to(pt(lp[0][0]));
-        for q in &lp {
-            bulk.quad_to(pt(q[1]), pt(q[2]));
-        }
-        bulk.close_path();
-    }
-    if !bulk.elements().is_empty() {
-        scene.fill(
-            peniko::Fill::EvenOdd,
-            kurbo::Affine::IDENTITY,
-            snow_fill(),
-            None,
-            &bulk,
-        );
-        scene.stroke(
-            &kurbo::Stroke::new(1.0),
-            kurbo::Affine::IDENTITY,
-            snow_stroke(),
-            None,
-            &bulk,
-        );
-    }
+    // One smooth band per floor-like terrain outline run, between the terrain
+    // surface and the visible snow depth along its outward normal. The depth is
+    // `Snow::column_depth`, the run's summed cell *area*, so the top follows a
+    // sloped terrain continuously. Tracing the cell tops instead quantises the
+    // surface to the 10 px rows: on the FBM map the flat tops of those rows read
+    // as intentional terraces.
+    let mut body = kurbo::BezPath::new();
+    let mut top_edge = kurbo::BezPath::new();
+    for samples in snow.terrain().outlines() {
+        let mut i = 0;
+        while i < samples.len() {
+            if !samples[i].floor_like {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i + 1 < samples.len() && samples[i + 1].floor_like {
+                i += 1;
+            }
+            let run = &samples[start..=i];
+            let mut top: Vec<Vec2> = Vec::with_capacity(run.len());
+            let mut depths: Vec<f32> = Vec::with_capacity(run.len());
+            let mut has_snow = false;
+            for s in run {
+                let d = snow.column_depth(s.p);
+                has_snow |= d > 0.05;
+                depths.push(d);
+                top.push(s.p + s.n * d);
+            }
+            if has_snow {
+                body.move_to(pt(run[0].p));
+                for s in &run[1..] {
+                    body.line_to(pt(s.p));
+                }
+                for t in top.iter().rev() {
+                    body.line_to(pt(*t));
+                }
+                body.close_path();
 
-    // Sub-half cells: convex PLIC polygons, unioned with a non-zero fill.
-    let mut partial = kurbo::BezPath::new();
-    for poly in snow.partial_cells() {
-        if poly.len() < 3 {
-            continue;
+                // Stroke the top only where there is snow, so a bare floor
+                // under a distant mound does not get a line along the ground.
+                let mut inside = false;
+                for (t, d) in top.iter().zip(&depths) {
+                    if *d > 0.05 {
+                        if inside {
+                            top_edge.line_to(pt(*t));
+                        } else {
+                            top_edge.move_to(pt(*t));
+                            inside = true;
+                        }
+                    } else {
+                        inside = false;
+                    }
+                }
+            }
+            i += 1;
         }
-        partial.move_to(pt(poly[0]));
-        for p in &poly[1..] {
-            partial.line_to(pt(*p));
-        }
-        partial.close_path();
     }
-    if !partial.elements().is_empty() {
+    if !body.elements().is_empty() {
         scene.fill(
             peniko::Fill::NonZero,
             kurbo::Affine::IDENTITY,
             snow_fill(),
             None,
-            &partial,
+            &body,
+        );
+    }
+    if !top_edge.elements().is_empty() {
+        scene.stroke(
+            &kurbo::Stroke::new(1.0),
+            kurbo::Affine::IDENTITY,
+            snow_stroke(),
+            None,
+            &top_edge,
         );
     }
 

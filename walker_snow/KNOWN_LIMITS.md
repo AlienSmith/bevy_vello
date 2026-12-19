@@ -46,6 +46,12 @@ and what the next steps must add. It is the honest companion to the invariants i
 - **The visible shape is two pieces.** The bulk marching-squares contour treats cells below
   `CONTOUR_ISO` (0.5) as empty; `Snow::partial_cells` reconstructs each of those as an
   area-exact PLIC polygon. Consumers must draw both.
+- **The QA scene draws a continuous band instead.** `walker_qa` renders the visible snow
+  from the exact terrain outline: each floor-like sample lifted along its normal by
+  `Snow::column_depth` (the run's summed cell area). That area does not depend on where
+  the cell rows fall, so a sloped terrain gets a continuous surface rather than 10 px
+  terraces. The band assumes a height-field floor: snow floating over a mid-layer hole is
+  not drawn, and footprints stay quantised to the cells.
 - **The partial fringe is piecewise linear per cell.** Direction comes from a 5x5 solid
   window, eight snow neighbours and the snow gradient; the line is placed by binary-searching
   the clipped area. On a steep thin layer the fringe can show 10 px steps; it is not
