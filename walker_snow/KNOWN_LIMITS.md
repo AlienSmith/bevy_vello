@@ -51,7 +51,10 @@ and what the next steps must add. It is the honest companion to the invariants i
   `Snow::column_depth` (the run's summed cell area). That area does not depend on where
   the cell rows fall, so a sloped terrain gets a continuous surface rather than 10 px
   terraces. The band assumes a height-field floor: snow floating over a mid-layer hole is
-  not drawn, and footprints stay quantised to the cells.
+  not drawn. Footprints and dug lips are still cell-quantised in the field, but the QA
+  drawing tent-filters the depth profile (±8 px) and corner-cuts the top before the quad
+  fit, so the cell-sized walls render as short slopes instead of steps while print floors
+  keep their depth.
 - **The partial fringe is piecewise linear per cell.** Direction comes from a 5x5 solid
   window, eight snow neighbours and the snow gradient; the line is placed by binary-searching
   the clipped area. On a steep thin layer the fringe can show 10 px steps; it is not

@@ -100,6 +100,13 @@ const DIG_VOLUME: f32 = 400.0;
 const DIG_ENTER_EPS: f32 = 0.3;
 /// How far a hand must rise above its dig point before it may dig again, px.
 const DIG_REARM_ABOVE: f32 = 20.0;
+/// Half-width, in 2 px outline samples, of the tent filter applied to the snow
+/// depth before drawing it. The cells make prints and dug lips change by a whole
+/// cell over one sample gap; the filter turns those walls into short slopes so
+/// the band reads as a curve instead of a staircase. Keep it narrow (a few
+/// samples): a wide window averages a whole print away and the surface goes
+/// flat.
+const DEPTH_SMOOTH_RADIUS: usize = 4;
 
 fn snow_fill() -> peniko::Color {
     peniko::Color::rgba(0.82, 0.90, 1.0, 0.95)
@@ -701,12 +708,12 @@ fn pt(p: Vec2) -> kurbo::Point {
 fn build_scene(snow: &Snow) -> VelloScene {
     let mut scene = VelloScene::default();
 
-    // One smooth band per floor-like terrain outline run, between the terrain
-    // surface and the visible snow depth along its outward normal. The depth is
-    // `Snow::column_depth`, the run's summed cell *area*, so the top follows a
-    // sloped terrain continuously. Tracing the cell tops instead quantises the
-    // surface to the 10 px rows: on the FBM map the flat tops of those rows read
-    // as intentional terraces.
+    // One smooth band per snow run over each floor-like terrain outline span,
+    // between the terrain surface and the visible snow depth along its outward
+    // normal. The depth is `Snow::column_depth`, the run's summed cell *area*,
+    // so the top follows a sloped terrain continuously. Tracing the cell tops
+    // instead quantises the surface to the 10 px rows: on the FBM map the flat
+    // tops of those rows read as intentional terraces.
     let mut body = kurbo::BezPath::new();
     let mut top_edge = kurbo::BezPath::new();
     for samples in snow.terrain().outlines() {
@@ -721,40 +728,27 @@ fn build_scene(snow: &Snow) -> VelloScene {
                 i += 1;
             }
             let run = &samples[start..=i];
-            let mut top: Vec<Vec2> = Vec::with_capacity(run.len());
-            let mut depths: Vec<f32> = Vec::with_capacity(run.len());
-            let mut has_snow = false;
-            for s in run {
-                let d = snow.column_depth(s.p);
-                has_snow |= d > 0.05;
-                depths.push(d);
-                top.push(s.p + s.n * d);
-            }
-            if has_snow {
-                body.move_to(pt(run[0].p));
-                for s in &run[1..] {
-                    body.line_to(pt(s.p));
-                }
-                for t in top.iter().rev() {
-                    body.line_to(pt(*t));
-                }
-                body.close_path();
+            let depths: Vec<f32> = run.iter().map(|s| snow.column_depth(s.p)).collect();
 
-                // Stroke the top only where there is snow, so a bare floor
-                // under a distant mound does not get a line along the ground.
-                let mut inside = false;
-                for (t, d) in top.iter().zip(&depths) {
-                    if *d > 0.05 {
-                        if inside {
-                            top_edge.line_to(pt(*t));
-                        } else {
-                            top_edge.move_to(pt(*t));
-                            inside = true;
-                        }
-                    } else {
-                        inside = false;
-                    }
+            // Snow sub-runs: prints and digs change the depth cell by cell, so
+            // split on bare samples and keep one on each side. The smoothed top
+            // then lands on the bare ground at a dug lip instead of ending in
+            // mid-air (or bridging across the hole).
+            let mut j = 0;
+            while j < run.len() {
+                if depths[j] <= 0.05 {
+                    j += 1;
+                    continue;
                 }
+                let lo = j;
+                while j + 1 < run.len() && depths[j + 1] > 0.05 {
+                    j += 1;
+                }
+                let lo = lo.saturating_sub(1);
+                let hi = (j + 1).min(run.len() - 1);
+                let softened = smooth_depths(&depths[lo..=hi], DEPTH_SMOOTH_RADIUS);
+                add_snow_band(&mut body, &mut top_edge, &run[lo..=hi], &softened);
+                j += 1;
             }
             i += 1;
         }
@@ -781,9 +775,117 @@ fn build_scene(snow: &Snow) -> VelloScene {
     scene
 }
 
+/// Add one curved snow band: the top is the outline sample lifted by its column
+/// depth, Chaikin corner-cut and fitted to a C1 quad chain; the base follows the
+/// exact terrain outline. `depths` runs parallel to `run`.
+fn add_snow_band(
+    body: &mut kurbo::BezPath,
+    top_edge: &mut kurbo::BezPath,
+    run: &[walker_snow::OutlineSample],
+    depths: &[f32],
+) {
+    let top: Vec<Vec2> = run
+        .iter()
+        .zip(depths)
+        .map(|(s, d)| s.p + s.n * *d)
+        .collect();
+    let smooth = smooth_open(&top, 2);
+    let quads = walker_snow::fit::open(&smooth);
+    if quads.is_empty() {
+        return;
+    }
+
+    // Closed band: along the smooth top, down to the terrain, back along the
+    // exact outline.
+    body.move_to(pt(quads[0][0]));
+    for q in &quads {
+        body.quad_to(pt(q[1]), pt(q[2]));
+    }
+    body.line_to(pt(run[run.len() - 1].p));
+    for s in run[..run.len() - 1].iter().rev() {
+        body.line_to(pt(s.p));
+    }
+    body.close_path();
+
+    // The snow edge is the same curve, so it reads as round as the fill.
+    top_edge.move_to(pt(quads[0][0]));
+    for q in &quads {
+        top_edge.quad_to(pt(q[1]), pt(q[2]));
+    }
+}
+
+/// Tent-filter the depth profile over `±radius` samples, keeping the endpoints
+/// pinned so a band still meets the bare ground at a dug lip. A tent (rather
+/// than a box) weights the sample more than its neighbours, so print floors and
+/// dug bottoms keep their depth while only the walls are ramped.
+fn smooth_depths(values: &[f32], radius: usize) -> Vec<f32> {
+    let n = values.len();
+    let mut out = values.to_vec();
+    if n < 3 || radius == 0 {
+        return out;
+    }
+    for i in 1..n - 1 {
+        let lo = i.saturating_sub(radius);
+        let hi = (i + radius).min(n - 1);
+        let mut sum = 0.0;
+        let mut weight = 0.0;
+        for k in lo..=hi {
+            let w = (radius + 1 - i.abs_diff(k)) as f32;
+            sum += values[k] * w;
+            weight += w;
+        }
+        out[i] = sum / weight;
+    }
+    out
+}
+
+/// Chaikin corner cutting on an open polyline; the endpoints are kept.
+fn smooth_open(points: &[Vec2], iterations: usize) -> Vec<Vec2> {
+    let mut cur = points.to_vec();
+    for _ in 0..iterations {
+        if cur.len() < 3 {
+            break;
+        }
+        let mut next = Vec::with_capacity(cur.len() * 2);
+        next.push(cur[0]);
+        for w in cur.windows(2) {
+            next.push(0.75 * w[0] + 0.25 * w[1]);
+            next.push(0.25 * w[0] + 0.75 * w[1]);
+        }
+        next.push(*cur.last().unwrap());
+        cur = next;
+    }
+    cur
+}
+
 #[cfg(test)]
 mod tests {
-    use super::DigLatch;
+    use super::{smooth_depths, smooth_open, DigLatch};
+    use bevy::prelude::Vec2;
+
+    #[test]
+    fn depth_blur_keeps_the_lips_and_softens_the_wall() {
+        let depth = [0.0, 0.0, 0.0, 10.0, 10.0, 10.0, 10.0, 10.0];
+        let s = smooth_depths(&depth, 2);
+        assert_eq!(s[0], 0.0);
+        assert_eq!(s[7], 10.0);
+        assert!(s[3] > 0.0 && s[3] < 10.0, "{s:?}");
+    }
+
+    #[test]
+    fn smoothing_keeps_the_ends_and_rounds_the_corner() {
+        let pts = vec![
+            Vec2::new(0.0, 0.0),
+            Vec2::new(10.0, 0.0),
+            Vec2::new(10.0, 10.0),
+        ];
+        let s = smooth_open(&pts, 2);
+        assert_eq!(s.first(), Some(&pts[0]));
+        assert_eq!(s.last(), Some(&pts[2]));
+        // The square corner is cut: a sample crosses into the inside of it.
+        assert!(s.iter().any(|p| p.x < 9.9 && p.y > 0.1), "{s:?}");
+        assert!(s.iter().all(|p| p.x <= 10.0 + 1e-4 && p.y <= 10.0 + 1e-4));
+    }
 
     #[test]
     fn one_scoop_per_descent_and_a_risen_rearm() {

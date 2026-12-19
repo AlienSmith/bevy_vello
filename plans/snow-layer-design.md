@@ -171,8 +171,10 @@ outline*: each floor-like sample is lifted along its normal by `Snow::column_dep
 summed cell area of the contiguous run above the solid. The area is the same for every
 column of a uniform layer and does not depend on the row alignment, so the surface follows
 a sloped terrain continuously (prints and digs still show as local depth changes). The
-cell contour + PLIC reconstruction stays in the crate for consumers that draw the cell
-field directly.
+depth profile is tent-filtered over ±8 px before the top is corner-cut and quad-fitted, so
+a cell-sized print wall is drawn as a short slope rather than a step, while the middle of
+a print or scoop keeps its depth. The cell contour + PLIC reconstruction stays in the
+crate for consumers that draw the cell field directly.
 
 **Sub-cell finding and fix.** The first cut contoured the raw field at iso 0.5: an
 interface cell with `total < 0.5` had no contour, and a compacted cell at the 0.3
