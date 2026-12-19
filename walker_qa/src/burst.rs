@@ -162,9 +162,17 @@ pub fn burst_ball(
         warn!("burst: unexpected outline of {} particles", ring.len());
         return;
     }
-    let Some(brush) = pbr_brush(&images, &image_assets) else {
-        warn!("burst: the ball's images are not loaded");
-        return;
+    // The ball's own brush is its ammunition texture; with SNOW on the pieces
+    // are snow, so they are drawn in the layer's fill instead.
+    let snow_on = crate::snow::enabled();
+    let brush = if snow_on {
+        peniko::Brush::Solid(crate::snow::snow_fill())
+    } else {
+        let Some(brush) = pbr_brush(&images, &image_assets) else {
+            warn!("burst: the ball's images are not loaded");
+            return;
+        };
+        brush
     };
     let t0 = std::time::Instant::now();
     let d = |v: Vec2| DVec2::new(v.x as f64, v.y as f64);
@@ -206,7 +214,6 @@ pub fn burst_ball(
     // ball's own area. The splash gets `BURST_SNOW_SPLAT` of it (the snow that
     // meets the surface); the fracture pieces carry the rest, scaled by their
     // plan area. A bit that dies in the air loses its share, as it should.
-    let snow_on = crate::snow::enabled();
     let area_total = result.shape_area.max(1e-3);
     let splat_frac = env_f32("BURST_SNOW_SPLAT").unwrap_or(0.25).clamp(0.0, 0.95);
     let piece_scale = 1.0 - splat_frac;

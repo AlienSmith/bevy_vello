@@ -223,6 +223,13 @@ impl VelloCollider {
         self.is_soft_body
     }
 
+    /// Replace the brush this collider is drawn with. The QA uses it to paint
+    /// the thrown snowball in the snow colour instead of its PBR ammunition
+    /// texture; the shape, UVs and physics are untouched.
+    pub fn set_brush(&mut self, brush: peniko::Brush) {
+        self.debug_color = brush;
+    }
+
     pub fn new(
         path: &BezPath,
         frame: Option<vello::Quad>,

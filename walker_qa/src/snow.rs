@@ -113,7 +113,7 @@ const DEPTH_SMOOTH_RADIUS: usize = 4;
 /// the terrain and the top stroke breaks.
 const DEPTH_EPS: f32 = 0.05;
 
-fn snow_fill() -> peniko::Color {
+pub(crate) fn snow_fill() -> peniko::Color {
     peniko::Color::rgba(0.82, 0.90, 1.0, 0.95)
 }
 
@@ -235,7 +235,7 @@ impl Plugin for SnowPlugin {
         if !enabled() {
             return;
         }
-        app.add_systems(Update, rebuild_view)
+        app.add_systems(Update, (rebuild_view, paint_snowball))
             // Landed splash bits are queued by the particle update; drain them
             // in a batch so one landing group settles and rebuilds once.
             .add_systems(
@@ -452,6 +452,27 @@ pub fn on_snow_hit(
             "snow: deposited {:.0} px² at ({:.0}, {:.0}), normal ({:.2}, {:.2})",
             area, contact.x, contact.y, normal.x, normal.y
         );
+    }
+}
+
+/// `SNOW=1`: a thrown ball is snow, so draw its collider with the snow fill
+/// instead of the ammunition PBR texture. Retried until the collider factory
+/// has inserted the collider.
+fn paint_snowball(
+    ball: Res<Ball>,
+    mut colliders: Query<&mut VelloCollider>,
+    mut painted: Local<Option<Entity>>,
+) {
+    let Some(entity) = ball.entity else {
+        return;
+    };
+    if *painted == Some(entity) {
+        return;
+    }
+    if let Ok(mut collider) = colliders.get_mut(entity) {
+        collider.set_brush(peniko::Brush::Solid(snow_fill()));
+        *painted = Some(entity);
+        info!("snow: ball drawn in the snow fill");
     }
 }
 
