@@ -144,6 +144,14 @@ full-map bulk contour 124 µs, full-map partial pass 18 µs, all support chunks 
 compact x100 10 µs. Full-map rebuilds are already cheap; dirty-AABB rebuilds will make
 the engine step cheaper still.
 
+**Soft-cap repack.** The cap settles the excess soft to hard and then repacks each vertical
+column from the solid outward (hard against the solid, soft above), preserving both the
+compressed sum and the visible drop. The first implementation converted soft to hard in
+place in every cell; that kept the depth integral but left each cell a thin partial sliver,
+which the visible reconstruction drew as a floating band with air gaps above the feet. The
+in-place behavior remains only in `compact` (foot pressure), which the engine does not call
+yet.
+
 **Sub-cell finding and fix.** The first cut contoured the raw field at iso 0.5: an
 interface cell with `total < 0.5` had no contour, and a compacted cell at the 0.3
 residual (`total ≈ 0.37`) vanished, so a shallow footprint lost its centre

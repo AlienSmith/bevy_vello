@@ -225,8 +225,10 @@ impl Snow {
     }
 
     /// Settle soft snow deeper than [`SOFT_CAP_DEPTH`] along each vertical
-    /// column above a solid cell. The excess becomes hard at 10:1, nearest the
-    /// solid first, leaving the top `SOFT_CAP_DEPTH` px soft.
+    /// column above a solid cell. The excess becomes hard at 10:1, and the
+    /// column is **repacked from the solid outward** (hard against the solid,
+    /// soft above), so the visible snow stays contiguous; the top
+    /// `SOFT_CAP_DEPTH` px remain soft.
     ///
     /// Prototype: vertical columns (the QA terrain is a height field). The
     /// engine step generalises this to the normal rays used by support.
@@ -257,6 +259,10 @@ impl Snow {
                     run.push(y);
                     y -= 1;
                 }
+                let hard_depth: f32 = run
+                    .iter()
+                    .map(|&sy| self.grid.get(ix, sy).hard * cell)
+                    .sum();
                 let soft_depth: f32 = run
                     .iter()
                     .map(|&sy| self.grid.get(ix, sy).soft * cell)
@@ -264,22 +270,28 @@ impl Snow {
                 if soft_depth <= SOFT_CAP_DEPTH + 1e-3 {
                     continue;
                 }
-                let mut excess = soft_depth - SOFT_CAP_DEPTH;
+                // Settle the excess to hard, then **repack the column from the
+                // solid outward**: hard against the solid, soft above. Converting
+                // each cell in place leaves hard and soft each partial in every
+                // cell, and the visible reconstruction then has air gaps between
+                // the hard slivers. Repacking keeps the visible column
+                // contiguous and keeps the compressed sum the same.
+                let excess = soft_depth - SOFT_CAP_DEPTH;
+                let mut rem_hard = hard_depth + excess / COMPRESS;
+                let mut rem_soft = SOFT_CAP_DEPTH;
                 for &sy in &run {
-                    if excess <= 1e-4 {
-                        break;
+                    let h = rem_hard.min(cell);
+                    rem_hard -= h;
+                    let s = rem_soft.min(cell - h);
+                    rem_soft -= s;
+                    let packed = Cell::new(s / cell, h / cell);
+                    let old = self.grid.get(ix, sy);
+                    if (old.soft - packed.soft).abs() > 1e-6
+                        || (old.hard - packed.hard).abs() > 1e-6
+                    {
+                        self.grid.set(ix, sy, packed);
+                        grow(&mut dirty, cell_box(self, ix, sy));
                     }
-                    let c = self.grid.get(ix, sy);
-                    let avail = c.soft * cell;
-                    let take = excess.min(avail);
-                    if take <= 1e-6 {
-                        continue;
-                    }
-                    let ds = take / cell;
-                    self.grid
-                        .set(ix, sy, Cell::new(c.soft - ds, c.hard + ds / COMPRESS));
-                    excess -= take;
-                    grow(&mut dirty, cell_box(self, ix, sy));
                 }
             }
         }

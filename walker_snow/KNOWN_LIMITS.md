@@ -10,10 +10,12 @@ and what the next steps must add. It is the honest companion to the invariants i
 - **The soft cap is vertical.** `Snow::cap` scans columns above solid cells. On a slope it
   measures vertical thickness, not thickness along the surface normal; on wall snow it does
   nothing. The plan wants the same normal-ray march the support uses.
-- **Compaction converts in place.** It removes soft and adds hard in the pressed cell
-  instead of moving the hard to the nearest solid cell. This preserves the compressed height
-  (the support invariant) but leaves hard snow where it was pressed; digging hits different
-  material than the plan's physical ordering.
+- **Foot compaction converts in place.** `Snow::compact` removes soft and adds hard in the
+  pressed cell instead of moving the hard to the nearest solid cell. This preserves the
+  compressed height (the support invariant) but leaves hard snow where it was pressed;
+  digging hits different material than the plan's physical ordering. The soft cap does
+  **not** share this limit: it repacks each vertical column (hard against the solid, soft
+  above), so its visible column stays contiguous.
 - **Compaction uses a contact disk, not a load ray.** `Snow::compact` affects every
   non-solid cell within `width / 2` of `contact + normal * cell / 2`; it does not walk the
   cells along the load ray. The rate and residual are per cell.

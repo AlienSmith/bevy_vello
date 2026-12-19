@@ -124,6 +124,34 @@ fn the_soft_cap_preserves_the_compressed_depth() {
 }
 
 #[test]
+fn the_soft_cap_repacks_the_column_contiguously() {
+    let mut snow = flat();
+    // Six full soft cells above the solid: 60 px soft -> 6 px compressed.
+    for iy in 5..=10 {
+        snow.set_cell(20, iy, Cell::new(1.0, 0.0));
+    }
+    let contact = Vec2::new(5.0, SURFACE);
+    let before = snow.march(contact, Vec2::NEG_Y);
+    snow.cap();
+    let after = snow.march(contact, Vec2::NEG_Y);
+    assert!((after.compressed - before.compressed).abs() < 1e-3);
+    assert!(
+        (after.visible - 20.4).abs() < 1e-3,
+        "visible {}",
+        after.visible
+    );
+
+    // From the solid upward: two full cells, then the 0.4 px soft top; no air
+    // gap between them (the old in-place conversion left slivers everywhere).
+    assert!((snow.get_cell(20, 10).total() - 1.0).abs() < 1e-4);
+    assert!((snow.get_cell(20, 9).total() - 1.0).abs() < 1e-4);
+    assert!((snow.get_cell(20, 8).total() - 0.04).abs() < 1e-4);
+    for iy in 5..=7 {
+        assert!(snow.get_cell(20, iy).is_empty(), "cell {iy} not empty");
+    }
+}
+
+#[test]
 fn dig_removes_the_brush_volume_or_all_that_exists() {
     let mut snow = flat();
     snow.deposit(base(0.0), Vec2::NEG_Y, 700.0);
