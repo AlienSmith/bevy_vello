@@ -39,7 +39,9 @@ and what the next steps must add. It is the honest companion to the invariants i
   in plan step 8.
 - **Wall snow is visual only.** Only `floor_like` outline samples get support chunks.
   Projectiles stop on the base wall, not on the visible snow (the accepted cheat), and wall
-  snow cannot be stood on.
+  snow cannot be stood on. The QA view does draw it: a wall's face is a non-floor outline
+  run, lifted along the face normal by `Snow::visible_depth` (the vertical column depth is
+  zero there because the snow sits beside the solid).
 
 ## Visible shape
 
@@ -119,9 +121,13 @@ and what the next steps must add. It is the honest companion to the invariants i
   terrain instead. The walker's feet are visually covered when it is inside a mound.
 - **Support is a surface, not snow physics.** The walker stands on the compressed top but
   gets no friction, slowdown or gait change; soft snow above it is only visual (step 8).
-- **One deposit per ball, no splash replacement.** The first hard hit deposits; a ball that
-  bounces again does not. The splash's wall paint buffer is still used and is not replaced
-  by real snow.
+- **A thrown ball becomes snow in one of two ways.** Without `BALL_BURST`, the first hard
+  hit deposits the ball's area once; a ball that bounces again does not. With
+  `BALL_BURST=1` the hit splits the ball: the fracture pieces deposit their share on their
+  first contact with a static surface and the splash bits deposit when they stick, sharing
+  the ball's area (`BURST_SNOW_SPLAT`, default 0.25, goes to the bits; the pieces are scaled
+  by the rest). The splash's persistent paint buffer is only used when `SNOW` is off.
+  Airborne bits that die before landing lose their share; the burst does not recover it.
 - **Dig is the mocap pick; collapse and pieces are not built.** With `SNOW=1`, while the
   walker is in `LocoMode::Mocap` the acting hand (right by default; `SNOW_DIG_HAND=left`
   switches it) digs one brush at the hand particle when it enters the drawn snow
@@ -132,6 +138,9 @@ and what the next steps must add. It is the honest companion to the invariants i
   The QA view draws only the snow shape over the terrain; terrain and support colliders
   are excluded from the collider debug pass, and the support surface is a red debug line
   (`SNOW_DEBUG=0` hides it).
-- **Pieces are not absorbed at rest.** Step 7.
+- **Pieces are absorbed on first contact, not at rest.** With `SNOW=1` a fracture piece is
+  removed and deposited on its first static contact (the chosen QA behavior); it does not
+  slide and settle first. A piece that never touches anything stays a collider. Dig pieces
+  (step 6) are still to come, and the plan's at-rest absorption remains the alternative.
 - **No snow physics beyond the future support surface.** No friction, slowdown or gait
   change (step 4/8).

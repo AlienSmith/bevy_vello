@@ -55,9 +55,10 @@ cargo test -p walker_snow --release -- --ignored --nocapture
 
 ## Status
 
-Step 1 of the plan is complete, and the engine slice (steps 3-6, partial) is in
-`walker_qa` under `SNOW=1`: the visual layer, ball-hit deposits, closed support collider
-bands the walker stands on, a uniform `SNOW_LAYER` it can walk across, foot-contact
-compaction that leaves footprints without moving the support, and a hand dig during the
-mocap squash-and-pick (direct removal; no collapse or pieces yet). What is
+Step 1 of the plan is complete, and the engine slice (steps 3-7, partial) is in
+`walker_qa` under `SNOW=1`: the visual layer, ball-hit deposits (a ball burst's pieces and
+splash bits deposit on landing, sharing the ball's area), closed support collider bands the
+walker stands on, a uniform `SNOW_LAYER` it can walk across, foot-contact compaction that
+leaves footprints without moving the support, and a hand dig during the mocap
+squash-and-pick (direct removal; no collapse or dig pieces yet). What is
 deliberately approximate and what is not built yet is in [`KNOWN_LIMITS.md`](KNOWN_LIMITS.md).

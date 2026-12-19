@@ -7,11 +7,19 @@
 //! and each piece is spawned as a new free soft-body collider that starts with the velocity
 //! the ball was actually moving at there, plus a splash along the surface.
 //!
-//! Chunks (the big pieces) are colliders. The small crumbs are colliders too for now
-//! (`BURST_CRUMBS=skip` leaves them out): the plan is to make them particles.
+//! Chunks (the big pieces) are colliders. The small crumbs are splash bits (one bit per
+//! quarter crumb, `BURST_CRUMBS=collide` keeps them as colliders).
+//!
+//! With `SNOW=1` the burst is also where a thrown ball *becomes* snow: the fracture pieces
+//! and the splash bits carry the ball's own area, split by `BURST_SNOW_SPLAT` (default
+//! 0.25) between the bits that meet the surface and the pieces. A piece deposits its share
+//! on its **first contact with a static surface** and is removed; a bit deposits when it
+//! sticks instead of painting the wall. Nothing is counted twice: the whole-ball deposit in
+//! `snow::on_snow_hit` is skipped when the hit is hard enough to split.
 //!
 //! Pieces share the character's collision group, so they do not collide with each other
-//! (nothing to jitter where the cuts touch) and only meet the terrain.
+//! (nothing to jitter where the cuts touch) and only meet the terrain, the wall and the
+//! snow support.
 
 use bevy::math::DVec2;
 use bevy::prelude::*;
@@ -32,9 +40,10 @@ use walker_fracture::{flatten, piece_velocity, plan, Params, Piece, Rng, Seg};
 
 use crate::ball::{Ball, Phase};
 use crate::env::{env_f32, env_flag};
+use crate::snow::{SnowDeposit, SnowLayer, SnowDeposits};
 
 /// Below this impact speed the hit is only a bounce (px/s).
-const MIN_SPLIT_SPEED: f32 = 350.0;
+pub(crate) const MIN_SPLIT_SPEED: f32 = 350.0;
 /// The ball's total inverse mass (`SoftBodyInitConfig::default().total_inv_mass`); a piece gets
 /// this scaled by its share of the area, so the pieces add up to the ball.
 const BALL_INV_MASS: f32 = 5.0;
@@ -61,6 +70,9 @@ pub struct Burst {
     watch_ticks: u32,
     /// Spawned pieces, for the outline recording.
     pieces: Vec<Entity>,
+    /// Snow area each piece still owes the layer, by entity. It is removed on
+    /// the piece's first surface contact, which also consumes the piece.
+    piece_area: std::collections::HashMap<Entity, f32>,
     started: bool,
 }
 
@@ -138,6 +150,7 @@ pub fn burst_ball(
     world: Res<VelloConstraintWorld>,
     images: Res<VelloImageAssetManager>,
     image_assets: Res<Assets<VelloImageAsset>>,
+    snow_deposits: Option<Res<SnowDeposits>>,
 ) {
     let Some(hit) = burst.pending.take() else { return };
     let Some(entity) = ball.entity else { return };
@@ -188,6 +201,15 @@ pub fn burst_ball(
     // Snow does not bounce off a wall: most of the momentum goes into the surface and along it.
     let keep_tangent = env_f32("BURST_KEEP_T").unwrap_or(0.4) as f64;
     let restitution = env_f32("BURST_E").unwrap_or(0.15) as f64;
+
+    // Conserving budget: the pieces and the splash bits together carry the
+    // ball's own area. The splash gets `BURST_SNOW_SPLAT` of it (the snow that
+    // meets the surface); the fracture pieces carry the rest, scaled by their
+    // plan area. A bit that dies in the air loses its share, as it should.
+    let snow_on = crate::snow::enabled();
+    let area_total = result.shape_area.max(1e-3);
+    let splat_frac = env_f32("BURST_SNOW_SPLAT").unwrap_or(0.25).clamp(0.0, 0.95);
+    let piece_scale = 1.0 - splat_frac;
 
     let mut spawned = 0;
     let all = result.chunks.iter().map(|p| (p, true)).chain(result.crumbs.iter().map(|p| (p, false)));
@@ -240,6 +262,12 @@ pub fn burst_ball(
             VELLO_COLLISION_COOL_DOWN_TIME,
         );
         let e = commands.spawn((VelloSceneBundle::default(), collider)).id();
+        if snow_on {
+            // Its first contact with a static surface will deposit this area
+            // and remove the collider (see `on_piece_hit`).
+            burst.piece_area.insert(e, piece.area * piece_scale);
+            commands.entity(e).observe(on_piece_hit);
+        }
         burst.pieces.push(e);
         burst.watch.push(Watch {
             entity: e,
@@ -286,7 +314,39 @@ pub fn burst_ball(
         let wall = crate::maps::wall_from_env().map(|(x, h)| (x, -(crate::maps::FOOT_SURFACE_Y - h), -crate::maps::FOOT_SURFACE_Y));
         let surfaces = crate::splash::Surfaces { floor_y: -crate::maps::FOOT_SURFACE_Y, wall };
         info!("burst: {} snow bits", spawns.len());
-        crate::splash::spawn_splash(&mut commands, spawns, surfaces, 800);
+
+        // One area per bit, in emission order: smear and spray share the
+        // splash part of the budget; each crumb bit carries a quarter of its
+        // crumb's scaled area (the crumbs are bits, not colliders).
+        let mut bit_areas = vec![0.0f32; spawns.len()];
+        if snow_on {
+            let splat_bits = (n_splat + 18).min(bit_areas.len());
+            let each = area_total * splat_frac / splat_bits.max(1) as f32;
+            for area in bit_areas.iter_mut().take(splat_bits) {
+                *area = each;
+            }
+            if skip_crumbs {
+                let mut i = splat_bits;
+                for c in &result.crumbs {
+                    for _ in 0..4 {
+                        if let Some(area) = bit_areas.get_mut(i) {
+                            *area = c.area * piece_scale / 4.0;
+                        }
+                        i += 1;
+                    }
+                }
+            }
+        }
+        let deposit_sink = if snow_on {
+            snow_deposits.as_ref().map(|queue| (**queue).clone())
+        } else {
+            None
+        };
+        info!(
+            "burst: snow budget {area_total:.0} px²: splash {:.0}%, pieces x{piece_scale:.2}",
+            splat_frac * 100.0
+        );
+        crate::splash::spawn_splash(&mut commands, spawns, bit_areas, surfaces, 800, deposit_sink);
     }
     commands.entity(entity).despawn();
     ball.phase = Phase::Burst;
@@ -298,6 +358,48 @@ pub fn burst_ball(
         contact.y,
         result.chunks.len(),
         result.crumbs.len()
+    );
+}
+
+/// Observer on a fracture piece: its first contact with a static surface turns
+/// the snow it carries into a deposit and removes the collider. Pieces share
+/// the character's collision group, so the contacts they see are the terrain,
+/// the wall and the snow support (all static).
+pub fn on_piece_hit(
+    trigger: Trigger<VelloCollisionTrigger>,
+    mut burst: ResMut<Burst>,
+    mut commands: Commands,
+    layer: Option<ResMut<SnowLayer>>,
+) {
+    let Some(mut layer) = layer else {
+        return;
+    };
+    let ev = trigger.event();
+    if ev.other_inv_mass > 0.0 {
+        return; // not a static surface
+    }
+    let Some(area) = burst.piece_area.remove(&ev.entity_self) else {
+        return;
+    };
+    // Bevy (y up) -> physics (y down). `normal_self` is the collision normal of
+    // this body, pointing away from the surface into the air.
+    let contact = Vec2::new(ev.collision_point.x, -ev.collision_point.y);
+    let normal = Vec2::new(ev.normal_self.x, -ev.normal_self.y)
+        .try_normalize()
+        .unwrap_or(Vec2::NEG_Y);
+    let placed = layer.land(SnowDeposit {
+        pos: contact,
+        normal,
+        area,
+    });
+    burst.pieces.retain(|e| *e != ev.entity_self);
+    commands.entity(ev.entity_self).despawn();
+    info!(
+        "snow: piece deposited {:.0} px² at ({:.0}, {:.0}){}",
+        area,
+        contact.x,
+        contact.y,
+        if placed { "" } else { " (no room)" }
     );
 }
 

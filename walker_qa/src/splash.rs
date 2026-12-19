@@ -3,13 +3,17 @@
 //! times), with the surfaces it can meet in its config, because a particle has no world access.
 //!
 //! A bit flies under gravity and drag. If it reaches the floor or the wall face it sticks,
-//! flattened against the surface, and dies; the dying bit is copied into the group's
-//! persistent buffer, which is what keeps the splat on the wall (or the pile on the floor)
-//! drawn after the particle itself is gone. Capacity bounds how many splats are kept: the
-//! oldest are overwritten.
+//! flattened against the surface, and dies. With snow enabled the dying bit is queued as a
+//! [`SnowDeposit`] and the layer draws it; otherwise it is copied into the group's persistent
+//! buffer, which keeps the splat on the wall (or the pile on the floor) drawn after the
+//! particle itself is gone. Capacity bounds how many splats are kept: the oldest are
+//! overwritten.
 //!
 //! Positions are in Bevy space (y up) like the other particle effects; the instance affine
-//! flips y for vello.
+//! flips y for vello. The deposit queue and the per-spawn areas use physics space (y down).
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 
 use bevy::prelude::*;
 use bevy_vello::{
@@ -18,6 +22,8 @@ use bevy_vello::{
     vello::{kurbo, peniko},
 };
 use rand::Rng;
+
+use crate::snow::{SnowDeposit, SnowDeposits};
 
 /// Where a bit can stick (Bevy y-up).
 #[derive(Clone, Copy, Debug)]
@@ -32,6 +38,12 @@ pub struct SnowConfig {
     pub gravity: Vec2,
     pub drag: f32,
     pub surfaces: Surfaces,
+    /// When present, a stuck bit becomes a deposit in the layer instead of
+    /// permanent paint.
+    pub deposits: Option<SnowDeposits>,
+    /// Snow area each spawn carries, consumed in emission order (one `emit`
+    /// then one `spawn` per bit, so the queues stay aligned).
+    pub areas: Option<Arc<Mutex<VecDeque<f32>>>>,
 }
 
 #[derive(Clone)]
@@ -42,6 +54,8 @@ pub struct SnowBit {
     lifetime: f32,
     size: f32,
     rot: f32,
+    /// Visible snow area this bit adds to the layer when it sticks.
+    snow_area: f32,
     /// `Some(surface normal)` once stuck.
     stuck: Option<Vec2>,
 }
@@ -54,7 +68,12 @@ fn hash01(a: f32, b: f32) -> f32 {
 impl Particle for SnowBit {
     type Config = SnowConfig;
 
-    fn spawn(p: SpawnParams, _c: &SnowConfig) -> Self {
+    fn spawn(p: SpawnParams, c: &SnowConfig) -> Self {
+        let snow_area = c
+            .areas
+            .as_ref()
+            .and_then(|areas| areas.lock().ok()?.pop_front())
+            .unwrap_or(0.0);
         Self {
             pos: p.position,
             vel: p.velocity,
@@ -63,6 +82,7 @@ impl Particle for SnowBit {
             // Size and spin come from the spawn values: a spawn has no other free field.
             size: 0.6 + 1.2 * hash01(p.position.x, p.velocity.y),
             rot: std::f32::consts::TAU * hash01(p.velocity.x, p.position.y),
+            snow_area,
             stuck: None,
         }
     }
@@ -82,13 +102,13 @@ impl Particle for SnowBit {
             // the contact) while moving into it, between the top and the floor: stick on the face.
             if self.vel.x > 0.0 && self.pos.x + r >= wx && prev.x < wx + 40.0 && self.pos.y <= top && self.pos.y >= bottom {
                 self.pos.x = wx - r * 0.5;
-                self.stuck = Some(Vec2::NEG_X);
+                self.stick(Vec2::NEG_X, c);
                 return;
             }
         }
         if self.pos.y - r <= c.surfaces.floor_y && self.vel.y <= 0.0 {
             self.pos.y = c.surfaces.floor_y + r * 0.5;
-            self.stuck = Some(Vec2::Y);
+            self.stick(Vec2::Y, c);
         }
     }
 
@@ -96,9 +116,11 @@ impl Particle for SnowBit {
         self.stuck.is_none() && self.age < self.lifetime
     }
 
-    fn is_persistent(&self, _c: &SnowConfig) -> bool {
-        // A bit that ran out of time in the air just disappears; one that stuck stays.
-        self.stuck.is_some()
+    fn is_persistent(&self, c: &SnowConfig) -> bool {
+        // A bit that ran out of time in the air just disappears; one that stuck
+        // stays. With a snow layer it becomes a deposit instead (unless it
+        // carries no area, in which case it is still a splat).
+        self.stuck.is_some() && (c.deposits.is_none() || self.snow_area <= 0.0)
     }
 
     fn as_instance(&self) -> kurbo::Affine {
@@ -109,6 +131,24 @@ impl Particle for SnowBit {
             Some(n) if n.x.abs() > 0.5 => place * kurbo::Affine::scale_non_uniform(0.35 * s, 1.7 * s),
             Some(_) => place * kurbo::Affine::scale_non_uniform(1.7 * s, 0.4 * s),
             None => place * kurbo::Affine::rotate(-self.rot as f64) * kurbo::Affine::scale(s),
+        }
+    }
+}
+
+impl SnowBit {
+    /// Stick on the surface with Bevy normal `n`; queue the snow it carries for
+    /// the layer, which works in physics space (y down).
+    fn stick(&mut self, n: Vec2, c: &SnowConfig) {
+        self.stuck = Some(n);
+        if self.snow_area <= 0.0 {
+            return;
+        }
+        if let Some(deposits) = &c.deposits {
+            deposits.push(SnowDeposit {
+                pos: Vec2::new(self.pos.x, -self.pos.y),
+                normal: Vec2::new(n.x, -n.y),
+                area: self.snow_area,
+            });
         }
     }
 }
@@ -162,11 +202,27 @@ pub fn bit_scene() -> VelloScene {
     scene
 }
 
-pub fn spawn_splash(commands: &mut Commands, spawns: Vec<SpawnParams>, surfaces: Surfaces, persistent: usize) {
+/// Spawn the splash. `areas` runs parallel to `spawns`: the snow area each bit
+/// carries into the layer when it sticks. With `deposits` set, stuck bits become
+/// snow instead of permanent paint.
+pub fn spawn_splash(
+    commands: &mut Commands,
+    spawns: Vec<SpawnParams>,
+    areas: Vec<f32>,
+    surfaces: Surfaces,
+    persistent: usize,
+    deposits: Option<SnowDeposits>,
+) {
+    debug_assert_eq!(spawns.len(), areas.len(), "one area per splash bit");
+    let areas = if areas.is_empty() {
+        None
+    } else {
+        Some(Arc::new(Mutex::new(areas.into_iter().collect())))
+    };
     commands.spawn((
         VelloSceneBundle { scene: bit_scene(), transform: Transform::from_xyz(0.0, 0.0, 60.0), ..default() },
         SnowSplash::new(
-            SnowConfig { gravity: Vec2::new(0.0, -980.0), drag: 1.2, surfaces },
+            SnowConfig { gravity: Vec2::new(0.0, -980.0), drag: 1.2, surfaces, deposits, areas },
             SplashEmitterConfig { spawns },
             persistent,
         ),

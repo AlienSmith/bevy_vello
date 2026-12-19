@@ -113,8 +113,10 @@ the new chunks.
    dirty-region rebuild.
 2. Tests (invariants below).
 3. Visual layer in `walker_qa`, filled by ball hits (replaces the splash's wall persistent
-   buffer for the paint). *Started: flat/FBM maps, ball-hit deposit, one scene above the
-   character; splash replacement and dirty rebuilds pending.*
+   buffer for the paint). *Started: flat/FBM/slope-stairs maps, ball-hit deposit, one scene
+   above the character; with `BALL_BURST=1` the stuck splash bits deposit into the layer
+   instead of painting, so the persistent paint buffer is bypassed when `SNOW` is on. Dirty
+   rebuilds still pending.*
 4. Support colliders in chunks; the walker standing and walking on a snow bump; hip and foot
    traces at 6, 15 and 30 px. *Started: closed static bands per usable chunk, rebuilt whole;
    a uniform ~6 px compressed layer is walked across cleanly; the 15/30 px layers and
@@ -131,7 +133,11 @@ the new chunks.
    collider debug pass suppressed; the only snow debug mark is a red support line
    (`SNOW_DEBUG=0` hides it). Collapse, `walker_fracture` pieces and an event-driven clip
    marker pending.*
-7. Pieces at rest absorbed back into the layer (snow conserved).
+7. Pieces at rest absorbed back into the layer (snow conserved). *Started: with `SNOW=1`
+   the ball burst's fracture pieces deposit on their **first static contact** and the splash
+   bits deposit when they stick, together carrying the ball's area (split by
+   `BURST_SNOW_SPLAT`); the QA chose first-contact over at-rest for pieces. Dig pieces and
+   at-rest absorption are still open.*
 8. Later: caves (several solid intervals per column), snow friction, corner stitching.
 
 If step 1 shows the contour is ragged against curved terrain at 5 px, the fallback is a column
@@ -190,7 +196,9 @@ riser, so the corners are rounded without turning the step into a ramp.
 The fill covers the whole outline, so the snow steps continuously down/up the stairs. When
 either side of a riser is bare the span stays on the ground (no false bridge). Closed
 outlines, such as the `WALL_X` rectangle, keep the per-run path because their top is not a
-single-valued profile of x.
+single-valued profile of x. Their non-floor runs are drawn too: a wall face is lifted along
+its own normal by `Snow::visible_depth`, so a lump deposited on the wall is visible (the
+vertical column depth there is zero — the snow sits beside the solid, not above it).
 
 **Sub-cell finding and fix.** The first cut contoured the raw field at iso 0.5: an
 interface cell with `total < 0.5` had no contour, and a compacted cell at the 0.3
@@ -201,10 +209,12 @@ area-exact polygon. The visible shape is the union of the two; the bulk stays sm
 the fringe is piecewise linear per cell. The tests check that a uniform sub-half layer is
 rebuilt cell-by-cell and that a compacted cell's polygon carries its whole area.
 
-**Engine slice (plan steps 3-5, partial).** `walker_qa` with `SNOW=1` builds the layer
+**Engine slice (plan steps 3-7, partial).** `walker_qa` with `SNOW=1` builds the layer
 over the flat, FBM or slope-stairs map, adds `WALL_X`, draws the visible snow in one `z = 105` scene
 above the character, spawns a closed static support band per usable chunk,
-deposits a ball's area once per ball on its first hit after release, and presses the
+deposits a ball's area at its first hit after release (or, with `BALL_BURST=1`, deposits
+the fracture pieces on their first static contact and the splash bits where they stick,
+sharing the ball's area), and presses the
 layer under each foot from the collision batch. Test mounds at
 x = ±300 show the layer; a 4000 px² mound at the v10 feet (x ≈ 190) makes the walker stand
 on the compressed support — measured feet rise from ~311.5 to 308.5 and hip from ~209 to
@@ -212,8 +222,8 @@ on the compressed support — measured feet rise from ~311.5 to 308.5 and hip fr
 ~20 px visible) is walked across at the commanded speed with grounded 0.96 (feet ≈303,
 hip ≈200). Foot compaction rebuilds only the visible shape (the support is invariant);
 the colliders still rebuild whole for a deposit. Still open: judging the footprints on
-the deeper 15/30 px layers and on discrete mounds, other maps, replacing the splash's
-wall paint, and dirty-region rebuilds.
+the deeper 15/30 px layers and on discrete mounds, other maps, dig pieces/collapse, and
+dirty-region rebuilds.
 
 The full list of approximations and missing integration is in
 [`walker_snow/KNOWN_LIMITS.md`](../walker_snow/KNOWN_LIMITS.md). Prototype simplifications

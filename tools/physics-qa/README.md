@@ -209,6 +209,12 @@ python3 tools/splash/rings.py --wall 700
 - The burst needs an impact >= 350 px/s (`MIN_SPLIT_SPEED` in `burst.rs`); this throw
   arrives at ~1000 px/s. Move the wall much further out and the ball lands short;
   closer or lower still bursts, since the hit only gets harder.
+- Add `SNOW=1` to make the burst *become* the layer: a fracture piece deposits on its
+  first contact with a static surface and is removed, and a splash bit deposits where it
+  sticks instead of painting. Together they carry the ball's area, split by
+  `BURST_SNOW_SPLAT` (default 0.25 to the bits; the pieces are scaled by the rest). The
+  wall lump is drawn on the face, so it is visible. `grep -E "snow: piece|snow: splash"`
+  in the log shows the landings and the conserved total.
 
 Outputs, at fixed paths (not tag-prefixed): `tmp/walker_qa/ball.csv` (the flight, same
 format as above), `burst_rings.csv` and `burst_bits.csv` (the snow). The harness adds
@@ -238,7 +244,9 @@ tools/physics-qa/run_walker_qa.sh snow $COMMON \
   it; soft snow above it is only visual.
 - With `BALL=1`, the thrown ball deposits its area once at its first hard hit after the
   release; the log shows `snow: deposited <area> px² at (x, y), normal (nx, ny)` (physics
-  coordinates, y-down).
+  coordinates, y-down). With `BALL_BURST=1` the whole-ball deposit is skipped (it would
+  count the snow twice): the pieces and stuck splash bits carry the area instead and log
+  `snow: piece deposited ...` / `snow: splash deposited ... in N bits`.
 - The whole scene and all support colliders are rebuilt on each deposit. Still open: other
   maps, splash replacement, dirty chunk updates, dig/absorb, and deeper support tests. See
   [`walker_snow/KNOWN_LIMITS.md`](../../walker_snow/KNOWN_LIMITS.md).

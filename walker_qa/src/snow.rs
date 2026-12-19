@@ -7,7 +7,9 @@
 //! show the layer; the one at the v10 spawn pose makes the walker stand on it. A thrown ball deposits its area at the first hard hit after the release, a
 //! foot presses the snow it stands in (footprint compaction), and the mocap
 //! squash-and-pick digs a handful at the hand (direct removal; collapse and
-//! pieces are later steps).
+//! pieces are later steps). With `BALL_BURST=1` the ball's area is instead
+//! carried by the fracture pieces and the splash bits, which deposit when they
+//! land (`burst::on_piece_hit` and the [`SnowDeposits`] queue).
 //!
 //! `SNOW_LAYER=<px>` replaces the test mounds with a uniform soft layer of that
 //! thickness over the whole map (settled by `cap`, so 60 px of soft becomes
@@ -119,6 +121,69 @@ pub fn enabled() -> bool {
     crate::env::env_flag("SNOW")
 }
 
+/// One landing of snow, in physics coordinates (y down): where it met the
+/// surface, the surface normal into the air, and the visible area it carries.
+#[derive(Clone, Copy, Debug)]
+pub struct SnowDeposit {
+    pub pos: Vec2,
+    pub normal: Vec2,
+    pub area: f32,
+}
+
+/// Where the splash effect (which has no world access) queues the bits that
+/// stick. [`apply_snow_deposits`] drains it once per fixed tick, so a whole
+/// landing group costs one `cap` and one scene/support rebuild, not one each.
+#[derive(Resource, Clone, Default)]
+pub struct SnowDeposits(std::sync::Arc<std::sync::Mutex<Vec<SnowDeposit>>>);
+
+impl SnowDeposits {
+    pub fn push(&self, deposit: SnowDeposit) {
+        if let Ok(mut queue) = self.0.lock() {
+            queue.push(deposit);
+        }
+    }
+
+    fn take(&self) -> Vec<SnowDeposit> {
+        self.0
+            .lock()
+            .map(|mut queue| std::mem::take(&mut *queue))
+            .unwrap_or_default()
+    }
+}
+
+impl SnowLayer {
+    /// Place one landing in the grid. The caller settles with [`Self::settle`]
+    /// after a batch; a single piece can settle immediately.
+    fn place(&mut self, deposit: SnowDeposit) -> bool {
+        if self
+            .snow
+            .deposit(deposit.pos, deposit.normal, deposit.area)
+            .is_some()
+        {
+            self.visual_dirty = true;
+            self.support_dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Apply the soft cap after a batch of landings.
+    fn settle(&mut self) {
+        self.snow.cap();
+    }
+
+    /// Land a single piece and settle it at once (chunks are few, so this is
+    /// cheaper than the batching the splash needs).
+    pub(crate) fn land(&mut self, deposit: SnowDeposit) -> bool {
+        let placed = self.place(deposit);
+        if placed {
+            self.settle();
+        }
+        placed
+    }
+}
+
 #[derive(Resource)]
 pub struct SnowLayer {
     snow: Snow,
@@ -171,6 +236,12 @@ impl Plugin for SnowPlugin {
             return;
         }
         app.add_systems(Update, rebuild_view)
+            // Landed splash bits are queued by the particle update; drain them
+            // in a batch so one landing group settles and rebuilds once.
+            .add_systems(
+                FixedUpdate,
+                apply_snow_deposits.before(compact_feet),
+            )
             // Read last tick's collision batch before `run_gpu_collision`
             // clears it, the same detect→respond lag the walking observer uses.
             .add_systems(FixedUpdate, compact_feet.before(run_gpu_collision))
@@ -254,6 +325,7 @@ pub fn setup_snow(mut commands: Commands, map: Res<crate::maps::Map>) {
 
     let visible = snow.total_area();
     let chunks = snow.support_chunks().iter().filter(|c| c.usable()).count();
+    commands.insert_resource(SnowDeposits::default());
     commands.insert_resource(SnowLayer {
         snow,
         visual_dirty: true,
@@ -352,6 +424,12 @@ pub fn on_snow_hit(
     if ball.vel.length() < MIN_HIT_SPEED {
         return;
     }
+    // With the burst on, the hit is split into pieces and splash bits that
+    // carry the ball's own area; depositing the whole ball here as well would
+    // count the snow twice.
+    if crate::burst::enabled() && ev.self_velocity.length() >= crate::burst::MIN_SPLIT_SPEED {
+        return;
+    }
     if layer.last_ball == ball.entity {
         return;
     }
@@ -374,6 +452,34 @@ pub fn on_snow_hit(
             "snow: deposited {:.0} px² at ({:.0}, {:.0}), normal ({:.2}, {:.2})",
             area, contact.x, contact.y, normal.x, normal.y
         );
+    }
+}
+
+/// Drain the bits the splash queued this tick, place them, then cap and mark
+/// the scene/support once. A burst drops tens of bits on the same few frames;
+/// settling each one separately would rebuild the whole layer each time.
+fn apply_snow_deposits(
+    mut layer: Option<ResMut<SnowLayer>>,
+    queue: Option<Res<SnowDeposits>>,
+) {
+    let (Some(layer), Some(queue)) = (layer.as_mut(), queue) else {
+        return;
+    };
+    let batch = queue.take();
+    if batch.is_empty() {
+        return;
+    }
+    let mut placed = 0.0;
+    let mut placed_bits = 0;
+    for deposit in batch {
+        if layer.place(deposit) {
+            placed += deposit.area;
+            placed_bits += 1;
+        }
+    }
+    if placed_bits > 0 {
+        layer.settle();
+        info!("snow: splash deposited {placed:.0} px² in {placed_bits} bits");
     }
 }
 
@@ -895,8 +1001,8 @@ fn add_outline_band(
     body.close_path();
 }
 
-/// Fallback for closed outlines: one band per floor-like run (and per snow span
-/// inside it). Used for the `WALL_X` rectangle, whose top is not a
+/// Fallback for closed outlines: one band per run (floor-like or a face), and
+/// per snow span inside it. Used for the `WALL_X` rectangle, whose top is not a
 /// single-valued profile of x.
 fn add_run_bands(
     body: &mut kurbo::BezPath,
@@ -905,19 +1011,28 @@ fn add_run_bands(
 ) {
     let mut i = 0;
     while i < samples.len() {
-        if !samples[i].floor_like {
-            i += 1;
-            continue;
-        }
+        let floor = samples[i].floor_like;
         let start = i;
-        while i + 1 < samples.len() && samples[i + 1].floor_like {
+        while i + 1 < samples.len() && samples[i + 1].floor_like == floor {
             i += 1;
         }
         let run = &samples[start..=i];
-        let depths: Vec<f32> = run.iter().map(|s| snow.column_depth(s.p)).collect();
-        // Prints and digs change the depth cell by cell, so split on bare
-        // samples and keep one on each side. The smoothed top then lands on the
-        // bare ground at a dug lip instead of ending in mid-air.
+        // A floor run lifts by the column area (independent of where the cell
+        // rows fall). A face run lifts along its own normal: wall snow sits
+        // beside the solid, not above it, so its vertical column depth is zero.
+        let depths: Vec<f32> = run
+            .iter()
+            .map(|s| {
+                if floor {
+                    snow.column_depth(s.p)
+                } else {
+                    snow.visible_depth(s.p, s.n)
+                }
+            })
+            .collect();
+        // Prints, digs and wall lumps change the depth cell by cell, so split
+        // on bare samples and keep one on each side. The smoothed top then
+        // lands on the bare surface at a lip instead of ending in mid-air.
         for (lo, hi) in snow_spans(&depths) {
             let lo = lo.saturating_sub(1);
             let hi = (hi + 1).min(run.len() - 1);
@@ -1089,6 +1204,52 @@ mod tests {
             }
         }
         assert!(faces > 4, "found the terrain's and the snow's faces: {faces}");
+    }
+
+    #[test]
+    fn wall_snow_is_drawn_beside_the_face() {
+        use bevy_vello::vello::kurbo;
+        let mut terrain = walker_snow::Terrain::heightfield(
+            walker_snow::Bounds::new(Vec2::new(-100.0, 0.0), Vec2::new(100.0, 120.0)),
+            walker_snow::DEFAULT_CELL,
+            super::OUTLINE_STEP,
+            |_| 100.0,
+        );
+        terrain.add_rect(
+            walker_snow::Bounds::new(Vec2::new(0.0, 0.0), Vec2::new(40.0, 100.0)),
+            super::OUTLINE_STEP,
+        );
+        let mut snow = walker_snow::Snow::new(terrain);
+        snow.deposit(Vec2::new(0.0, 50.0), Vec2::new(-1.0, 0.0), 300.0);
+        snow.cap();
+        let wall = snow.terrain().outlines().last().unwrap();
+
+        // The snow sits beside the face, so the vertical column depth there is
+        // zero and the face's own normal ray is what sees it.
+        let face = wall
+            .iter()
+            .find(|s| s.p.x.abs() < 1e-3 && (s.p.y - 50.0).abs() < 5.0)
+            .expect("a left-face sample near the deposit");
+        assert!(!face.floor_like, "the face is not floor-like");
+        assert_eq!(snow.column_depth(face.p), 0.0, "no snow above the face");
+        let depth = snow.visible_depth(face.p, face.n);
+        assert!(depth > 0.5, "the face has snow beside it: {depth}");
+
+        let mut body = kurbo::BezPath::new();
+        super::add_run_bands(&mut body, &snow, wall);
+        let mut drawn = false;
+        for el in body.elements() {
+            let p = match el {
+                kurbo::PathEl::MoveTo(p)
+                | kurbo::PathEl::LineTo(p)
+                | kurbo::PathEl::QuadTo(_, p) => p,
+                _ => continue,
+            };
+            if p.x < -0.5 {
+                drawn = true;
+            }
+        }
+        assert!(drawn, "the wall lump is drawn beside the face");
     }
 
     #[test]
