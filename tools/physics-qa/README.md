@@ -167,6 +167,62 @@ of the arm. The pitch's natural release is about 1047 px/s, 9 deg below horizont
 x about 725. Misses at the floor height: target 400 (arm rotated 35 deg) +7 px, 500 +4,
 600 +5, 850 -1, 1000 (arm rotated -18 deg) -7; the ball trim needed 0.4-4 deg.
 
+### Reproducing the snowball against the wall
+
+The ball, burst and wall flags compose the snowball scene: the pitch clip throws the
+ball, a 40 px wall stands on the floor in its path, and the ball bursts and leaves snow
+where it hits. After the pitch clip and `tmp/mocap/mocap_script.json` exist (steps 1-4
+above):
+
+```bash
+COMMON="WALK_HIP_HEIGHT=88 JOINT_GUARD=1 KINEMATIC=0 WALK_FORCE_KP=2000.0 SWING_TS=0.28 SCRIPT=tmp/mocap/mocap_script.json"
+tools/physics-qa/run_walker_qa.sh snowball $COMMON \
+  MOCAP_CLIP=tmp/mocap/pitch_124_01.anim2d.json \
+  BALL=1 BALL_BURST=1 \
+  WALL_X=700 WALL_H=220 \
+  BALL_TARGET=700,160
+python3 tools/splash/rings.py --wall 700
+```
+
+- `WALL_X=700` puts the wall's left face 513 px downrange of the release (the hand
+  is at x≈187); `WALL_H=220` makes it span y 92..312 (the floor is at 312), tall
+  enough that the throw cannot clear it.
+- `BALL_TARGET=700,160` steers the throw into the wall face 152 px above the floor:
+  the arm is rotated ~17 deg through `MOCAP_THROW_ROT` and the ball trim stays under
+  its 5 deg cap. Without a target the pitch's natural release (1047 px/s, 9 deg below
+  horizontal) meets the same wall low, at y≈295, barely above the floor.
+- The burst needs an impact >= 350 px/s (`MIN_SPLIT_SPEED` in `burst.rs`); this throw
+  arrives at ~1000 px/s. Move the wall much further out and the ball lands short;
+  closer or lower still bursts, since the hit only gets harder.
+
+Outputs, at fixed paths (not tag-prefixed): `tmp/walker_qa/ball.csv` (the flight, same
+format as above), `burst_rings.csv` and `burst_bits.csv` (the snow). The harness adds
+`tmp/walker_qa/snowball.csv` and `snowball.log`. The `rings.py` line writes
+`tmp/walker_qa/burst_strip.png` — the snapshots around the hit with the wall drawn in;
+zoom with `--before S --after S --fps F --cols C`.
+
+### Snow layer in the QA scene (`SNOW=1`)
+
+The pure `walker_snow` prototype is drawn in the QA scene for the **flat and FBM** maps
+(any other map logs a warning and ignores the flag):
+
+```bash
+COMMON="WALK_HIP_HEIGHT=88 JOINT_GUARD=1 KINEMATIC=0 WALK_FORCE_KP=2000.0 SWING_TS=0.28 SCRIPT=tmp/mocap/mocap_script.json"
+tools/physics-qa/run_walker_qa.sh snow $COMMON \
+  MOCAP_CLIP=tmp/mocap/pitch_124_01.anim2d.json BALL=1 SNOW=1
+```
+
+- The layer is built over the map surface (`WALL_X` is added when set) and drawn in one
+  scene at `z = 105`, above the character root (`z = 100`) and the terrain (`z = 0`), so a
+  body inside a mound is covered by the snow.
+- Two test mounds at x = ±300 make it visible without throwing.
+- With `BALL=1`, the thrown ball deposits its area once at its first hard hit after the
+  release; the log shows `snow: deposited <area> px² at (x, y), normal (nx, ny)` (physics
+  coordinates, y-down).
+- This is visual only for now: no support colliders, so the walker does not stand on the
+  snow; no dig/absorb; the whole scene is rebuilt on each deposit. See
+  [`walker_snow/KNOWN_LIMITS.md`](../../walker_snow/KNOWN_LIMITS.md).
+
 Outputs per run, under `tmp/walker_qa/`: `<tag>.hips_feet.png` (hip and feet),
 `<tag>.upper_body.png` (waist, chest and hands in px; the mocap phase is shaded
 orange), `<tag>.body.png` (whole-body snapshots with the
