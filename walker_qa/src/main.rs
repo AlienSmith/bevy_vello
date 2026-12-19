@@ -58,6 +58,7 @@ use walker_nn::PolicyBundle;
 mod ball;
 mod burst;
 mod splash;
+mod snow;
 mod env;
 mod maps;
 
@@ -271,6 +272,9 @@ fn main() {
         // `BALL=1`: a circle held in the throwing hand until the clip's release event.
         .add_plugins(ball::BallPlugin)
         .add_plugins(splash::SplashPlugin)
+        // `SNOW=1`: the walker_snow layer over the flat/FBM map, filled by ball
+        // hits (plan step 3).
+        .add_plugins(snow::SnowPlugin)
         // Optional scripted command track: `SCRIPT=path.json` drives the state
         // machine through the JSON cells (boost/move/wait). Absent ⇒ keyboard.
         .init_resource::<ScriptSlot>()
@@ -282,7 +286,10 @@ fn main() {
         .insert_resource(SpineDriveEnabled(false))
         .init_state::<WalkerState>()
         .insert_resource(assets)
-        .add_systems(Startup, (setup_scene, apply_gravity, pause_physics).chain())
+        .add_systems(
+            Startup,
+            (setup_scene, snow::setup_snow, apply_gravity, pause_physics).chain(),
+        )
         .add_systems(
             Update,
             (

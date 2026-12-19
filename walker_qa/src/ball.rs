@@ -260,6 +260,9 @@ fn spawn_ball(
     if crate::burst::enabled() {
         commands.entity(entity).observe(crate::burst::on_ball_hit);
     }
+    if crate::snow::enabled() {
+        commands.entity(entity).observe(crate::snow::on_snow_hit);
+    }
     ball.entity = Some(entity);
     ball.character = Some(character);
     ball.phase = Phase::Spawned;

@@ -31,3 +31,5 @@ walker_mocap = { path = "../walker_mocap" }
 walker_nn = { path = "../walker_nn" }
 # Procedural terrain: the height-map source trait and the blob packer.
 walker_terrain = { path = "../walker_terrain" }
+# `SNOW=1`: the prototype snow layer drawn over the map and filled by ball hits.
+walker_snow = { path = "../walker_snow" }

@@ -66,15 +66,22 @@ and what the next steps must add. It is the honest companion to the invariants i
 
 ## Engine and integration
 
-- **No Bevy integration.** There is no walker_qa plugin, scene entity or collider. The
-  preview is standalone SVG. Plan step 3 adds the visual layer; step 4 the support
-  colliders.
-- **Character layering is not implemented.** The intended draw order is character → snow →
-  terrain (terrain covers the snow lobe inside the ground). No engine draw-order hook yet.
-- **Ball hits do not deposit.** The burst/splash path does not call `Snow::deposit`; step 3
-  wires the contact into the layer (and replaces the splash's wall paint buffer).
+- **The engine integration is a first slice.** `walker_qa` with `SNOW=1` builds the layer
+  over the **flat or FBM** map, adds `WALL_X`, draws the visible shape at `z = 105`, and
+  deposits a ball's area once per ball on its first hit after release. Other maps log a
+  warning and ignore `SNOW`. The standalone SVG preview remains the fast iteration path.
+- **The whole visual scene is rebuilt on a deposit.** No dirty chunking in the engine yet;
+  fine at this scale, but a footprint should re-encode one patch later.
+- **The snow draws over the character, not under it.** The view is above the character root
+  (z = 105). Terrain-over-snow is not used; the snow's small ground lobe is drawn over the
+  terrain instead. The walker's feet are visually covered when it is inside a mound.
+- **No support colliders in the engine.** The walker still walks through the visible snow;
+  support chunks are generated but no closed bands/colliders are spawned (plan step 4).
+- **One deposit per ball, no splash replacement.** The first hard hit deposits; a ball that
+  bounces again does not. The splash's wall paint buffer is still used and is not replaced
+  by real snow.
 - **Dig and collapse do not spawn pieces.** They clear cells and report removed area; they
   do not use `walker_fracture` or spawn falling pieces (steps 6-7).
 - **Pieces are not absorbed at rest.** Step 7.
-- **No snow physics beyond the support surface.** No friction, slowdown or gait change
-  (step 4/8).
+- **No snow physics beyond the future support surface.** No friction, slowdown or gait
+  change (step 4/8).

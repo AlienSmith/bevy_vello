@@ -112,7 +112,8 @@ the new chunks.
    dirty-region rebuild.
 2. Tests (invariants below).
 3. Visual layer in `walker_qa`, filled by ball hits (replaces the splash's wall persistent
-   buffer for the paint).
+   buffer for the paint). *Started: flat/FBM maps, ball-hit deposit, one scene above the
+   character; splash replacement and dirty rebuilds pending.*
 4. Support colliders in chunks; the walker standing and walking on a snow bump; hip and foot
    traces at 6, 15 and 30 px.
 5. Compaction from foot contact.
@@ -149,6 +150,13 @@ the bulk contour treats those cells as empty, and `partial.rs` reconstructs each
 area-exact polygon. The visible shape is the union of the two; the bulk stays smooth and
 the fringe is piecewise linear per cell. The tests check that a uniform sub-half layer is
 rebuilt cell-by-cell and that a compacted cell's polygon carries its whole area.
+
+**Engine slice (plan step 3, partial).** `walker_qa` with `SNOW=1` builds the layer over
+the flat or FBM map, adds `WALL_X`, draws the bulk + partial shape in one `z = 105` scene
+above the character, and deposits a ball's area once per ball on its first hit after
+release. Test mounds at x = ±300 make the layer visible without throwing. Still open for
+step 3: other maps, replacing the splash's wall paint, and dirty-region scene rebuilds;
+step 4 adds the support colliders.
 
 The full list of approximations and missing integration is in
 [`walker_snow/KNOWN_LIMITS.md`](../walker_snow/KNOWN_LIMITS.md). Prototype simplifications
