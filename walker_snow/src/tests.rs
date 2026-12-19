@@ -159,16 +159,19 @@ fn collapse_releases_only_snow_with_no_path_to_the_ground() {
 }
 
 #[test]
-fn the_visible_contour_is_closed_and_matches_the_snow_area() {
+fn the_visible_shape_is_closed_and_matches_the_snow_area() {
     let mut snow = flat();
     snow.deposit(base(0.0), Vec2::NEG_Y, 900.0);
     let loops = snow.contours();
+    let partials = snow.partial_cells();
     assert!(!loops.is_empty());
     let contour_area: f32 = loops.iter().map(|l| fit::closed_area(l).abs()).sum();
+    let partial_area: f32 = partials.iter().map(|p| fit::closed_area(p).abs()).sum();
     let snow_area = snow.total_area();
+    let visible = contour_area + partial_area;
     assert!(
-        (contour_area - snow_area).abs() < snow_area * 0.2,
-        "contour {contour_area} vs snow {snow_area}"
+        (visible - snow_area).abs() < snow_area * 0.2,
+        "bulk {contour_area} + partial {partial_area} vs snow {snow_area}"
     );
 
     let quads = snow.contour_quads();
@@ -178,6 +181,27 @@ fn the_visible_contour_is_closed_and_matches_the_snow_area() {
         let end = q[q.len() - 1][2];
         assert!((start - end).length() < 1e-4, "open quad loop");
     }
+}
+
+#[test]
+fn a_compacted_cell_is_kept_by_the_partial_cells() {
+    let mut snow = flat();
+    snow.set_cell(20, 10, Cell::new(1.0, 0.0));
+    let contact = Vec2::new(5.0, SURFACE);
+    snow.compact(contact, Vec2::NEG_Y, 20.0, 1.0)
+        .expect("the contact compacts");
+
+    // 0.3 soft + 0.07 hard = 0.37: below the bulk iso, so the bulk contour is
+    // empty and the polygon carries the whole cell.
+    assert!(snow.contours().is_empty());
+    let partials = snow.partial_cells();
+    assert_eq!(partials.len(), 1);
+    let area: f32 = partials.iter().map(|p| fit::closed_area(p).abs()).sum();
+    assert!(
+        (area - snow.total_area()).abs() < 1e-2,
+        "partial {area} vs snow {}",
+        snow.total_area()
+    );
 }
 
 #[test]
@@ -246,6 +270,10 @@ fn timings_on_the_noise_map() {
     let contour = t.elapsed();
 
     let t = Instant::now();
+    let partials = snow.partial_cells();
+    let partial = t.elapsed();
+
+    let t = Instant::now();
     let chunks = snow.support_chunks();
     let support = t.elapsed();
 
@@ -255,12 +283,20 @@ fn timings_on_the_noise_map() {
     }
     let compact = t.elapsed();
 
+    let t = Instant::now();
+    let partials_after = snow.partial_cells();
+    let partial_after = t.elapsed();
+
     println!(
-        "deposit x20 {deposit:?}, cap {cap:?}, contour {contour:?}, support {support:?}, \
-         compact x100 {compact:?} ({} loops, {} support chunks)",
+        "deposit x20 {deposit:?}, cap {cap:?}, contour {contour:?}, \
+         partial {partial:?}/{partial_after:?}, support {support:?}, compact x100 {compact:?} \
+         ({} loops, {}/{} partial cells, {} support chunks)",
         loops.len(),
+        partials.len(),
+        partials_after.len(),
         chunks.len()
     );
     assert!(!loops.is_empty());
     assert!(!chunks.is_empty());
+    assert!(!partials_after.is_empty());
 }

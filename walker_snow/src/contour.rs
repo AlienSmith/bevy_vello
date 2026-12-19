@@ -41,12 +41,23 @@ struct Segment {
 
 /// Closed visible contours at the given iso value, in world coordinates.
 pub fn contours(grid: &Grid, iso: f32) -> Vec<Vec<Vec2>> {
+    contours_impl(grid, iso, false)
+}
+
+/// The bulk contours: cells below `iso` are treated as empty. The visible shape
+/// is this plus [`crate::partial::cells`], which reconstructs those sub-half
+/// cells as area-exact polygons.
+pub fn bulk_contours(grid: &Grid, iso: f32) -> Vec<Vec<Vec2>> {
+    contours_impl(grid, iso, true)
+}
+
+fn contours_impl(grid: &Grid, iso: f32, zero_partial: bool) -> Vec<Vec<Vec2>> {
     let cols = grid.cols() as i32;
     let rows = grid.rows() as i32;
     let mut segments = Vec::new();
     for iy in -1..rows {
         for ix in -1..cols {
-            square_segments(grid, iso, ix, iy, &mut segments);
+            square_segments(grid, iso, zero_partial, ix, iy, &mut segments);
         }
     }
     stitch(&segments)
@@ -54,7 +65,16 @@ pub fn contours(grid: &Grid, iso: f32) -> Vec<Vec<Vec2>> {
 
 /// The same contours, smoothed and fitted to closed quadratic Bezier loops.
 pub fn contour_quads(grid: &Grid, iso: f32) -> Vec<Vec<Quad>> {
-    contours(grid, iso)
+    fit_loops(contours(grid, iso))
+}
+
+/// Smoothed, fitted bulk contours (see [`bulk_contours`]).
+pub fn bulk_contour_quads(grid: &Grid, iso: f32) -> Vec<Vec<Quad>> {
+    fit_loops(bulk_contours(grid, iso))
+}
+
+fn fit_loops(loops: Vec<Vec<Vec2>>) -> Vec<Vec<Quad>> {
+    loops
         .into_iter()
         .map(|loop_points| {
             let smoothed = smooth_closed(&loop_points, crate::CONTOUR_SMOOTHING);
@@ -84,8 +104,13 @@ pub fn smooth_closed(points: &[Vec2], iterations: usize) -> Vec<Vec2> {
     cur
 }
 
-fn node_value(grid: &Grid, ix: i32, iy: i32) -> f32 {
-    grid.get(ix, iy).total()
+fn node_value(grid: &Grid, ix: i32, iy: i32, zero_partial: bool, iso: f32) -> f32 {
+    let v = grid.get(ix, iy).total();
+    if zero_partial && v < iso {
+        0.0
+    } else {
+        v
+    }
 }
 
 fn node_pos(grid: &Grid, ix: i32, iy: i32) -> Vec2 {
@@ -103,11 +128,18 @@ fn crossing(va: f32, vb: f32, pa: Vec2, pb: Vec2, iso: f32) -> Vec2 {
 }
 
 /// Emit the one or two segments of one square.
-fn square_segments(grid: &Grid, iso: f32, ix: i32, iy: i32, out: &mut Vec<Segment>) {
-    let va = node_value(grid, ix, iy);
-    let vb = node_value(grid, ix + 1, iy);
-    let vc = node_value(grid, ix + 1, iy + 1);
-    let vd = node_value(grid, ix, iy + 1);
+fn square_segments(
+    grid: &Grid,
+    iso: f32,
+    zero_partial: bool,
+    ix: i32,
+    iy: i32,
+    out: &mut Vec<Segment>,
+) {
+    let va = node_value(grid, ix, iy, zero_partial, iso);
+    let vb = node_value(grid, ix + 1, iy, zero_partial, iso);
+    let vc = node_value(grid, ix + 1, iy + 1, zero_partial, iso);
+    let vd = node_value(grid, ix, iy + 1, zero_partial, iso);
     let (ia, ib, ic, id) = (va >= iso, vb >= iso, vc >= iso, vd >= iso);
     if ia == ib && ib == ic && ic == id {
         return;

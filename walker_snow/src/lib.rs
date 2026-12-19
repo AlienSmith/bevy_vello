@@ -22,8 +22,10 @@
 //!
 //! # Two derived shapes, two sources
 //!
-//! - **Visible contour** ([`Snow::contours`]): marching squares over the dirty
-//!   cells of the `soft + hard` field. This is the drawn boundary.
+//! - **Visible shape** ([`Snow::contour_quads`] + [`Snow::partial_cells`]): a
+//!   bulk marching-squares contour for cells at or above the iso, plus an
+//!   area-exact PLIC polygon for every cell below it. The union is the drawn
+//!   boundary; the second part is what keeps thin layers and footprints visible.
 //! - **Support outline** ([`Snow::support_chunks`]): the *static terrain
 //!   outline*, displaced along each sample's normal by the compressed-depth
 //!   integral. It is not a contour of snow cells and never scans the grid to
@@ -86,6 +88,7 @@ pub mod fit;
 pub mod grid;
 pub mod march;
 pub mod ops;
+pub mod partial;
 pub mod support;
 pub mod terrain;
 
@@ -161,14 +164,21 @@ impl Snow {
         self.grid.mass()
     }
 
-    /// Closed visible contours (raw polylines) at [`CONTOUR_ISO`].
+    /// Closed bulk contours (raw polylines): cells below [`CONTOUR_ISO`] are
+    /// treated as empty and come back from [`Snow::partial_cells`] instead.
     pub fn contours(&self) -> Vec<Vec<Vec2>> {
-        contour::contours(&self.grid, CONTOUR_ISO)
+        contour::bulk_contours(&self.grid, CONTOUR_ISO)
     }
 
-    /// The same contours fitted to closed quadratic Bezier loops.
+    /// The bulk contours fitted to closed quadratic Bezier loops.
     pub fn contour_quads(&self) -> Vec<Vec<Quad>> {
-        contour::contour_quads(&self.grid, CONTOUR_ISO)
+        contour::bulk_contour_quads(&self.grid, CONTOUR_ISO)
+    }
+
+    /// Area-exact PLIC polygons for every cell with `0 < total < CONTOUR_ISO`.
+    /// The visible shape is the union of these and [`Snow::contour_quads`].
+    pub fn partial_cells(&self) -> Vec<Vec<Vec2>> {
+        partial::cells(self)
     }
 
     /// All support chunks, built from the exact terrain outline.

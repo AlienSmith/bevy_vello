@@ -79,10 +79,12 @@ fn main() {
 
     let chunks = snow.support_chunks();
     println!(
-        "final: visible {:.0} px², mass {:.0} px², {} contour loops, {} support chunks ({} usable)",
+        "final: visible {:.0} px², mass {:.0} px², {} contour loops + {} partial cells, \
+         {} support chunks ({} usable)",
         snow.total_area(),
         snow.mass(),
         snow.contours().len(),
+        snow.partial_cells().len(),
         chunks.len(),
         chunks.iter().filter(|c| c.usable()).count()
     );
@@ -150,30 +152,50 @@ fn render(snow: &Snow, height: &FbmHeightMap, wall: Bounds, label: &str) -> Stri
         .unwrap();
     }
 
-    // Visible contour, even-odd so a dug hole subtracts.
+    // Visible shape: the smooth bulk contour plus the area-exact sub-half cell
+    // polygons. One group opacity so overlaps do not darken.
     let loops = snow.contour_quads();
-    if !loops.is_empty() {
-        let mut d = String::new();
-        for lp in &loops {
-            if lp.is_empty() {
-                continue;
-            }
-            write!(d, "M {:.2} {:.2} ", lp[0][0].x, lp[0][0].y).unwrap();
-            for q in lp {
-                write!(
-                    d,
-                    "Q {:.2} {:.2} {:.2} {:.2} ",
-                    q[1].x, q[1].y, q[2].x, q[2].y
-                )
-                .unwrap();
-            }
-            d.push_str("Z ");
+    let partials = snow.partial_cells();
+    let mut bulk = String::new();
+    for lp in &loops {
+        if lp.is_empty() {
+            continue;
         }
+        write!(bulk, "M {:.2} {:.2} ", lp[0][0].x, lp[0][0].y).unwrap();
+        for q in lp {
+            write!(
+                bulk,
+                "Q {:.2} {:.2} {:.2} {:.2} ",
+                q[1].x, q[1].y, q[2].x, q[2].y
+            )
+            .unwrap();
+        }
+        bulk.push_str("Z ");
+    }
+    let mut part = String::new();
+    for poly in &partials {
+        if poly.len() < 3 {
+            continue;
+        }
+        write!(part, "M {:.2} {:.2} ", poly[0].x, poly[0].y).unwrap();
+        for p in &poly[1..] {
+            write!(part, "L {:.2} {:.2} ", p.x, p.y).unwrap();
+        }
+        part.push_str("Z ");
+    }
+    if !bulk.is_empty() || !part.is_empty() {
         writeln!(
             s,
-            r##"<path d="{d}" fill="#f4f9ff" fill-opacity="0.72" fill-rule="evenodd" stroke="#a9d4ff" stroke-width="0.8"/>"##
+            r##"<g opacity="0.72" fill="#f4f9ff" fill-rule="evenodd"><path d="{bulk}"/><path d="{part}"/></g>"##
         )
         .unwrap();
+        if !bulk.is_empty() {
+            writeln!(
+                s,
+                r##"<path d="{bulk}" fill="none" stroke="#a9d4ff" stroke-width="0.8"/>"##
+            )
+            .unwrap();
+        }
     }
 
     // Terrain and wall over the snow: the layer extends a little into the solid
@@ -227,11 +249,12 @@ fn render(snow: &Snow, height: &FbmHeightMap, wall: Bounds, label: &str) -> Stri
 
     writeln!(
         s,
-        r##"<text x="{:.1}" y="{:.1}" fill="#9fb3c8" font-family="monospace" font-size="14">{label} — visible {:.0} px², {} loops</text>"##,
+        r##"<text x="{:.1}" y="{:.1}" fill="#9fb3c8" font-family="monospace" font-size="14">{label} — visible {:.0} px², {} loops, {} partial cells</text>"##,
         b.min.x + 16.0,
         b.min.y + 22.0,
         snow.total_area(),
-        loops.len()
+        loops.len(),
+        partials.len()
     )
     .unwrap();
     writeln!(
