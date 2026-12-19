@@ -36,8 +36,8 @@ use game_lib::{
         SvgCharacterAssetMetaData,
     },
     flush_rows, CharacterRoot, Connectivity, LeftArmController, LeftLegController,
-    RightArmController, RightLegController,
-    SpineController, SpineDriveEnabled, VelloCharacterPlugin,
+    RightArmController, RightLegController, SpineController, SpineDriveEnabled,
+    VelloCharacterPlugin,
 };
 use std::sync::{Arc, RwLock};
 
@@ -57,10 +57,10 @@ use walker_nn::PolicyBundle;
 
 mod ball;
 mod burst;
-mod splash;
-mod snow;
 mod env;
 mod maps;
+mod snow;
+mod splash;
 
 use crate::env::env_f32;
 use crate::maps::Map;
@@ -96,6 +96,14 @@ const JUMP_SPEED: f32 = 100.0;
 
 /// Commanded speed when the boost key (Shift) is held with a direction.
 const BOOST_SPEED: f32 = 120.0;
+
+/// Swing-foot clearance for the snow QA scene, px (`SWING_CLEARANCE` overrides).
+/// The soft cap draws the visible snow ~14 px above the compressed support the
+/// controller's terrain grid sees, so the flat 6 px drags the swing foot inside
+/// the drawn snow. 14 px raises the commanded apex to ~289 against a ~292
+/// surface while leaving the stance, hip height and grounded fraction unchanged;
+/// larger values (e.g. 28) make the arc read as marching.
+const SNOW_SWING_CLEARANCE: f32 = 44.0;
 
 /// Where the telemetry CSV lands (relative to the working directory; the
 /// repo's QA tools read e.g. `python3 tools/physics-qa/plot_p3.py
@@ -413,7 +421,10 @@ fn apply_control_env(cfg: &mut walker_control::control::ControlConfig) {
     // `MOCAP_THROW_ROT` (deg) overrides that.
     if let Some(r) = ball::throw_steer(GRAVITY.length()) {
         cfg.mocap_throw_rot = r;
-        info!("throw steer: hand path rotated {:.1} deg toward the floor", r.to_degrees());
+        info!(
+            "throw steer: hand path rotated {:.1} deg toward the floor",
+            r.to_degrees()
+        );
     }
     if let Some(v) = env_f32("MOCAP_THROW_ROT") {
         cfg.mocap_throw_rot = v.to_radians();
@@ -517,6 +528,17 @@ fn apply_control_env(cfg: &mut walker_control::control::ControlConfig) {
     }
     if let Some(v) = env_f32("SWING_TARGET_VMAX") {
         cfg.swing_target_v_max = v.max(1.0);
+    }
+    // `SWING_CLEARANCE=<px>`: minimum swing-foot clearance above the support
+    // surface. The controller's terrain grid sees the snow's *support* (the
+    // compressed top), not the visible soft surface above it; over a deep layer
+    // the flat 6 px leaves the swing foot inside the drawn snow. The snow scene
+    // defaults to `SNOW_SWING_CLEARANCE` (a modest raise: 28 px reads as
+    // marching and makes the foot miss its command); the env wins.
+    if let Some(v) = env_f32("SWING_CLEARANCE") {
+        cfg.swing_clearance = v.max(0.0);
+    } else if crate::snow::enabled() {
+        cfg.swing_clearance = cfg.swing_clearance.max(SNOW_SWING_CLEARANCE);
     }
     // Jump reproduction: seconds of linear stance-leg extension once a jump
     // command has waited for a stance foot directly under the hip.
@@ -910,7 +932,10 @@ fn attach_walker(
         let mut config = WalkerConfig::default();
         // `MOCAP_CLIP=path.anim2d.json` loads a converted mocap clip; a
         // `{"mocap": {"dur": N}}` script cell then plays it (LocoMode::Mocap).
-        if let Some(path) = std::env::var("MOCAP_CLIP").ok().filter(|p| !p.trim().is_empty()) {
+        if let Some(path) = std::env::var("MOCAP_CLIP")
+            .ok()
+            .filter(|p| !p.trim().is_empty())
+        {
             match walker_mocap::Anim2d::load(std::path::Path::new(&path)) {
                 Ok(clip) => {
                     info!(
@@ -1046,9 +1071,17 @@ fn log_arms(
             let (Some(sh), Some(el), Some(hd)) = (pos(a[1]), pos(a[2]), pos(a[3])) else {
                 return "n/a".to_string();
             };
-            format!("sh=({:.1},{:.1}) el=({:.1},{:.1}) hd=({:.1},{:.1})", sh.x, sh.y, el.x, el.y, hd.x, hd.y)
+            format!(
+                "sh=({:.1},{:.1}) el=({:.1},{:.1}) hd=({:.1},{:.1})",
+                sh.x, sh.y, el.x, el.y, hd.x, hd.y
+            )
         };
-        info!("ARM t={:.3} L {} R {}", time.elapsed_secs(), fmt(&l.particles), fmt(&r.particles));
+        info!(
+            "ARM t={:.3} L {} R {}",
+            time.elapsed_secs(),
+            fmt(&l.particles),
+            fmt(&r.particles)
+        );
     }
 }
 
@@ -1074,7 +1107,13 @@ fn log_foot_guards(
     for (l, r) in &legs {
         let st = |e: Entity| {
             p_q.get(e)
-                .map(|p| (p.guard_armed as u8, p.guard_disabled as u8, p.particle.contact_guarded as u8))
+                .map(|p| {
+                    (
+                        p.guard_armed as u8,
+                        p.guard_disabled as u8,
+                        p.particle.contact_guarded as u8,
+                    )
+                })
                 .unwrap_or((9, 9, 9))
         };
         let (la, ld, lg) = st(l.particles[3]);
