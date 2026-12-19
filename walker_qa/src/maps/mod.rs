@@ -26,7 +26,7 @@ pub use stairs::Stairs;
 
 use bevy::prelude::*;
 use bevy_vello::{
-    collision::{path_to_ccw_quad_path, VELLO_COLLISION_COOL_DOWN_TIME},
+    collision::{path_to_ccw_quad_path, ColliderDebugHidden, VELLO_COLLISION_COOL_DOWN_TIME},
     prelude::*,
     vello::{
         kurbo::{Affine, Rect, Shape},
@@ -179,6 +179,9 @@ fn spawn_slab(
             transform,
             VELLO_COLLISION_COOL_DOWN_TIME,
         ),
+        // The slab's own gray scene is the terrain visual; keep the collider
+        // debug pass out of it.
+        ColliderDebugHidden,
     ));
     info!("slab: x={center_x:.0}±{half_w:.0}, top y={top_surface_y:.0}");
 }

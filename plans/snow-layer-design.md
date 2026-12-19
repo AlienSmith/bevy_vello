@@ -124,7 +124,13 @@ the new chunks.
    the print reaches the support and the surface meets the foot; `walker_qa` presses under
    each foot from the collision batch (`SNOW_FOOT_WIDTH`). The deeper layers and
    footprints on discrete mounds are still to be walked and judged.*
-6. Dig tool; removed area through the fracture code; collapse.
+6. Dig tool; removed area through the fracture code; collapse. *Started: the
+   squash-and-pick mocap action digs where a hand enters the drawn snow
+   (`SNOW_DIG_RADIUS`/`SNOW_DIG_VOLUME`); the snow is removed directly and the support
+   rebuilt. The QA view is two layers (drawn snow over the map's own terrain) with the
+   collider debug pass suppressed; the only snow debug mark is a red support line
+   (`SNOW_DEBUG=0` hides it). Collapse, `walker_fracture` pieces and an event-driven clip
+   marker pending.*
 7. Pieces at rest absorbed back into the layer (snow conserved).
 8. Later: caves (several solid intervals per column), snow friction, corner stitching.
 

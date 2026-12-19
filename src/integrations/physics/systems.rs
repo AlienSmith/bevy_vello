@@ -3,9 +3,9 @@ use std::cmp::max;
 use crate::{
     affine_to_mat4,
     collision::{
-        alert_bump_failed, CollisionEventBatch, CollisionEventEntry, CollisionOverride,
-        GpuCollisionRunner, RemovedColliders, VelloCollisionBroadPhase, VelloCollisionEvent,
-        VelloCollisionWorld, VELLO_COLLISION_WORLD_RATIO,
+        alert_bump_failed, ColliderDebugHidden, CollisionEventBatch, CollisionEventEntry,
+        CollisionOverride, GpuCollisionRunner, RemovedColliders, VelloCollisionBroadPhase,
+        VelloCollisionEvent, VelloCollisionWorld, VELLO_COLLISION_WORLD_RATIO,
     },
     integrations::physics::{
         CharacterAngularConstraintEvent, CharacterDistanceConstraintEvent,
@@ -427,15 +427,27 @@ pub fn run_broad_phase(
     );
 }
 
-pub fn reset_visuzlie_colliders(mut q: Query<&mut VelloScene, With<VelloCollider>>) {
-    for mut s in q.iter_mut() {
+pub fn reset_visuzlie_colliders(
+    mut q: Query<(&mut VelloScene, Option<&ColliderDebugHidden>), With<VelloCollider>>,
+) {
+    for (mut s, hidden) in q.iter_mut() {
+        if hidden.is_some() {
+            continue;
+        }
         s.reset()
     }
 }
 
-pub fn visualize_colliders(mut q: Query<(&mut VelloScene, &VelloCollider, &GlobalTransform)>) {
-    for (mut s, c, transform) in q.iter_mut() {
-        if !c.initilized_by_physics {
+pub fn visualize_colliders(
+    mut q: Query<(
+        &mut VelloScene,
+        &VelloCollider,
+        &GlobalTransform,
+        Option<&ColliderDebugHidden>,
+    )>,
+) {
+    for (mut s, c, transform, hidden) in q.iter_mut() {
+        if hidden.is_some() || !c.initilized_by_physics {
             continue;
         }
         s.fill_with_shadow_impl(

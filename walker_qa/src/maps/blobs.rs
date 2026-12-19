@@ -13,8 +13,9 @@
 //!
 //! - as the collider / raytrace shape (via [`path_to_ccw_quad_path`]), which
 //!   `mat4_to_affine` places by negating only the translation `y`, and
-//! - as the fill of the same entity's scene, which
-//!   `visualize_colliders` repaints from the identical `shape`.
+//! - as the fill of the same entity's scene, which is what the player sees: the
+//!   entity carries [`ColliderDebugHidden`], so the collider debug pass neither
+//!   clears nor repaints the scene.
 //!
 //! So the picture and the physics band cannot disagree, and a step is never
 //! mirrored. Do not author a blob path by hand in a y-up frame.
@@ -27,15 +28,15 @@
 
 use bevy::prelude::*;
 use bevy_vello::{
-    collision::{path_to_ccw_quad_path, VELLO_COLLISION_COOL_DOWN_TIME},
+    collision::{path_to_ccw_quad_path, ColliderDebugHidden, VELLO_COLLISION_COOL_DOWN_TIME},
     prelude::*,
     vello::{kurbo::Affine, peniko},
     VelloCollider,
 };
 use walker_terrain::{pack, HeightMapSource, PackPolicy, TerrainBlob, TopStyle};
 
-/// Fill colour for the blob band (the collider debug fill paints over it once
-/// physics ticks, so this only matters on frame 0).
+/// Fill colour for the blob band. This is the terrain the player sees: the
+/// entity carries [`ColliderDebugHidden`], so no debug fill paints over it.
 fn body_color() -> peniko::Color {
     peniko::Color::rgb(0.55, 0.6, 0.55)
 }
@@ -150,6 +151,9 @@ fn spawn_blob(commands: &mut Commands, blob: &TerrainBlob, bottom_y: f32, top_st
             transform,
             VELLO_COLLISION_COOL_DOWN_TIME,
         ),
+        // The blob's own scene is the terrain visual; keep the collider debug
+        // pass out of it.
+        ColliderDebugHidden,
     ));
     debug!(
         "blob x {:.0}..{:.0}: {} top samples at y {:.0}..{:.0}, bottom {bottom_y:.0}",

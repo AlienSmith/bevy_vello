@@ -181,6 +181,15 @@ pub struct CollisionEventBatch {
 //Use the debug_color and soft_body_global_transform in here to initialize this entity, instead of using the transform and scene
 //in the VelloBundle.
 
+/// Marker: simulate this collider but keep it out of the collider **debug**
+/// visualization. The debug pass normally clears the entity's `VelloScene` each
+/// frame and repaints it with the collider fill + magenta outline; with this
+/// marker the scene is left alone, so an owner that drew its own geometry (e.g.
+/// a static map slab) keeps that drawing, and a collider with an empty scene
+/// (e.g. a snow support band) draws nothing.
+#[derive(Clone, Copy, Default, Debug, Component)]
+pub struct ColliderDebugHidden;
+
 //at this point we only use the translation from bevy global transform. and since we are not allowed to modify the global transform
 //we need to make sure the item is initialized at the right location. otherwise the first frame of rendering is wrong.
 #[derive(Clone, Default, Component)]

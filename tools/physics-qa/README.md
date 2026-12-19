@@ -137,7 +137,22 @@ echo '{"script":[{"stand":{"dur":1.0}},{"mocap":{"dur":4.0}},{"stand":{"dur":1.5
 COMMON="WALK_HIP_HEIGHT=88 JOINT_GUARD=1 KINEMATIC=0 WALK_FORCE_KP=2000.0 SWING_TS=0.28 SCRIPT=tmp/mocap/mocap_script.json"
 tools/physics-qa/run_walker_qa.sh pickup $COMMON MOCAP_CLIP=tmp/mocap/pickup_02_06.anim2d.json
 tools/physics-qa/run_walker_qa.sh pitch  $COMMON MOCAP_CLIP=tmp/mocap/pitch_124_01.anim2d.json
+
+# With the snow layer the pick digs: while the walker is in `LocoMode::Mocap`, a hand
+# that enters the drawn snow removes one handful (soft first) and the support rebuilds.
+# There is no clip event for the pick, so the trigger is positional. The pickup's
+# acting hand (the right; `SNOW_DIG_HAND=left` switches it) digs once per descent;
+# `SNOW_DIG_RADIUS` (default 16 px) and `SNOW_DIG_VOLUME` (default 400 px²) size the
+# handful. Expect one `snow: hand dig ...` line in the log.
+tools/physics-qa/run_walker_qa.sh dig_pickup $COMMON \
+    MOCAP_CLIP=tmp/mocap/pickup_02_06.anim2d.json SNOW=1 SNOW_LAYER=60
 ```
+
+The scene draws two layers — the snow shape over the map's own terrain — and the
+engine's collider debug pass is suppressed on both (`ColliderDebugHidden`). With
+`SNOW_DEBUG` on (default) the snow's only debug mark is a red line tracing the
+support surface; it dips where a dig lowers the support. `SNOW_DEBUG=0` (add
+`TERRAIN_DEBUG=0` to drop the walking terrain grid) gives the clean two-layer view.
 
 **Bursting the ball (`BALL_BURST=1`, with `BALL=1`).** On its first hit at >= 350 px/s after
 the release the ball is replaced by pieces: `walker_fracture` cuts its live outline

@@ -75,9 +75,10 @@ and what the next steps must add. It is the honest companion to the invariants i
 - **The engine integration is a first slice.** `walker_qa` with `SNOW=1` builds the layer
   over the **flat or FBM** map, adds `WALL_X`, draws the visible shape at `z = 105`,
   spawns a support collider per usable chunk, deposits a ball's area once per ball on its
-  first hit after release, and compacts under each foot from last tick's collision batch
+  first hit after release, compacts under each foot from last tick's collision batch
   (`SNOW_FOOT_WIDTH`, default 20 px), settling each print to the support so the visible
-  surface meets the foot. `SNOW_LAYER=<soft px>` replaces the test mounds with
+  surface meets the foot, and digs a handful where the acting hand enters the drawn snow
+  during the mocap pick. `SNOW_LAYER=<soft px>` replaces the test mounds with
   a uniform layer for the walking test. Other maps log a warning and ignore `SNOW`. The
   standalone SVG preview remains the fast iteration path.
 - **Support colliders are rebuilt whole.** Every usable chunk becomes a closed static band
@@ -101,8 +102,16 @@ and what the next steps must add. It is the honest companion to the invariants i
 - **One deposit per ball, no splash replacement.** The first hard hit deposits; a ball that
   bounces again does not. The splash's wall paint buffer is still used and is not replaced
   by real snow.
-- **Dig and collapse do not spawn pieces.** They clear cells and report removed area; they
-  do not use `walker_fracture` or spawn falling pieces (steps 6-7).
+- **Dig is the mocap pick; collapse and pieces are not built.** With `SNOW=1`, while the
+  walker is in `LocoMode::Mocap` the acting hand (right by default; `SNOW_DIG_HAND=left`
+  switches it) digs one brush at the hand particle when it enters the drawn snow
+  (`SNOW_DIG_RADIUS`, default 16 px; `SNOW_DIG_VOLUME`, default 400 px²).
+  The snow is removed directly, the support colliders rebuild, and nothing falls. The
+  trigger is positional (the pickup clip has no clip event); collapse,
+  `walker_fracture` pieces and an event-driven marker are still open (steps 6-7).
+  The QA view draws only the snow shape over the terrain; terrain and support colliders
+  are excluded from the collider debug pass, and the support surface is a red debug line
+  (`SNOW_DEBUG=0` hides it).
 - **Pieces are not absorbed at rest.** Step 7.
 - **No snow physics beyond the future support surface.** No friction, slowdown or gait
   change (step 4/8).

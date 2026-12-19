@@ -1,11 +1,13 @@
 //! `SNOW=1`: draw the `walker_snow` layer in the QA scene, spawn its support
 //! colliders, and fill it from ball hits.
 //!
-//! This is plan steps 3-5. The layer is built over the static map: the flat floor
-//! or the FBM height field, plus `WALL_X` when set. Three startup mounds show the
-//! layer; the one at the v10 spawn pose makes the walker stand on it. A thrown
-//! ball deposits its area at the first hard hit after the release, and a foot
-//! presses the snow it stands in (footprint compaction).
+//! This is plan steps 3-6 (partial). The layer is built over the static map: the
+//! flat floor or the FBM height field, plus `WALL_X` when set. Three startup
+//! mounds show the layer; the one at the v10 spawn pose makes the walker stand on
+//! it. A thrown ball deposits its area at the first hard hit after the release, a
+//! foot presses the snow it stands in (footprint compaction), and the mocap
+//! squash-and-pick digs a handful at the hand (direct removal; collapse and
+//! pieces are later steps).
 //!
 //! `SNOW_LAYER=<px>` replaces the test mounds with a uniform soft layer of that
 //! thickness over the whole map (settled by `cap`, so 60 px of soft becomes
@@ -18,27 +20,38 @@
 //! by the visible shape. Terrain-over-snow is not needed for the seam here; the
 //! snow lobe overlaps the ground and is drawn over it instead.
 //!
+//! The picture is two layers: the drawn snow over the map's own terrain scene.
+//! The snow's support colliders and the map colliders carry [`ColliderDebugHidden`],
+//! so the engine's collider debug pass never fills them. With `SNOW_DEBUG` on
+//! (the default) the snow adds exactly one mark — a red line at `SUPPORT_Z`
+//! tracing the support surface; `SNOW_DEBUG=0` leaves only snow over terrain.
+//!
 //! Every support chunk deeper than 1.5 px becomes a closed, static collider band
 //! (support top + the ground beneath). The visible shape and the support
-//! colliders have separate dirty flags: deposit moves the support and rebuilds
-//! both, while foot compaction settles the pressed columns to the support (the
-//! print's surface meets the foot) with the compressed depth invariant, and
-//! re-encodes only the visible shape. Both are rebuilt whole at this scale
+//! colliders have separate dirty flags: deposit and the hand dig move the support
+//! and rebuild both, while foot compaction settles the pressed columns to the
+//! support (the print's surface meets the foot) with the compressed depth
+//! invariant, and re-encodes only the visible shape. Both are rebuilt whole at this scale
 //! (~0.2 ms for the 2400 px FBM map); chunked dirty-region rebuilds are a later
 //! step.
+
+use std::collections::HashMap;
 
 use bevy::prelude::*;
 use bevy::time::Fixed;
 use bevy_vello::{
     collision::{
-        path_to_ccw_quad_path, CollisionEventBatch, VelloCollisionTrigger,
+        path_to_ccw_quad_path, ColliderDebugHidden, CollisionEventBatch, VelloCollisionTrigger,
         VELLO_COLLISION_COOL_DOWN_TIME,
     },
-    integrations::physics::{systems::run_gpu_collision, VelloParticle},
+    integrations::physics::{
+        systems::{run_gpu_collision, update_constraint_world},
+        VelloParticle,
+    },
     vello::{kurbo, peniko},
     VelloCollider, VelloScene, VelloSceneBundle,
 };
-use walker_control::plugin::WalkerRig;
+use walker_control::{control::LocoMode, plugin::WalkerRig, walker::Walker};
 
 use walker_snow::{Bounds, Cell, Snow, Terrain, DEFAULT_CELL};
 
@@ -56,6 +69,9 @@ const SNOW_BOUNDS: Bounds = Bounds {
 const OUTLINE_STEP: f32 = 2.0;
 /// Draw above the character root (z = 100) and terrain (z = 0).
 const SNOW_Z: f32 = 105.0;
+/// The debug support line draws above the visible snow, so it stays readable
+/// where the snow covers it.
+const SUPPORT_Z: f32 = 106.0;
 /// The v10 spawn pose puts the feet near x = 190 in physics coordinates; the
 /// mound here is what the walker lands on.
 const FEET_X: f32 = 190.0;
@@ -71,6 +87,19 @@ const MIN_HIT_SPEED: f32 = 120.0;
 /// Width of the disk a foot presses into the snow, px. Two 10 px cells; the
 /// plan's "2-4 cells touched". `SNOW_FOOT_WIDTH` overrides it for tuning.
 const FOOT_WIDTH: f32 = 20.0;
+/// Radius of the brush a hand digs with, px. `SNOW_DIG_RADIUS` overrides it.
+const DIG_RADIUS: f32 = 16.0;
+/// Visible area a hand scoop removes, px². Smaller than the whole disk
+/// (`πr²` ≈ 804 at the default radius) so the scoop is a handful rather than a
+/// hole to the ground; `SNOW_DIG_VOLUME` overrides it.
+const DIG_VOLUME: f32 = 400.0;
+/// A hand counts as inside the drawn snow above this sampled occupancy. The
+/// pickup's hand crosses the bilinear fringe (total ≈ 0.17) well before it is
+/// really in the snow; 0.3 waits until it is a little inside so the scoop has
+/// snow to take.
+const DIG_ENTER_EPS: f32 = 0.3;
+/// How far a hand must rise above its dig point before it may dig again, px.
+const DIG_REARM_ABOVE: f32 = 20.0;
 
 fn snow_fill() -> peniko::Color {
     peniko::Color::rgba(0.82, 0.90, 1.0, 0.95)
@@ -94,6 +123,13 @@ pub struct SnowLayer {
     support_dirty: bool,
     /// Width of the disk a foot presses, px.
     foot_width: f32,
+    /// Radius of a hand's dig brush, px.
+    dig_radius: f32,
+    /// Visible area a hand scoop removes, px².
+    dig_volume: f32,
+    /// Which arm digs: `0` left, `1` right. The pickup's acting hand is the
+    /// right; `SNOW_DIG_HAND=left` switches it for a mirrored clip.
+    dig_hand: usize,
     /// One deposit per ball entity; a ball that bounces again does not keep
     /// piling snow.
     last_ball: Option<Entity>,
@@ -103,6 +139,23 @@ pub struct SnowLayer {
 
 #[derive(Component)]
 struct SnowView;
+
+/// The debug scene that strokes the support surface as a single red line.
+#[derive(Component)]
+struct SupportView;
+
+/// `SNOW_DEBUG=0` drops the snow's only debug mark, leaving the two-layer view
+/// (drawn snow over terrain). Independent of `TERRAIN_DEBUG`, which controls the
+/// walking terrain-grid overlay.
+fn support_debug_enabled() -> bool {
+    std::env::var("SNOW_DEBUG")
+        .map(|v| v.trim() != "0")
+        .unwrap_or(true)
+}
+
+fn support_line_color() -> peniko::Color {
+    peniko::Color::rgb(1.0, 0.0, 0.0)
+}
 
 pub struct SnowPlugin;
 
@@ -114,7 +167,15 @@ impl Plugin for SnowPlugin {
         app.add_systems(Update, rebuild_view)
             // Read last tick's collision batch before `run_gpu_collision`
             // clears it, the same detect→respond lag the walking observer uses.
-            .add_systems(FixedUpdate, compact_feet.before(run_gpu_collision));
+            .add_systems(FixedUpdate, compact_feet.before(run_gpu_collision))
+            // The hands act after this tick's walker pose is actuated, and the
+            // dig lands before the collision snapshot.
+            .add_systems(
+                FixedUpdate,
+                dig_hands
+                    .after(update_constraint_world)
+                    .before(run_gpu_collision),
+            );
     }
 }
 
@@ -180,6 +241,20 @@ pub fn setup_snow(mut commands: Commands, map: Res<crate::maps::Map>) {
         foot_width: crate::env::env_f32("SNOW_FOOT_WIDTH")
             .unwrap_or(FOOT_WIDTH)
             .max(1.0),
+        dig_radius: crate::env::env_f32("SNOW_DIG_RADIUS")
+            .unwrap_or(DIG_RADIUS)
+            .max(1.0),
+        dig_volume: crate::env::env_f32("SNOW_DIG_VOLUME")
+            .unwrap_or(DIG_VOLUME)
+            .max(0.0),
+        dig_hand: if std::env::var("SNOW_DIG_HAND")
+            .map(|v| v.trim().eq_ignore_ascii_case("left"))
+            .unwrap_or(false)
+        {
+            0
+        } else {
+            1
+        },
         last_ball: None,
         colliders: Vec::new(),
     });
@@ -190,6 +265,15 @@ pub fn setup_snow(mut commands: Commands, map: Res<crate::maps::Map>) {
             ..default()
         },
         SnowView,
+    ));
+    // The support line is debug only; the scene stays empty when debug is off.
+    commands.spawn((
+        VelloSceneBundle {
+            scene: VelloScene::default(),
+            transform: Transform::from_xyz(0.0, 0.0, SUPPORT_Z),
+            ..default()
+        },
+        SupportView,
     ));
     info!(
         "snow: layer over '{}' ({} x {} px, {} soft layer, {:.0} px² visible, {} support chunks)",
@@ -276,7 +360,8 @@ pub fn on_snow_hit(
 fn rebuild_view(
     mut commands: Commands,
     mut layer: Option<ResMut<SnowLayer>>,
-    mut view: Query<&mut VelloScene, With<SnowView>>,
+    mut view: Query<&mut VelloScene, (With<SnowView>, Without<SupportView>)>,
+    mut support: Query<&mut VelloScene, (With<SupportView>, Without<SnowView>)>,
 ) {
     let Some(layer) = layer.as_mut() else {
         return;
@@ -300,7 +385,40 @@ fn rebuild_view(
             commands.entity(entity).despawn();
         }
         layer.colliders = spawn_support_colliders(&mut commands, &layer.snow);
+        // Debug view: one red line on the support surface, nothing else.
+        let mut line = VelloScene::default();
+        if support_debug_enabled() {
+            let curve = support_curve(&layer.snow);
+            if !curve.elements().is_empty() {
+                line.stroke(
+                    &kurbo::Stroke::new(1.5),
+                    kurbo::Affine::IDENTITY,
+                    support_line_color(),
+                    None,
+                    &curve,
+                );
+            }
+        }
+        for mut target in &mut support {
+            *target = line.clone();
+        }
     }
+}
+
+/// The support surface as a world-space (physics y-down) quad curve: one open
+/// subpath per usable support chunk, matching the colliders' top edge.
+fn support_curve(snow: &Snow) -> kurbo::BezPath {
+    let mut path = kurbo::BezPath::new();
+    for chunk in snow.support_chunks() {
+        if !chunk.usable() || chunk.points.len() < 2 {
+            continue;
+        }
+        path.move_to(pt(chunk.points[0]));
+        for q in &chunk.quads {
+            path.quad_to(pt(q[1]), pt(q[2]));
+        }
+    }
+    path
 }
 
 /// Press the layer under each foot from last tick's collision batch.
@@ -388,6 +506,111 @@ fn compact_feet(
     }
 }
 
+/// One hand's dig hysteresis. A hand digs once on entering the drawn snow, then
+/// stays disarmed until it is out of the snow and has risen clear of the hole
+/// it made (the dig empties the sample at the hand while the hand is still
+/// down, so "inside" alone cannot gate a re-arm).
+#[derive(Debug, Clone, Copy)]
+struct DigLatch {
+    armed: bool,
+    dig_y: f32,
+}
+
+impl Default for DigLatch {
+    fn default() -> Self {
+        Self {
+            armed: true,
+            dig_y: f32::INFINITY,
+        }
+    }
+}
+
+impl DigLatch {
+    /// Should this hand dig now? Re-arms on a risen, out-of-snow hand.
+    fn wants_dig(&mut self, inside: bool, hand_y: f32) -> bool {
+        if !self.armed && !inside && hand_y <= self.dig_y - DIG_REARM_ABOVE {
+            self.armed = true;
+        }
+        self.armed && inside
+    }
+
+    /// Consume the scoop and remember where it happened.
+    fn dug(&mut self, hand_y: f32) {
+        self.armed = false;
+        self.dig_y = hand_y;
+    }
+}
+
+/// Dig with the hand during the mocap squash-and-pick.
+///
+/// The pickup clip has no clip event (its hand speed is below the release
+/// detector's threshold), so the action is recognised positionally: while the
+/// walker is in `LocoMode::Mocap`, the acting hand (right by default;
+/// `SNOW_DIG_HAND=left` for a mirrored clip) scoops one brush when it enters the
+/// drawn snow (`Snow::dig`, soft first). The snow is removed directly — no
+/// collapse, no pieces, no absorption yet.
+///
+/// A dig moves the support (hard removal especially), so both the visible shape
+/// and the support colliders are rebuilt. Hand positions are already physics
+/// y-down, the same frame as the snow grid.
+fn dig_hands(
+    layer: Option<ResMut<SnowLayer>>,
+    rigs: Query<(Entity, &WalkerRig, &Walker)>,
+    particles: Query<&VelloParticle>,
+    mut latches: Local<HashMap<(Entity, usize), DigLatch>>,
+    time: Res<Time<Fixed>>,
+) {
+    let Some(mut layer) = layer else {
+        return;
+    };
+    let (radius, volume) = (layer.dig_radius, layer.dig_volume);
+    let mut changed = false;
+    for (entity, rig, walker) in &rigs {
+        if walker.state.mode != LocoMode::Mocap {
+            continue;
+        }
+        let Some((left, right)) = rig.arms else {
+            continue;
+        };
+        let slot = layer.dig_hand;
+        let arm = if slot == 0 { left } else { right };
+        let Ok(p) = particles.get(arm.parts[3]) else {
+            continue;
+        };
+        let hand = p.particle.pos;
+        let inside = layer.snow.sample(hand).total() > DIG_ENTER_EPS;
+        let latch = latches.entry((entity, slot)).or_default();
+        if !latch.wants_dig(inside, hand.y) {
+            continue;
+        }
+        let before = layer.snow.sample(hand).total();
+        let dig = layer.snow.dig(hand, radius, volume);
+        if dig.removed <= 1e-3 {
+            // Fringe/air touch: nothing to take; retry while still inside.
+            continue;
+        }
+        latch.dug(hand.y);
+        changed = true;
+        let after = layer.snow.sample(hand).total();
+        info!(
+            "snow: hand dig slot {} at t={:.2}: removed {:.0} px² at ({:.0}, {:.0}), \
+             sample {:.2} -> {:.2}, radius {:.0}",
+            slot,
+            time.elapsed_secs(),
+            dig.removed,
+            hand.x,
+            hand.y,
+            before,
+            after,
+            radius
+        );
+    }
+    if changed {
+        layer.visual_dirty = true;
+        layer.support_dirty = true;
+    }
+}
+
 /// One closed support band per usable chunk: the support curve on top, dropped
 /// to `BAND_BELOW` below its lowest point, closed across the base. Mimics
 /// `spawn_blob`'s local y-down frame and Bevy y-up bbox.
@@ -443,7 +666,7 @@ fn spawn_support_colliders(commands: &mut Commands, snow: &Snow) -> Vec<Entity> 
             None,
             &bbox,
             Vec2::ZERO,
-            peniko::Brush::Solid(peniko::Color::rgb(1.0, 0.0, 0.0)),
+            peniko::Brush::Solid(support_line_color()),
             0.0,
             false,
             None,
@@ -461,6 +684,9 @@ fn spawn_support_colliders(commands: &mut Commands, snow: &Snow) -> Vec<Entity> 
                         ..default()
                     },
                     collider,
+                    // The support band is physics only; its debug mark is the
+                    // red line in `SupportView`, not a collider fill.
+                    ColliderDebugHidden,
                 ))
                 .id(),
         );
@@ -527,4 +753,37 @@ fn build_scene(snow: &Snow) -> VelloScene {
     }
 
     scene
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DigLatch;
+
+    #[test]
+    fn one_scoop_per_descent_and_a_risen_rearm() {
+        let mut latch = DigLatch::default();
+        assert!(latch.wants_dig(true, 300.0), "first entry digs");
+        latch.dug(300.0);
+
+        // Still inside (or in the hole it just made): no second scoop.
+        assert!(!latch.wants_dig(true, 305.0));
+        // Outside but only 19 px up: still disarmed.
+        assert!(!latch.wants_dig(false, 281.0));
+        // 20 px up and out: re-armed this tick, but not inside, so no dig.
+        assert!(!latch.wants_dig(false, 280.0));
+        // A new descent digs again.
+        assert!(latch.wants_dig(true, 280.0));
+    }
+
+    #[test]
+    fn a_rise_while_still_inside_does_not_rearm() {
+        let mut latch = DigLatch::default();
+        assert!(latch.wants_dig(true, 300.0));
+        latch.dug(300.0);
+
+        assert!(!latch.wants_dig(true, 270.0), "still buried");
+        // Once out at the same height, the rise counts and re-arms.
+        assert!(!latch.wants_dig(false, 270.0));
+        assert!(latch.wants_dig(true, 270.0));
+    }
 }
