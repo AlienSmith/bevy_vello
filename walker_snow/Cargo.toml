@@ -1,0 +1,16 @@
+[package]
+name = "walker_snow"
+description = "Diggable, compressible snow: a world grid of soft/hard cells, normal-ray compression, contours and support outlines. Pure, no Bevy."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+glam = "0.29"
+
+[dev-dependencies]
+# The preview rasterises the QA noise terrain through the same height source the
+# game uses. Pure crate, no Bevy.
+walker_terrain = { path = "../walker_terrain" }

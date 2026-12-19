@@ -1,0 +1,181 @@
+//! **Diggable, compressible snow — pure.**
+//!
+//! Design: [`plans/snow-layer-design.md`](../../plans/snow-layer-design.md).
+//!
+//! Snow is *terrain*, not a particle effect: a world-aligned grid of cells, each
+//! holding a **soft** and a **hard** area fraction. Soft snow is loose; hard snow
+//! is the same mass compacted 10:1. Everything else is derived:
+//!
+//! ```text
+//! visible occupancy       soft + hard
+//! mass (soft-equivalent)  soft + 10 hard
+//! compressed height       hard + soft / 10      (integrated along a ray)
+//! ```
+//!
+//! # The one primitive
+//!
+//! [`Snow::march`] walks from a point along a direction, reading the bilinear
+//! field, and sums `soft + hard` (visible) and `hard + soft/10` (compressed)
+//! until the first air sample. That is the whole compression model: no solver,
+//! no load magnitude, no iteration to convergence. Multi-directional support is
+//! just the same march along each terrain sample's own normal.
+//!
+//! # Two derived shapes, two sources
+//!
+//! - **Visible contour** ([`Snow::contours`]): marching squares over the dirty
+//!   cells of the `soft + hard` field. This is the drawn boundary.
+//! - **Support outline** ([`Snow::support_chunks`]): the *static terrain
+//!   outline*, displaced along each sample's normal by the compressed-depth
+//!   integral. It is not a contour of snow cells and never scans the grid to
+//!   find a boundary. This is the collider feet stand on.
+//!
+//! Both are fitted to quadratic Beziers ([`Quad`]) so the engine can consume
+//! them directly.
+//!
+//! # Invariants
+//!
+//! Compaction and the soft cap convert soft to hard at 10:1 **in place**, so
+//! `hard + soft/10` is unchanged in every touched cell and the support cannot
+//! move under a footstep. Deposit and dig are the only operations that change
+//! the support. Digging never enters the base terrain.
+//!
+//! Coordinates are physics **y-down**.
+
+use glam::Vec2;
+
+/// Soft snow compacted to hard at this ratio (10 : 1).
+pub const COMPRESS: f32 = 10.0;
+/// Below this total fraction a sample counts as air.
+pub const AIR_EPS: f32 = 1e-4;
+/// Default cell size, px. The walker's probe columns are 10 px, and a 10 px
+/// cell keeps a 12 px-radius snowball at ~4.5 cells of area.
+pub const DEFAULT_CELL: f32 = 10.0;
+/// Default spacing of exact terrain-outline samples, px.
+pub const DEFAULT_OUTLINE_STEP: f32 = 2.0;
+/// Soft snow deeper than this on a column settles to hard under its own weight.
+pub const SOFT_CAP_DEPTH: f32 = 16.0;
+/// A pressed cell never loses its last soft fraction below this; this is the
+/// state floor that makes repeated contacts stop, with no per-foot history.
+pub const RESIDUAL_SOFT: f32 = 0.3;
+/// Maximum soft fraction converted per second by one pressing contact.
+pub const COMPACT_RATE: f32 = 3.0;
+/// Support chunks are cut at this arc length, px.
+pub const SUPPORT_CHUNK_LEN: f32 = 50.0;
+/// A support chunk thinner than this is left to the base terrain collider.
+pub const SUPPORT_MIN_DEPTH: f32 = 1.5;
+/// Visible-contour iso value on the area-fraction field.
+pub const CONTOUR_ISO: f32 = 0.5;
+/// Chaikin passes applied to a visible contour before the Bezier fit.
+pub const CONTOUR_SMOOTHING: usize = 2;
+/// March step, px.
+pub const MARCH_STEP: f32 = 1.0;
+/// A march gives up after this long (guards a bad direction), px.
+pub const MAX_MARCH: f32 = 256.0;
+/// Tangential distance is weighted by this in the deposit heap; below 1.0 makes
+/// lumps spread out along the surface instead of growing into a ball.
+pub const DEPOSIT_TANGENT_WEIGHT: f32 = 0.5;
+/// A terrain normal with a larger (less negative) y than this is not floor-like
+/// and gets no support collider (walls, ceilings).
+pub const FLOOR_LIKE_NY: f32 = -0.5;
+
+/// One quadratic Bezier: start, control, end.
+pub type Quad = [Vec2; 3];
+
+pub mod contour;
+pub mod fit;
+pub mod grid;
+pub mod march;
+pub mod ops;
+pub mod support;
+pub mod terrain;
+
+pub use grid::{Bounds, Cell, Grid};
+pub use march::{march, March};
+pub use ops::{Collapse, Dig};
+pub use support::SupportChunk;
+pub use terrain::{OutlineSample, Terrain};
+
+/// The snow layer over one static terrain.
+#[derive(Clone, Debug)]
+pub struct Snow {
+    pub(crate) grid: Grid,
+    pub(crate) terrain: Terrain,
+}
+
+impl Snow {
+    /// An empty layer over `terrain`. The grid shares the terrain's bounds and
+    /// cell size, so mask lookups and snow sampling are always aligned.
+    pub fn new(terrain: Terrain) -> Self {
+        let grid = Grid::new(terrain.bounds(), terrain.cell());
+        Self { grid, terrain }
+    }
+
+    pub fn grid(&self) -> &Grid {
+        &self.grid
+    }
+
+    pub fn terrain(&self) -> &Terrain {
+        &self.terrain
+    }
+
+    pub fn bounds(&self) -> Bounds {
+        self.grid.bounds()
+    }
+
+    pub fn cell(&self) -> f32 {
+        self.grid.cell()
+    }
+
+    pub fn get_cell(&self, ix: i32, iy: i32) -> Cell {
+        self.grid.get(ix, iy)
+    }
+
+    /// Low-level write, clamped to the cell's area. Used by tests and tooling;
+    /// gameplay paths go through [`Snow::deposit`] and friends.
+    pub fn set_cell(&mut self, ix: i32, iy: i32, cell: Cell) {
+        self.grid.set(ix, iy, cell);
+    }
+
+    pub fn sample(&self, p: Vec2) -> Cell {
+        self.grid.sample(p)
+    }
+
+    /// The compression primitive: march along `normal` until air.
+    pub fn march(&self, p: Vec2, normal: Vec2) -> March {
+        march::march(&self.grid, &self.terrain, p, normal)
+    }
+
+    pub fn compressed_depth(&self, p: Vec2, normal: Vec2) -> f32 {
+        self.march(p, normal).compressed
+    }
+
+    pub fn visible_depth(&self, p: Vec2, normal: Vec2) -> f32 {
+        self.march(p, normal).visible
+    }
+
+    pub fn total_area(&self) -> f32 {
+        self.grid.total_area()
+    }
+
+    pub fn mass(&self) -> f32 {
+        self.grid.mass()
+    }
+
+    /// Closed visible contours (raw polylines) at [`CONTOUR_ISO`].
+    pub fn contours(&self) -> Vec<Vec<Vec2>> {
+        contour::contours(&self.grid, CONTOUR_ISO)
+    }
+
+    /// The same contours fitted to closed quadratic Bezier loops.
+    pub fn contour_quads(&self) -> Vec<Vec<Quad>> {
+        contour::contour_quads(&self.grid, CONTOUR_ISO)
+    }
+
+    /// All support chunks, built from the exact terrain outline.
+    pub fn support_chunks(&self) -> Vec<SupportChunk> {
+        support::chunks(self)
+    }
+}
+
+#[cfg(test)]
+mod tests;

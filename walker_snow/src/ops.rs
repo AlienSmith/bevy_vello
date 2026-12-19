@@ -1,0 +1,430 @@
+//! Local, closed-form edits to the snow field.
+//!
+//! - deposit: fill empty cells that touch solid or snow, nearest the contact
+//!   first, stretched along the surface;
+//! - compact: convert soft to hard at a rate, down to a per-cell residual; the
+//!   compressed height is invariant because the conversion happens in place;
+//! - cap: settle the soft snow above `SOFT_CAP_DEPTH` to hard at 10:1, which
+//!   also leaves the compressed height unchanged;
+//! - dig: remove soft first, then hard, up to a brush volume;
+//! - collapse: release snow that no longer connects to the terrain.
+//!
+//! Every operation returns the world box of the cells it changed, so the caller
+//! can rebuild only the visible/support chunks that overlap it.
+
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+
+use glam::Vec2;
+
+use crate::grid::{Bounds, Cell};
+use crate::Snow;
+use crate::{AIR_EPS, COMPRESS, SOFT_CAP_DEPTH};
+
+/// A deposit heap entry; `Ord` is reversed so `BinaryHeap` pops the nearest.
+#[derive(Clone, Copy, Debug)]
+struct Node {
+    d: f32,
+    ix: i32,
+    iy: i32,
+}
+
+impl PartialEq for Node {
+    fn eq(&self, other: &Self) -> bool {
+        self.d.total_cmp(&other.d) == Ordering::Equal && self.ix == other.ix && self.iy == other.iy
+    }
+}
+
+impl Eq for Node {}
+
+impl PartialOrd for Node {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Node {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .d
+            .total_cmp(&self.d)
+            .then_with(|| self.iy.cmp(&other.iy))
+            .then_with(|| self.ix.cmp(&other.ix))
+    }
+}
+
+/// What a dig removed.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Dig {
+    pub dirty: Option<Bounds>,
+    /// Removed visible area, px².
+    pub removed: f32,
+}
+
+/// What a collapse released.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Collapse {
+    pub dirty: Option<Bounds>,
+    /// Released visible area, px².
+    pub removed: f32,
+}
+
+impl Snow {
+    /// Fill empty cells near `contact`, spreading along the surface, until
+    /// `area` px² of soft snow has been placed.
+    ///
+    /// The normal points out of the surface (away from the solid). The deposit
+    /// never enters a solid cell and never exceeds a cell's area.
+    pub fn deposit(&mut self, contact: Vec2, normal: Vec2, area: f32) -> Option<Bounds> {
+        if area <= 0.0 {
+            return None;
+        }
+        let n = normal.try_normalize().unwrap_or(Vec2::NEG_Y);
+        let tangent = Vec2::new(-n.y, n.x);
+        let cell = self.grid.cell();
+        let cell_area = cell * cell;
+        let mut remaining = area;
+        let mut heap: BinaryHeap<Node> = BinaryHeap::new();
+        let mut best: HashMap<(i32, i32), f32> = HashMap::new();
+        let mut done: HashSet<(i32, i32)> = HashSet::new();
+        let mut dirty: Option<Bounds> = None;
+
+        let ctx = DepositCtx {
+            contact,
+            n,
+            tangent,
+        };
+
+        // Seed a small window around the contact; fall back to walking into the
+        // surface if the contact sits a little off it.
+        let (cix, ciy) = self.grid.cell_of(contact);
+        for dy in -2..=2 {
+            for dx in -2..=2 {
+                let (ix, iy) = (cix + dx, ciy + dy);
+                if self.eligible(ix, iy) {
+                    push_node(&self.grid, &ctx, &mut heap, &mut best, ix, iy);
+                }
+            }
+        }
+        if heap.is_empty() {
+            for k in 1..=8 {
+                let p = contact - n * (k as f32 * cell);
+                let (cx, cy) = self.grid.cell_of(p);
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        let (ix, iy) = (cx + dx, cy + dy);
+                        if self.eligible(ix, iy) {
+                            push_node(&self.grid, &ctx, &mut heap, &mut best, ix, iy);
+                        }
+                    }
+                }
+                if !heap.is_empty() {
+                    break;
+                }
+            }
+        }
+
+        while let Some(Node { d: _, ix, iy }) = heap.pop() {
+            if done.contains(&(ix, iy)) {
+                continue;
+            }
+            if !self.eligible(ix, iy) {
+                done.insert((ix, iy));
+                continue;
+            }
+            done.insert((ix, iy));
+            let c = self.grid.get(ix, iy);
+            let capacity = c.capacity() * cell_area;
+            if capacity <= 1e-5 {
+                continue;
+            }
+            let take = remaining.min(capacity);
+            if take <= 1e-6 {
+                break;
+            }
+            let frac = take / cell_area;
+            self.grid.set(ix, iy, Cell::new(c.soft + frac, c.hard));
+            remaining -= take;
+            grow(&mut dirty, cell_box(self, ix, iy));
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let (nx, ny) = (ix + dx, iy + dy);
+                if !self.grid.in_bounds(nx, ny) || self.terrain.is_solid_cell(nx, ny) {
+                    continue;
+                }
+                if !done.contains(&(nx, ny)) {
+                    push_node(&self.grid, &ctx, &mut heap, &mut best, nx, ny);
+                }
+            }
+            if remaining <= 1e-5 {
+                break;
+            }
+        }
+        dirty
+    }
+
+    /// Is `(ix, iy)` an empty-enough non-solid cell touching solid or snow?
+    fn eligible(&self, ix: i32, iy: i32) -> bool {
+        if !self.grid.in_bounds(ix, iy) || self.terrain.is_solid_cell(ix, iy) {
+            return false;
+        }
+        if self.grid.get(ix, iy).capacity() <= 1e-4 {
+            return false;
+        }
+        for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let (nx, ny) = (ix + dx, iy + dy);
+            if self.terrain.is_solid_cell(nx, ny) {
+                return true;
+            }
+            if self.grid.get(nx, ny).total() > AIR_EPS {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Compact the snow in a disk of `width` around `contact`, moving a
+    /// rate-limited amount of soft to hard. Stops at [`crate::RESIDUAL_SOFT`] per
+    /// cell, so repeated contacts converge and do nothing further.
+    pub fn compact(&mut self, contact: Vec2, normal: Vec2, width: f32, dt: f32) -> Option<Bounds> {
+        if dt <= 0.0 {
+            return None;
+        }
+        let n = normal.try_normalize().unwrap_or(Vec2::NEG_Y);
+        let cell = self.grid.cell();
+        let radius = (width.max(cell) * 0.5).max(cell * 0.5);
+        // Sit just outside the contact so a foot on the support reaches the soft
+        // snow above it rather than a solid cell below.
+        let center = contact + n * (cell * 0.5);
+        let (cix, ciy) = self.grid.cell_of(center);
+        let rc = (radius / cell).ceil() as i32 + 1;
+        let mut dirty = None;
+        let ds_max = (crate::COMPACT_RATE * dt).max(0.0);
+        for dy in -rc..=rc {
+            for dx in -rc..=rc {
+                let (ix, iy) = (cix + dx, ciy + dy);
+                if !self.grid.in_bounds(ix, iy) || self.terrain.is_solid_cell(ix, iy) {
+                    continue;
+                }
+                if (self.grid.center(ix, iy) - center).length() > radius {
+                    continue;
+                }
+                let c = self.grid.get(ix, iy);
+                if c.soft <= crate::RESIDUAL_SOFT + 1e-5 {
+                    continue;
+                }
+                let ds = ds_max.min(c.soft - crate::RESIDUAL_SOFT);
+                if ds <= 1e-6 {
+                    continue;
+                }
+                self.grid
+                    .set(ix, iy, Cell::new(c.soft - ds, c.hard + ds / COMPRESS));
+                grow(&mut dirty, cell_box(self, ix, iy));
+            }
+        }
+        dirty
+    }
+
+    /// Settle soft snow deeper than [`SOFT_CAP_DEPTH`] along each vertical
+    /// column above a solid cell. The excess becomes hard at 10:1, nearest the
+    /// solid first, leaving the top `SOFT_CAP_DEPTH` px soft.
+    ///
+    /// Prototype: vertical columns (the QA terrain is a height field). The
+    /// engine step generalises this to the normal rays used by support.
+    pub fn cap(&mut self) -> Option<Bounds> {
+        let cell = self.grid.cell();
+        let cols = self.grid.cols() as i32;
+        let rows = self.grid.rows() as i32;
+        let mut dirty = None;
+        for ix in 0..cols {
+            for iy in 0..rows {
+                if !self.terrain.is_solid_cell(ix, iy) {
+                    continue;
+                }
+                let above = iy - 1;
+                if above < 0 || self.terrain.is_solid_cell(ix, above) {
+                    continue;
+                }
+                if self.grid.get(ix, above).total() <= AIR_EPS {
+                    continue;
+                }
+                // Contiguous snow from the solid upward.
+                let mut run = Vec::new();
+                let mut y = above;
+                while y >= 0 && !self.terrain.is_solid_cell(ix, y) {
+                    if self.grid.get(ix, y).total() <= AIR_EPS {
+                        break;
+                    }
+                    run.push(y);
+                    y -= 1;
+                }
+                let soft_depth: f32 = run
+                    .iter()
+                    .map(|&sy| self.grid.get(ix, sy).soft * cell)
+                    .sum();
+                if soft_depth <= SOFT_CAP_DEPTH + 1e-3 {
+                    continue;
+                }
+                let mut excess = soft_depth - SOFT_CAP_DEPTH;
+                for &sy in &run {
+                    if excess <= 1e-4 {
+                        break;
+                    }
+                    let c = self.grid.get(ix, sy);
+                    let avail = c.soft * cell;
+                    let take = excess.min(avail);
+                    if take <= 1e-6 {
+                        continue;
+                    }
+                    let ds = take / cell;
+                    self.grid
+                        .set(ix, sy, Cell::new(c.soft - ds, c.hard + ds / COMPRESS));
+                    excess -= take;
+                    grow(&mut dirty, cell_box(self, ix, sy));
+                }
+            }
+        }
+        dirty
+    }
+
+    /// Remove snow inside a disk, soft first and then hard, up to `volume` px²
+    /// (or all that exists when `volume` is infinite). Never enters solid cells.
+    pub fn dig(&mut self, center: Vec2, radius: f32, volume: f32) -> Dig {
+        let cell = self.grid.cell();
+        let cell_area = cell * cell;
+        let (cix, ciy) = self.grid.cell_of(center);
+        let rc = (radius / cell).ceil() as i32 + 1;
+        let mut cells = Vec::new();
+        for dy in -rc..=rc {
+            for dx in -rc..=rc {
+                let (ix, iy) = (cix + dx, ciy + dy);
+                if !self.grid.in_bounds(ix, iy) || self.terrain.is_solid_cell(ix, iy) {
+                    continue;
+                }
+                let p = self.grid.center(ix, iy);
+                let d2 = (p - center).length_squared();
+                if d2 > radius * radius {
+                    continue;
+                }
+                if self.grid.get(ix, iy).total() <= AIR_EPS {
+                    continue;
+                }
+                cells.push((d2, ix, iy));
+            }
+        }
+        cells.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut remaining = if volume.is_finite() {
+            volume.max(0.0)
+        } else {
+            volume
+        };
+        let mut removed = 0.0;
+        let mut dirty = None;
+        for (_, ix, iy) in cells {
+            if remaining <= 1e-6 {
+                break;
+            }
+            let mut c = self.grid.get(ix, iy);
+            let soft_area = c.soft * cell_area;
+            let take = remaining.min(soft_area);
+            c.soft -= take / cell_area;
+            remaining -= take;
+            removed += take;
+            if remaining > 1e-6 {
+                let hard_area = c.hard * cell_area;
+                let take = remaining.min(hard_area);
+                c.hard -= take / cell_area;
+                remaining -= take;
+                removed += take;
+            }
+            self.grid.set(ix, iy, c);
+            grow(&mut dirty, cell_box(self, ix, iy));
+        }
+        Dig { dirty, removed }
+    }
+
+    /// Release snow that has no 4-connected path to a solid cell. Everything
+    /// released is cleared from the grid and reported in `removed`.
+    pub fn collapse(&mut self) -> Collapse {
+        let cols = self.grid.cols() as i32;
+        let rows = self.grid.rows() as i32;
+        let idx = |ix: i32, iy: i32| iy as usize * cols as usize + ix as usize;
+        let mut supported = vec![false; (cols * rows) as usize];
+        let mut queue = VecDeque::new();
+        for iy in 0..rows {
+            for ix in 0..cols {
+                let c = self.grid.get(ix, iy);
+                if c.total() <= AIR_EPS {
+                    continue;
+                }
+                let touches_solid = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                    .iter()
+                    .any(|(dx, dy)| self.terrain.is_solid_cell(ix + dx, iy + dy));
+                if touches_solid {
+                    supported[idx(ix, iy)] = true;
+                    queue.push_back((ix, iy));
+                }
+            }
+        }
+        while let Some((ix, iy)) = queue.pop_front() {
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let (nx, ny) = (ix + dx, iy + dy);
+                if !self.grid.in_bounds(nx, ny) || supported[idx(nx, ny)] {
+                    continue;
+                }
+                if self.grid.get(nx, ny).total() <= AIR_EPS {
+                    continue;
+                }
+                supported[idx(nx, ny)] = true;
+                queue.push_back((nx, ny));
+            }
+        }
+        let cell_area = self.grid.cell() * self.grid.cell();
+        let mut dirty = None;
+        let mut removed = 0.0;
+        for iy in 0..rows {
+            for ix in 0..cols {
+                let c = self.grid.get(ix, iy);
+                if c.total() <= AIR_EPS || supported[idx(ix, iy)] {
+                    continue;
+                }
+                removed += c.total() * cell_area;
+                self.grid.set(ix, iy, Cell::default());
+                grow(&mut dirty, cell_box(self, ix, iy));
+            }
+        }
+        Collapse { dirty, removed }
+    }
+}
+
+struct DepositCtx {
+    contact: Vec2,
+    n: Vec2,
+    tangent: Vec2,
+}
+
+fn push_node(
+    grid: &crate::grid::Grid,
+    ctx: &DepositCtx,
+    heap: &mut BinaryHeap<Node>,
+    best: &mut HashMap<(i32, i32), f32>,
+    ix: i32,
+    iy: i32,
+) {
+    let rel = grid.center(ix, iy) - ctx.contact;
+    let dn = rel.dot(ctx.n);
+    let dt = rel.dot(ctx.tangent);
+    let d = (dt * crate::DEPOSIT_TANGENT_WEIGHT).powi(2) + dn * dn;
+    let key = (ix, iy);
+    if best.get(&key).is_none_or(|&b| d < b - 1e-6) {
+        best.insert(key, d);
+        heap.push(Node { d, ix, iy });
+    }
+}
+
+fn grow(dirty: &mut Option<Bounds>, b: Bounds) {
+    *dirty = Some(dirty.map_or(b, |d| d.union(b)));
+}
+
+fn cell_box(snow: &Snow, ix: i32, iy: i32) -> Bounds {
+    Bounds::of_cells(&snow.grid, ix, iy, ix, iy)
+}

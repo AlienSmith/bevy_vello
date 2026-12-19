@@ -1,7 +1,8 @@
 # Snow layer: a diggable, compressible snow skin on the terrain
 
-Status: design agreed in discussion, nothing implemented. Written for the engineers (and
-future us) who will build it; the decisions below were settled with the game's owner.
+Status: design agreed in discussion; step 1 (pure prototype + preview + invariant tests)
+implemented in `walker_snow` on 2026-12-19. Steps 2-8 pending. Written for the engineers
+(and future us) who will build it; the decisions below were settled with the game's owner.
 
 ## Why
 
@@ -122,6 +123,38 @@ the new chunks.
 If step 1 shows the contour is ragged against curved terrain at 5 px, the fallback is a column
 model with exact terrain heights for floors plus a rotated row model for steep faces. We would
 rather learn that in the prototype than after step 4.
+
+## Prototype status (step 1)
+
+Implemented 2026-12-19 in `walker_snow` (pure Rust, no Bevy): a dense 10 px grid of
+soft/hard area fractions; exact height-field and rectangle outlines; deposit (sticky,
+surface-stretched heap), compact (rate-limited to a per-cell residual), soft cap, dig and
+collapse; visible marching-squares contours (even-odd, two Chaikin passes, quadratic
+fit); support chunks from the normal-ray compressed depth. The invariants below are unit
+tests. `examples/preview.rs` writes `tmp/snow/preview-*.svg`.
+
+Release timings on the 2400 px noise map, 10 px cells: deposit x20 47 µs, cap 14 µs,
+full-map contour 114 µs, all support chunks 52 µs, compact x100 10 µs. Full-map rebuilds
+are already cheap; dirty-AABB rebuilds will make the engine step cheaper still.
+
+**Finding from the preview.** At iso 0.5 on 10 px area fractions, an interface cell with
+`total < 0.5` has no contour. A compacted cell at the 0.3 residual has `total ≈ 0.37`,
+so a footprint in shallow snow loses its centre (`preview-2-footprint.svg`) even though
+the state and the support are correct. This is exactly the sub-cell/PLIC problem flagged
+above. Before the engine visual step, add per-cell interface reconstruction (PLIC/SLIC)
+or an equivalent density-to-surface pass; smoothing cannot recover the missing area.
+(The 10 px cell size itself is fine: the terrain-facing side is exact and the fitted
+curves are smooth.)
+
+Prototype simplifications to carry into the next step:
+
+- the soft cap scans vertical columns (the QA terrain is a height field); generalise it to
+  the same normal rays the support uses;
+- compaction converts soft to hard in place rather than moving the hard to the nearest
+  solid cell; both preserve the compressed height, but the latter is the physical ordering
+  for digging;
+- contours and support rebuild the whole map; every operation returns a dirty AABB and
+  support chunks share endpoints, so the engine glue can rebuild locally.
 
 ## Invariants (tests)
 

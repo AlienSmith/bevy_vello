@@ -1,0 +1,266 @@
+//! Invariants from `plans/snow-layer-design.md`.
+
+use glam::Vec2;
+
+use crate::grid::{Bounds, Cell};
+use crate::*;
+
+const SURFACE: f32 = 312.0;
+
+fn flat() -> Snow {
+    let bounds = Bounds::new(Vec2::new(-200.0, 200.0), Vec2::new(200.0, 400.0));
+    let terrain = Terrain::heightfield(bounds, 10.0, 2.0, |_| SURFACE);
+    Snow::new(terrain)
+}
+
+fn base(x: f32) -> Vec2 {
+    Vec2::new(x, SURFACE)
+}
+
+#[test]
+fn deposit_conserves_visible_area() {
+    let mut snow = flat();
+    let before = snow.total_area();
+    let dirty = snow
+        .deposit(base(0.0), Vec2::NEG_Y, 452.0)
+        .expect("deposit");
+    let placed = snow.total_area() - before;
+    assert!((placed - 452.0).abs() < 1.0, "placed {placed}");
+    assert!(dirty.min.x < 0.0 && dirty.max.x > 0.0);
+    // Every cell that received snow is inside the reported dirty box.
+    for (ix, iy, c) in snow.grid().iter() {
+        if c.total() > 0.0 {
+            let p = snow.grid().center(ix, iy);
+            assert!(
+                dirty.contains(p),
+                "cell {ix},{iy} at {p:?} outside {dirty:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn compaction_keeps_the_support_and_stops_at_the_residual() {
+    let mut snow = flat();
+    // One full soft cell directly above the solid.
+    snow.set_cell(20, 10, Cell::new(1.0, 0.0));
+    let contact = Vec2::new(5.0, SURFACE);
+    let before = snow.march(contact, Vec2::NEG_Y);
+    let mass_before = snow.mass();
+    let support_before = snow.support_chunks();
+
+    let dirty = snow
+        .compact(contact, Vec2::NEG_Y, 20.0, 0.5)
+        .expect("first contact compacts");
+    assert!(dirty.contains(Vec2::new(5.0, 305.0)));
+
+    let after = snow.march(contact, Vec2::NEG_Y);
+    assert!(
+        (after.compressed - before.compressed).abs() < 1e-3,
+        "compressed {} -> {}",
+        before.compressed,
+        after.compressed
+    );
+    // 3.0/s * 0.5 s = 1.5, capped at 1.0 - 0.3 = 0.7; visible drops 0.9 * 0.7 * 10.
+    assert!(
+        (before.visible - after.visible - 6.3).abs() < 1e-2,
+        "visible {} -> {}",
+        before.visible,
+        after.visible
+    );
+    assert!((snow.mass() - mass_before).abs() < 1e-2);
+
+    // Cell-level invariant, and the support curve did not move at all.
+    let cell = snow.get_cell(20, 10);
+    assert!((cell.compressed() - 0.1).abs() < 1e-5, "{cell:?}");
+    assert!((cell.soft - RESIDUAL_SOFT).abs() < 1e-5, "{cell:?}");
+    let support_after = snow.support_chunks();
+    for (a, b) in support_before.iter().zip(support_after.iter()) {
+        for (pa, pb) in a.points.iter().zip(b.points.iter()) {
+            assert!((*pa - *pb).length() < 1e-4, "{pa:?} != {pb:?}");
+        }
+    }
+
+    // At the residual the same contact is a no-op.
+    assert!(snow.compact(contact, Vec2::NEG_Y, 20.0, 0.5).is_none());
+}
+
+#[test]
+fn the_soft_cap_preserves_the_compressed_depth() {
+    let mut snow = flat();
+    // Three full soft cells -> 30 px visible, 3 px compressed.
+    for iy in 8..=10 {
+        snow.set_cell(20, iy, Cell::new(1.0, 0.0));
+    }
+    let contact = Vec2::new(5.0, SURFACE);
+    let before = snow.march(contact, Vec2::NEG_Y);
+    let support_before = snow.support_chunks();
+    assert!((before.visible - 30.0).abs() < 1e-3);
+    assert!((before.compressed - 3.0).abs() < 1e-3);
+
+    let dirty = snow.cap().expect("the cap settled snow");
+    assert!(dirty.contains(Vec2::new(5.0, 295.0)));
+    let after = snow.march(contact, Vec2::NEG_Y);
+    assert!(
+        (after.compressed - before.compressed).abs() < 1e-3,
+        "compressed {} -> {}",
+        before.compressed,
+        after.compressed
+    );
+    // 16 px soft remain plus the 1.4 px of hard formed by settling.
+    assert!(
+        (after.visible - 17.4).abs() < 1e-3,
+        "visible {}",
+        after.visible
+    );
+    let soft: f32 = (8..=10).map(|iy| snow.get_cell(20, iy).soft * 10.0).sum();
+    assert!((soft - SOFT_CAP_DEPTH).abs() < 1e-3, "soft {soft}");
+    let support_after = snow.support_chunks();
+    for (a, b) in support_before.iter().zip(support_after.iter()) {
+        for (pa, pb) in a.points.iter().zip(b.points.iter()) {
+            assert!((*pa - *pb).length() < 1e-4);
+        }
+    }
+}
+
+#[test]
+fn dig_removes_the_brush_volume_or_all_that_exists() {
+    let mut snow = flat();
+    snow.deposit(base(0.0), Vec2::NEG_Y, 700.0);
+    let before = snow.total_area();
+    let dig = snow.dig(Vec2::new(0.0, 305.0), 20.0, 200.0);
+    assert!(
+        (dig.removed - 200.0).abs() < 1e-2,
+        "removed {}",
+        dig.removed
+    );
+    assert!((snow.total_area() - (before - dig.removed)).abs() < 1e-2);
+
+    // An unbounded brush over the whole mound takes everything left in it.
+    let left = snow.total_area();
+    let all = snow.dig(Vec2::new(0.0, 305.0), 100.0, f32::INFINITY);
+    assert!(
+        (left - all.removed).abs() < 1e-2,
+        "{} vs {left}",
+        all.removed
+    );
+    assert!(snow.total_area() < 1e-3);
+}
+
+#[test]
+fn collapse_releases_only_snow_with_no_path_to_the_ground() {
+    let mut snow = flat();
+    snow.set_cell(20, 10, Cell::new(1.0, 0.0)); // touches the solid
+    snow.set_cell(20, 5, Cell::new(1.0, 0.0)); // floating
+    let c = snow.collapse();
+    assert!((c.removed - 100.0).abs() < 1e-3, "removed {}", c.removed);
+    assert!(snow.get_cell(20, 10).total() > 0.99);
+    assert!(snow.get_cell(20, 5).is_empty());
+}
+
+#[test]
+fn the_visible_contour_is_closed_and_matches_the_snow_area() {
+    let mut snow = flat();
+    snow.deposit(base(0.0), Vec2::NEG_Y, 900.0);
+    let loops = snow.contours();
+    assert!(!loops.is_empty());
+    let contour_area: f32 = loops.iter().map(|l| fit::closed_area(l).abs()).sum();
+    let snow_area = snow.total_area();
+    assert!(
+        (contour_area - snow_area).abs() < snow_area * 0.2,
+        "contour {contour_area} vs snow {snow_area}"
+    );
+
+    let quads = snow.contour_quads();
+    assert!(!quads.is_empty());
+    for q in &quads {
+        let start = q[0][0];
+        let end = q[q.len() - 1][2];
+        assert!((start - end).length() < 1e-4, "open quad loop");
+    }
+}
+
+#[test]
+fn support_with_no_snow_is_exactly_the_base_surface() {
+    let snow = flat();
+    let chunks = snow.support_chunks();
+    assert!(!chunks.is_empty());
+    let mut sampled = 0;
+    for c in &chunks {
+        assert!(!c.usable());
+        for p in &c.points {
+            assert!((p.y - SURFACE).abs() < 1e-3, "{p:?}");
+            sampled += 1;
+        }
+    }
+    assert!(sampled > 100);
+}
+
+#[test]
+fn a_deposit_lifts_the_support_by_the_compressed_amount() {
+    let mut snow = flat();
+    snow.deposit(base(0.0), Vec2::NEG_Y, 900.0);
+    let chunks = snow.support_chunks();
+    assert!(chunks.iter().any(|c| c.usable()));
+    let lifted = chunks
+        .iter()
+        .flat_map(|c| c.points.iter())
+        .filter(|p| p.y < SURFACE - 0.5)
+        .count();
+    assert!(lifted > 5, "support did not lift ({lifted} points)");
+}
+
+#[test]
+fn the_soft_and_hard_fractions_cannot_exceed_a_cell() {
+    let mut snow = flat();
+    snow.set_cell(20, 10, Cell::new(0.9, 0.9));
+    let c = snow.get_cell(20, 10);
+    assert!(c.total() <= 1.0 + 1e-6, "{c:?}");
+}
+
+#[test]
+#[ignore = "timing only; run with --release --ignored"]
+fn timings_on_the_noise_map() {
+    use std::time::Instant;
+    use walker_terrain::{FbmHeightMap, HeightMapSource};
+
+    let height = FbmHeightMap::default();
+    let bounds = Bounds::new(Vec2::new(-1200.0, 100.0), Vec2::new(1200.0, 400.0));
+    let surface = |x: f32| height.height(x);
+    let terrain = Terrain::heightfield(bounds, DEFAULT_CELL, DEFAULT_OUTLINE_STEP, surface);
+    let mut snow = Snow::new(terrain);
+
+    let t = Instant::now();
+    for i in 0..20 {
+        let x = -1000.0 + i as f32 * 100.0;
+        snow.deposit(Vec2::new(x, surface(x)), Vec2::NEG_Y, 452.0);
+    }
+    let deposit = t.elapsed();
+
+    let t = Instant::now();
+    snow.cap();
+    let cap = t.elapsed();
+
+    let t = Instant::now();
+    let loops = snow.contours();
+    let contour = t.elapsed();
+
+    let t = Instant::now();
+    let chunks = snow.support_chunks();
+    let support = t.elapsed();
+
+    let t = Instant::now();
+    for _ in 0..100 {
+        snow.compact(Vec2::new(0.0, surface(0.0)), Vec2::NEG_Y, 20.0, 1.0 / 90.0);
+    }
+    let compact = t.elapsed();
+
+    println!(
+        "deposit x20 {deposit:?}, cap {cap:?}, contour {contour:?}, support {support:?}, \
+         compact x100 {compact:?} ({} loops, {} support chunks)",
+        loops.len(),
+        chunks.len()
+    );
+    assert!(!loops.is_empty());
+    assert!(!chunks.is_empty());
+}
