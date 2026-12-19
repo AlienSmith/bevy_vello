@@ -228,6 +228,20 @@ tools/physics-qa/run_walker_qa.sh snow $COMMON \
   maps, splash replacement, dirty chunk updates, dig/absorb, and deeper support tests. See
   [`walker_snow/KNOWN_LIMITS.md`](../../walker_snow/KNOWN_LIMITS.md).
 
+To walk on snow, replace the test mounds with a uniform layer
+(`SNOW_LAYER=<soft px>` fills every column above the terrain):
+
+```bash
+COMMON="WALK_HIP_HEIGHT=88 JOINT_GUARD=1 KINEMATIC=0 WALK_FORCE_KP=2000.0 SWING_TS=0.28 SCRIPT=plans/snow_walk_script.json"
+tools/physics-qa/run_walker_qa.sh snowwalk $COMMON MAP=flat SNOW=1 SNOW_LAYER=60
+```
+
+The soft cap settles 60 px of soft fill to ~6 px of compressed support under ~20 px of
+visible snow. Over the 5 s walk (hip x 174 → 747) the last-second means are feet y ≈ 303
+against ~311.5 on bare floor, hip y ≈ 200 against ~209, grounded 0.96: the walker crosses
+the layer at the commanded speed and the visible snow covers its feet. Deeper 15/30 px
+support layers are not tried yet.
+
 Outputs per run, under `tmp/walker_qa/`: `<tag>.hips_feet.png` (hip and feet),
 `<tag>.upper_body.png` (waist, chest and hands in px; the mocap phase is shaded
 orange), `<tag>.body.png` (whole-body snapshots with the

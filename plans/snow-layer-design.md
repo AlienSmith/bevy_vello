@@ -116,7 +116,8 @@ the new chunks.
    character; splash replacement and dirty rebuilds pending.*
 4. Support colliders in chunks; the walker standing and walking on a snow bump; hip and foot
    traces at 6, 15 and 30 px. *Started: closed static bands per usable chunk, rebuilt whole;
-   the test mound lifts the feet ~3 px; deeper bumps and walking on them pending.*
+   a uniform ~6 px compressed layer is walked across cleanly; the 15/30 px layers and
+   walking on discrete bumps are pending.*
 5. Compaction from foot contact.
 6. Dig tool; removed area through the fracture code; collapse.
 7. Pieces at rest absorbed back into the layer (snow conserved).
@@ -158,8 +159,10 @@ scene above the character, spawns a closed static support band per usable chunk,
 deposits a ball's area once per ball on its first hit after release. Test mounds at
 x = ±300 show the layer; a 4000 px² mound at the v10 feet (x ≈ 190) makes the walker stand
 on the compressed support — measured feet rise from ~311.5 to 308.5 and hip from ~209 to
-206 in the pitch run. Still open: other maps, replacing the splash's wall paint,
-dirty-region rebuilds, and deeper support tests (6/15/30 px).
+206 in the pitch run. A uniform layer (`SNOW_LAYER=60`, ~6 px compressed support under
+~20 px visible) is walked across at the commanded speed with grounded 0.96 (feet ≈303,
+hip ≈200). Still open: other maps, replacing the splash's wall paint, dirty-region
+rebuilds, and the deeper 15/30 px support layers.
 
 The full list of approximations and missing integration is in
 [`walker_snow/KNOWN_LIMITS.md`](../walker_snow/KNOWN_LIMITS.md). Prototype simplifications

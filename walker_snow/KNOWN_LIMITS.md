@@ -69,13 +69,18 @@ and what the next steps must add. It is the honest companion to the invariants i
 - **The engine integration is a first slice.** `walker_qa` with `SNOW=1` builds the layer
   over the **flat or FBM** map, adds `WALL_X`, draws the visible shape at `z = 105`,
   spawns a support collider per usable chunk, and deposits a ball's area once per ball on
-  its first hit after release. Other maps log a warning and ignore `SNOW`. The standalone
-  SVG preview remains the fast iteration path.
+  its first hit after release. `SNOW_LAYER=<soft px>` replaces the test mounds with a
+  uniform layer for the walking test. Other maps log a warning and ignore `SNOW`. The
+  standalone SVG preview remains the fast iteration path.
 - **Support colliders are rebuilt whole.** Every usable chunk becomes a closed static band
   (support top + 40 px into the ground). A deposit despawns and respawns all of them with
   the visual; if the walker is standing on one when that happens, the despawn and respawn
   land in one command batch rather than as a frame gap, but there is no per-chunk update
   yet.
+- **Walking is tested on a uniform layer only.** `SNOW_LAYER=60` settles to ~6 px of
+  compressed support; the walk crosses it at the commanded speed (feet ≈303 vs 311.5,
+  hip ≈200 vs 209, grounded 0.96). The 15/30 px layers and walking onto/off discrete bumps
+  are not tried yet.
 - **The whole visual scene is rebuilt on a deposit.** No dirty chunking in the engine yet;
   fine at this scale, but a footprint should re-encode one patch later.
 - **The snow draws over the character, not under it.** The view is above the character root

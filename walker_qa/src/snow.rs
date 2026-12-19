@@ -6,6 +6,11 @@
 //! layer; the one at the v10 spawn pose makes the walker stand on it. A thrown
 //! ball deposits its area at the first hard hit after the release.
 //!
+//! `SNOW_LAYER=<px>` replaces the test mounds with a uniform soft layer of that
+//! thickness over the whole map (settled by `cap`, so 60 px of soft becomes
+//! ~6 px of compressed support under ~20 px of visible snow). That is the mode
+//! for walking on snow.
+//!
 //! Coordinates: `walker_snow` is physics y-down; Bevy is y-up. The scene entity
 //! has an identity local transform at `z = 105`, so the layer draws above the
 //! character (z = 100) and the terrain (z = 0): a foot sunk into snow is covered
@@ -24,7 +29,7 @@ use bevy_vello::{
     VelloCollider, VelloScene, VelloSceneBundle,
 };
 
-use walker_snow::{Bounds, Snow, Terrain, DEFAULT_CELL};
+use walker_snow::{Bounds, Cell, Snow, Terrain, DEFAULT_CELL};
 
 use crate::ball::{Ball, Phase};
 use crate::maps::{FbmTerrain, FOOT_SURFACE_Y};
@@ -133,8 +138,13 @@ pub fn setup_snow(mut commands: Commands, map: Res<crate::maps::Map>) {
     }
 
     let mut snow = Snow::new(terrain);
-    for (contact, area) in tests {
-        snow.deposit(contact, Vec2::NEG_Y, area);
+    let layer_px = crate::env::env_f32("SNOW_LAYER").unwrap_or(0.0).max(0.0);
+    if layer_px > 0.0 {
+        fill_layer(&mut snow, layer_px);
+    } else {
+        for (contact, area) in tests {
+            snow.deposit(contact, Vec2::NEG_Y, area);
+        }
     }
     snow.cap();
 
@@ -155,13 +165,44 @@ pub fn setup_snow(mut commands: Commands, map: Res<crate::maps::Map>) {
         SnowView,
     ));
     info!(
-        "snow: layer over '{}' ({} x {} px, {:.0} px² visible, {} support chunks)",
+        "snow: layer over '{}' ({} x {} px, {} soft layer, {:.0} px² visible, {} support chunks)",
         map.name(),
         SNOW_BOUNDS.width(),
         SNOW_BOUNDS.height(),
+        if layer_px > 0.0 {
+            format!("{layer_px:.0} px")
+        } else {
+            "test mounds".to_string()
+        },
         visible,
         chunks
     );
+}
+
+/// Fill a uniform vertical soft layer `thickness` px thick above the top solid
+/// cell of every column. `cap` then settles it: 60 px of soft fill becomes about
+/// 6 px of compressed support under ~20 px of visible snow.
+fn fill_layer(snow: &mut Snow, thickness: f32) {
+    let cell = snow.cell();
+    let cols = snow.grid().cols() as i32;
+    let rows = snow.grid().rows() as i32;
+    for ix in 0..cols {
+        let top = (0..rows).find(|&iy| snow.terrain().is_solid_cell(ix, iy));
+        let Some(top) = top else { continue };
+        let mut remaining = thickness;
+        let mut iy = top - 1;
+        while remaining > 1e-3 && iy >= 0 {
+            if snow.terrain().is_solid_cell(ix, iy) {
+                break;
+            }
+            let take = remaining.min(cell);
+            let frac = take / cell;
+            let c = snow.get_cell(ix, iy);
+            snow.set_cell(ix, iy, Cell::new((c.soft + frac).min(1.0), c.hard));
+            remaining -= take;
+            iy -= 1;
+        }
+    }
 }
 
 /// Ball observer: deposit the ball's area on the first hard hit after release.
