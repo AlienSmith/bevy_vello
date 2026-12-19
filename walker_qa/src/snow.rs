@@ -2,9 +2,9 @@
 //! colliders, and fill it from ball hits.
 //!
 //! This is plan steps 3-6 (partial). The layer is built over the static map: the
-//! flat floor or the FBM height field, plus `WALL_X` when set. Three startup
-//! mounds show the layer; the one at the v10 spawn pose makes the walker stand on
-//! it. A thrown ball deposits its area at the first hard hit after the release, a
+//! flat floor, the FBM height field, or the slope-matched staircase (anything
+//! exposing a `HeightMapSource`), plus `WALL_X` when set. Three startup mounds
+//! show the layer; the one at the v10 spawn pose makes the walker stand on it. A thrown ball deposits its area at the first hard hit after the release, a
 //! foot presses the snow it stands in (footprint compaction), and the mocap
 //! squash-and-pick digs a handful at the hand (direct removal; collapse and
 //! pieces are later steps).
@@ -107,13 +107,12 @@ const DIG_REARM_ABOVE: f32 = 20.0;
 /// samples): a wide window averages a whole print away and the surface goes
 /// flat.
 const DEPTH_SMOOTH_RADIUS: usize = 4;
+/// Below this column depth a sample counts as bare; the drawn band pinches to
+/// the terrain and the top stroke breaks.
+const DEPTH_EPS: f32 = 0.05;
 
 fn snow_fill() -> peniko::Color {
     peniko::Color::rgba(0.82, 0.90, 1.0, 0.95)
-}
-
-fn snow_stroke() -> peniko::Color {
-    peniko::Color::rgba(0.24, 0.44, 0.72, 0.9)
 }
 
 pub fn enabled() -> bool {
@@ -211,9 +210,23 @@ pub fn setup_snow(mut commands: Commands, map: Res<crate::maps::Map>) {
                 tests.push((Vec2::new(x, height.height(x)), area));
             }
         }
+        crate::maps::Map::SlopeStairs(map) => {
+            // The staircase is a height field like FBM; its sharp treads/risers
+            // become floor-like support runs on the treads, and the base terrain
+            // keeps its own colliders under each riser.
+            let height = crate::maps::TerrainProvider::height_map(map);
+            terrain = Terrain::heightfield(SNOW_BOUNDS, DEFAULT_CELL, OUTLINE_STEP, |x| {
+                height.height(x)
+            });
+            // Test mounds only on the floor before the flight; the treads are
+            // the stair test itself (walk them with `SNOW_LAYER`).
+            for (x, area) in [(-300.0, SIDE_AREA), (FEET_X, FOOT_AREA)] {
+                tests.push((Vec2::new(x, height.height(x)), area));
+            }
+        }
         other => {
             warn!(
-                "snow: map '{}' is not supported yet (flat and fbm only); SNOW=1 ignored",
+                "snow: map '{}' is not supported yet (flat, fbm, slope_stairs); SNOW=1 ignored",
                 other.name()
             );
             return;
@@ -707,52 +720,20 @@ fn pt(p: Vec2) -> kurbo::Point {
 
 fn build_scene(snow: &Snow) -> VelloScene {
     let mut scene = VelloScene::default();
-
-    // One smooth band per snow run over each floor-like terrain outline span,
-    // between the terrain surface and the visible snow depth along its outward
-    // normal. The depth is `Snow::column_depth`, the run's summed cell *area*,
-    // so the top follows a sloped terrain continuously. Tracing the cell tops
-    // instead quantises the surface to the 10 px rows: on the FBM map the flat
-    // tops of those rows read as intentional terraces.
     let mut body = kurbo::BezPath::new();
-    let mut top_edge = kurbo::BezPath::new();
-    for samples in snow.terrain().outlines() {
-        let mut i = 0;
-        while i < samples.len() {
-            if !samples[i].floor_like {
-                i += 1;
-                continue;
-            }
-            let start = i;
-            while i + 1 < samples.len() && samples[i + 1].floor_like {
-                i += 1;
-            }
-            let run = &samples[start..=i];
-            let depths: Vec<f32> = run.iter().map(|s| snow.column_depth(s.p)).collect();
 
-            // Snow sub-runs: prints and digs change the depth cell by cell, so
-            // split on bare samples and keep one on each side. The smoothed top
-            // then lands on the bare ground at a dug lip instead of ending in
-            // mid-air (or bridging across the hole).
-            let mut j = 0;
-            while j < run.len() {
-                if depths[j] <= 0.05 {
-                    j += 1;
-                    continue;
-                }
-                let lo = j;
-                while j + 1 < run.len() && depths[j + 1] > 0.05 {
-                    j += 1;
-                }
-                let lo = lo.saturating_sub(1);
-                let hi = (j + 1).min(run.len() - 1);
-                let softened = smooth_depths(&depths[lo..=hi], DEPTH_SMOOTH_RADIUS);
-                add_snow_band(&mut body, &mut top_edge, &run[lo..=hi], &softened);
-                j += 1;
-            }
-            i += 1;
+    // A height-field outline is left-to-right and gets one connected band: the
+    // snow stays joined across steps instead of being drawn as one island per
+    // tread. Closed outlines (the `WALL_X` rectangle) have no single-valued top
+    // profile, so they keep the per-run path.
+    for samples in snow.terrain().outlines() {
+        if is_open_heightfield(samples) {
+            add_outline_band(&mut body, snow, samples);
+        } else {
+            add_run_bands(&mut body, snow, samples);
         }
     }
+
     if !body.elements().is_empty() {
         scene.fill(
             peniko::Fill::NonZero,
@@ -762,17 +743,188 @@ fn build_scene(snow: &Snow) -> VelloScene {
             &body,
         );
     }
-    if !top_edge.elements().is_empty() {
-        scene.stroke(
-            &kurbo::Stroke::new(1.0),
-            kurbo::Affine::IDENTITY,
-            snow_stroke(),
-            None,
-            &top_edge,
-        );
-    }
 
     scene
+}
+
+/// A left-to-right height-field outline: x never decreases. Its snow surface is
+/// one profile, so it can be drawn as a single band.
+fn is_open_heightfield(samples: &[walker_snow::OutlineSample]) -> bool {
+    samples.len() >= 2 && samples.windows(2).all(|w| w[1].p.x >= w[0].p.x - 1e-3)
+}
+
+/// True when this sample's top stands clear of the terrain beneath it.
+fn top_is_snow(top: Option<Vec2>, base: Vec2) -> bool {
+    top.is_some_and(|t| (t - base).length() > DEPTH_EPS)
+}
+
+/// Inclusive index spans of a depth profile above [`DEPTH_EPS`].
+fn snow_spans(depths: &[f32]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < depths.len() {
+        if depths[i] <= DEPTH_EPS {
+            i += 1;
+            continue;
+        }
+        let lo = i;
+        while i + 1 < depths.len() && depths[i + 1] > DEPTH_EPS {
+            i += 1;
+        }
+        spans.push((lo, i));
+        i += 1;
+    }
+    spans
+}
+
+/// One band over a whole left-to-right height-field outline.
+///
+/// Every sample gets a top point. Floor-like snow spans use [`top_profile`]; a
+/// non-floor span (a riser) between two snow tops is interpolated across; bare
+/// samples stay on the terrain. Filling between the full outline and this
+/// profile draws the field's union, so the snow is connected through a step
+/// instead of ending in one island per tread. The cell field is genuinely
+/// connected there whenever the layer is thicker than the riser; where both
+/// sides are bare the profile stays on the ground and no bridge is drawn.
+fn add_outline_band(
+    body: &mut kurbo::BezPath,
+    snow: &Snow,
+    samples: &[walker_snow::OutlineSample],
+) {
+    let n = samples.len();
+    let depths: Vec<f32> = samples.iter().map(|s| snow.column_depth(s.p)).collect();
+    let mut top: Vec<Option<Vec2>> = vec![None; n];
+    let mut drops: Vec<usize> = Vec::new();
+
+    // 1. Floor-like snow spans, shaped by the same filter as the per-run path.
+    let mut i = 0;
+    while i < n {
+        if !samples[i].floor_like {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i + 1 < n && samples[i + 1].floor_like {
+            i += 1;
+        }
+        let end = i;
+        let run = &samples[start..=end];
+        let run_depths = &depths[start..=end];
+        for (lo, hi) in snow_spans(run_depths) {
+            let lo = lo.saturating_sub(1);
+            let hi = (hi + 1).min(run.len() - 1);
+            for (offset, p) in top_profile(&run[lo..=hi], &run_depths[lo..=hi])
+                .into_iter()
+                .enumerate()
+            {
+                top[start + lo + offset] = Some(p);
+            }
+        }
+        i = end + 1;
+    }
+
+    // 2. Non-floor spans (risers) between two snow tops: drop the top at the
+    //    same sample gap where the terrain itself drops, so the snow keeps the
+    //    step's steep face instead of ramping across it. If either side is bare
+    //    there is no field bridge, so leave the span on the terrain.
+    let mut i = 0;
+    while i < n {
+        if samples[i].floor_like {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < n && !samples[i].floor_like {
+            i += 1;
+        }
+        let end = i - 1;
+        if start > 0 && i < n {
+            let left = top[start - 1].filter(|t| top_is_snow(Some(*t), samples[start - 1].p));
+            let right = top[i].filter(|t| top_is_snow(Some(*t), samples[i].p));
+            if let (Some(a), Some(b)) = (left, right) {
+                // The base's largest y jump over this span is the riser.
+                let mut drop = start;
+                let mut biggest = 0.0;
+                for k in start..=i {
+                    let dy = (samples[k].p.y - samples[k - 1].p.y).abs();
+                    if dy > biggest {
+                        biggest = dy;
+                        drop = k;
+                    }
+                }
+                // Keep the riser sample's own x: copying the neighbour's whole
+                // point would shift the riser, drawing the step face wider than
+                // the terrain's own 2 px face.
+                for idx in start..=end {
+                    let y = if idx < drop { a.y } else { b.y };
+                    top[idx] = Some(Vec2::new(samples[idx].p.x, y));
+                }
+                drops.push(drop);
+            }
+        }
+    }
+
+    // 3. One fill between the full outline and the shaped top. A bare sample's
+    //    top is the terrain, so the profile pinches there instead of crossing a
+    //    dug hole. The treads are smoothed independently and joined by a
+    //    straight riser: smoothing across a drop would round the step into a
+    //    ramp, visibly shallower than the terrain's own riser.
+    let tops: Vec<Vec2> = (0..n)
+        .map(|idx| top[idx].unwrap_or(samples[idx].p))
+        .collect();
+    let mut top_points: Vec<Vec2> = Vec::with_capacity(n);
+    let mut seg_start = 0;
+    for &drop in drops.iter().chain(std::iter::once(&n)) {
+        let seg_end = drop.saturating_sub(1);
+        if seg_start <= seg_end {
+            top_points.extend(smooth_open(&tops[seg_start..=seg_end], 2));
+        }
+        seg_start = drop;
+    }
+    let Some(top_last) = top_points.last() else {
+        return;
+    };
+    body.move_to(pt(samples[0].p));
+    for s in &samples[1..] {
+        body.line_to(pt(s.p));
+    }
+    body.line_to(pt(*top_last));
+    for p in top_points.iter().rev() {
+        body.line_to(pt(*p));
+    }
+    body.close_path();
+}
+
+/// Fallback for closed outlines: one band per floor-like run (and per snow span
+/// inside it). Used for the `WALL_X` rectangle, whose top is not a
+/// single-valued profile of x.
+fn add_run_bands(
+    body: &mut kurbo::BezPath,
+    snow: &Snow,
+    samples: &[walker_snow::OutlineSample],
+) {
+    let mut i = 0;
+    while i < samples.len() {
+        if !samples[i].floor_like {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i + 1 < samples.len() && samples[i + 1].floor_like {
+            i += 1;
+        }
+        let run = &samples[start..=i];
+        let depths: Vec<f32> = run.iter().map(|s| snow.column_depth(s.p)).collect();
+        // Prints and digs change the depth cell by cell, so split on bare
+        // samples and keep one on each side. The smoothed top then lands on the
+        // bare ground at a dug lip instead of ending in mid-air.
+        for (lo, hi) in snow_spans(&depths) {
+            let lo = lo.saturating_sub(1);
+            let hi = (hi + 1).min(run.len() - 1);
+            add_snow_band(body, &run[lo..=hi], &depths[lo..=hi]);
+        }
+        i += 1;
+    }
 }
 
 /// Add one curved snow band: the top is the outline sample lifted by its column
@@ -780,15 +932,10 @@ fn build_scene(snow: &Snow) -> VelloScene {
 /// exact terrain outline. `depths` runs parallel to `run`.
 fn add_snow_band(
     body: &mut kurbo::BezPath,
-    top_edge: &mut kurbo::BezPath,
     run: &[walker_snow::OutlineSample],
     depths: &[f32],
 ) {
-    let top: Vec<Vec2> = run
-        .iter()
-        .zip(depths)
-        .map(|(s, d)| s.p + s.n * *d)
-        .collect();
+    let top = top_profile(run, depths);
     let smooth = smooth_open(&top, 2);
     let quads = walker_snow::fit::open(&smooth);
     if quads.is_empty() {
@@ -806,12 +953,16 @@ fn add_snow_band(
         body.line_to(pt(s.p));
     }
     body.close_path();
+}
 
-    // The snow edge is the same curve, so it reads as round as the fill.
-    top_edge.move_to(pt(quads[0][0]));
-    for q in &quads {
-        top_edge.quad_to(pt(q[1]), pt(q[2]));
-    }
+/// The shaped top of one snow span: each outline sample lifted along its
+/// outward normal by the tent-filtered column depth.
+fn top_profile(run: &[walker_snow::OutlineSample], depths: &[f32]) -> Vec<Vec2> {
+    let softened = smooth_depths(depths, DEPTH_SMOOTH_RADIUS);
+    run.iter()
+        .zip(softened)
+        .map(|(s, d)| s.p + s.n * d)
+        .collect()
 }
 
 /// Tent-filter the depth profile over `±radius` samples, keeping the endpoints
@@ -862,6 +1013,83 @@ fn smooth_open(points: &[Vec2], iterations: usize) -> Vec<Vec2> {
 mod tests {
     use super::{smooth_depths, smooth_open, DigLatch};
     use bevy::prelude::Vec2;
+
+    #[test]
+    fn stair_top_steps_by_the_riser_height() {
+        use walker_terrain::HeightMapSource;
+        let map = crate::maps::SlopeStairs::default();
+        let height = crate::maps::TerrainProvider::height_map(&map);
+        let terrain = walker_snow::Terrain::heightfield(
+            super::SNOW_BOUNDS,
+            walker_snow::DEFAULT_CELL,
+            super::OUTLINE_STEP,
+            |x| height.height(x),
+        );
+        let mut snow = walker_snow::Snow::new(terrain);
+        super::fill_layer(&mut snow, 60.0);
+        snow.cap();
+        let samples = &snow.terrain().outlines()[0];
+        let find = |x: f32| {
+            samples
+                .iter()
+                .find(|s| (s.p.x - x).abs() < 1e-3)
+                .unwrap_or_else(|| panic!("no outline sample at x={x}"))
+        };
+        let (lower, riser, upper) = (find(498.0), find(500.0), find(502.0));
+        assert!(lower.floor_like && upper.floor_like, "treads are floor-like");
+        assert!(!riser.floor_like, "the sample on the riser is not");
+        let top = |s: &walker_snow::OutlineSample| s.p.y + s.n.y * snow.column_depth(s.p);
+        let drop = top(lower) - top(upper);
+        assert!((drop - 15.0).abs() < 0.5, "riser drop {drop}");
+    }
+
+    #[test]
+    fn stair_snow_face_is_as_narrow_as_the_terrain_face() {
+        use bevy_vello::vello::kurbo;
+        use walker_terrain::HeightMapSource;
+        let map = crate::maps::SlopeStairs::default();
+        let height = crate::maps::TerrainProvider::height_map(&map);
+        let terrain = walker_snow::Terrain::heightfield(
+            super::SNOW_BOUNDS,
+            walker_snow::DEFAULT_CELL,
+            super::OUTLINE_STEP,
+            |x| height.height(x),
+        );
+        let mut snow = walker_snow::Snow::new(terrain);
+        super::fill_layer(&mut snow, 60.0);
+        snow.cap();
+        let samples = &snow.terrain().outlines()[0];
+        let mut body = kurbo::BezPath::new();
+        super::add_outline_band(&mut body, &snow, samples);
+
+        // Every step face, the terrain's and the snow's, drops about one riser
+        // over a single outline gap. Copying a neighbour's whole top point used
+        // to place the snow's face one sample further along, twice as wide.
+        let mut faces = 0;
+        let mut prev = None;
+        for el in body.elements() {
+            match el {
+                kurbo::PathEl::MoveTo(p) => prev = Some(p),
+                kurbo::PathEl::LineTo(p) => {
+                    if let Some(q) = prev {
+                        let dy = (p.y - q.y) as f32;
+                        if dy.abs() > 14.0 {
+                            let dx = (p.x - q.x) as f32;
+                            assert!(
+                                dx.abs() <= super::OUTLINE_STEP + 0.25,
+                                "step face {dx} px wide at x={}",
+                                p.x
+                            );
+                            faces += 1;
+                        }
+                    }
+                    prev = Some(p);
+                }
+                _ => {}
+            }
+        }
+        assert!(faces > 4, "found the terrain's and the snow's faces: {faces}");
+    }
 
     #[test]
     fn depth_blur_keeps_the_lips_and_softens_the_wall() {

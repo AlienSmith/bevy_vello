@@ -176,6 +176,22 @@ a cell-sized print wall is drawn as a short slope rather than a step, while the 
 a print or scoop keeps its depth. The cell contour + PLIC reconstruction stays in the
 crate for consumers that draw the cell field directly.
 
+**One band per height-field outline.** A staircase used to be drawn as one island per
+tread: two runs that are cell-connected across a riser (the lower column's snow leans
+against the step whenever the layer is thicker than the riser) were separate polygons with
+vertical caps, which read as a seam. The open (left-to-right) height-field outline is now
+drawn as a single band: floor-like samples take the shaped top above; across a riser the
+top drops at the same sample gap where the terrain itself drops, so the snow keeps the
+step's steep face (only the corners are rounded); bare samples stay on the terrain. The
+riser sample keeps its own x and only borrows the tread's top height, so the drawn face
+spans one outline gap (2 px) — as narrow as the terrain's exact outline — rather than
+two gaps. Each tread is smoothed independently and the treads are joined by that straight
+riser, so the corners are rounded without turning the step into a ramp.
+The fill covers the whole outline, so the snow steps continuously down/up the stairs. When
+either side of a riser is bare the span stays on the ground (no false bridge). Closed
+outlines, such as the `WALL_X` rectangle, keep the per-run path because their top is not a
+single-valued profile of x.
+
 **Sub-cell finding and fix.** The first cut contoured the raw field at iso 0.5: an
 interface cell with `total < 0.5` had no contour, and a compacted cell at the 0.3
 residual (`total ≈ 0.37`) vanished, so a shallow footprint lost its centre
@@ -186,7 +202,7 @@ the fringe is piecewise linear per cell. The tests check that a uniform sub-half
 rebuilt cell-by-cell and that a compacted cell's polygon carries its whole area.
 
 **Engine slice (plan steps 3-5, partial).** `walker_qa` with `SNOW=1` builds the layer
-over the flat or FBM map, adds `WALL_X`, draws the visible snow in one `z = 105` scene
+over the flat, FBM or slope-stairs map, adds `WALL_X`, draws the visible snow in one `z = 105` scene
 above the character, spawns a closed static support band per usable chunk,
 deposits a ball's area once per ball on its first hit after release, and presses the
 layer under each foot from the collision batch. Test mounds at

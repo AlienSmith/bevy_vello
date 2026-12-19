@@ -55,6 +55,17 @@ and what the next steps must add. It is the honest companion to the invariants i
   drawing tent-filters the depth profile (±8 px) and corner-cuts the top before the quad
   fit, so the cell-sized walls render as short slopes instead of steps while print floors
   keep their depth.
+- **One band per open outline.** A left-to-right height-field outline is filled as one
+  polygon: floor-like snow spans are lifted by the depth, the top drops across a riser at
+  the same sample gap where the terrain drops (so the snow keeps a steep step face, with
+  only the corners rounded), and bare samples stay on the terrain. The riser sample keeps
+  its own x and only takes the tread's top height, so the face spans one outline gap (2 px),
+  as narrow as the terrain's own outline; each tread is smoothed separately and the treads
+  are joined by that straight riser. That keeps the snow
+  joined across stairs (the cells are joined there whenever the layer is thicker than the
+  riser) instead of drawing one island per tread. If either side of a riser is bare, the
+  span is left on the ground. Closed outlines (the `WALL_X` rectangle) keep the per-run
+  path.
 - **The partial fringe is piecewise linear per cell.** Direction comes from a 5x5 solid
   window, eight snow neighbours and the snow gradient; the line is placed by binary-searching
   the clipped area. On a steep thin layer the fringe can show 10 px steps; it is not
@@ -82,7 +93,7 @@ and what the next steps must add. It is the honest companion to the invariants i
 ## Engine and integration
 
 - **The engine integration is a first slice.** `walker_qa` with `SNOW=1` builds the layer
-  over the **flat or FBM** map, adds `WALL_X`, draws the visible shape at `z = 105`,
+  over the **flat, FBM or slope-stairs** map, adds `WALL_X`, draws the visible shape at `z = 105`,
   spawns a support collider per usable chunk, deposits a ball's area once per ball on its
   first hit after release, compacts under each foot from last tick's collision batch
   (`SNOW_FOOT_WIDTH`, default 20 px), settling each print to the support so the visible

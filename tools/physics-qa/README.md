@@ -257,6 +257,17 @@ against ~311.5 on bare floor, hip y ≈ 200 against ~209, grounded 0.96: the wal
 the layer at the commanded speed and the visible snow covers its feet. Deeper 15/30 px
 support layers are not tried yet.
 
+The same layer runs on the slope-matched staircase (`MAP=slope_stairs`; the flight starts
+at x = 460). Its track is longer so the walker crosses the up and down legs:
+
+```bash
+COMMON="WALK_HIP_HEIGHT=88 JOINT_GUARD=1 KINEMATIC=0 WALK_FORCE_KP=2000.0 SWING_TS=0.28 SCRIPT=plans/slope_walk_script.json"
+tools/physics-qa/run_walker_qa.sh slopesnow $COMMON MAP=slope_stairs SNOW=1 SNOW_LAYER=60
+```
+
+The snow settles on the treads (support ≈6 px above each tread) and leaves the risers bare;
+with snow the walk tracks the bare run within ~10 px, climbs the full flight and descends.
+
 Outputs per run, under `tmp/walker_qa/`: `<tag>.hips_feet.png` (hip and feet),
 `<tag>.upper_body.png` (waist, chest and hands in px; the mocap phase is shaded
 orange), `<tag>.body.png` (whole-body snapshots with the
