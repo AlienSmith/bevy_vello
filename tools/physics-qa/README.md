@@ -9,6 +9,7 @@ the dozen stand-alone analysis scripts) has been removed.
 | file | role |
 | --- | --- |
 | `run_jump_during_walk.sh` | one-command scripted run of the integrated hop inside `WalkingCtrl`, then a jump-flight analysis |
+| `run_throw_scene.sh` | one-command **snowball against the wall**: pitch + burst + snow layer, with `--visible` frame capture, `--rings` outline strip, and a deposit/roundness summary |
 | `run_walker_qa.sh` | build + run the headless `walker_qa` scene, move the tagged CSV, call `plot_p3.py`, print a standing summary |
 | `plot_p3.py` | hip (`P3`) and both feet (`PLLL`/`PRLL`) x/y over time, with gait-phase shading |
 | `CSV_USAGE.md` | column reference, frame conventions, and Python examples (jump apex, airborne runs) |
@@ -161,7 +162,9 @@ soft-body collider carrying the ball's velocity there, damped (`BURST_KEEP_T` ta
 keep 0.4, `BURST_E` restitution 0.15) plus a splash (`BURST_SPLASH` 0.35 x impact speed).
 On a burst the non-collider snow is a particle effect (`walker_qa/src/splash.rs`: a smear driven into the
 surface, a spray, the crumbs); bits that reach the floor or the wall face stick flattened and are kept in the
-effect's persistent buffer (800), which is what leaves the paint on the wall. Crumbs are not colliders (`BURST_CRUMBS=collide` spawns them as tiny
+effect's persistent buffer (800), which is what leaves the paint on the wall. With `SNOW=1`
+that buffer is bypassed: a stuck bit deposits into the snow layer instead (see the switches
+below). Crumbs are not colliders (`BURST_CRUMBS=collide` spawns them as tiny
 colliders; they come out broken). The run writes `tmp/walker_qa/burst_rings.csv`; render the
 strip of snapshots with `python3 tools/splash/rings.py [--after S --fps F --cols C]`
 (also reads `burst_bits.csv`, -> `tmp/walker_qa/burst_strip.png`; `--wall X` draws the wall). `WALL_X=<px>` (with `WALL_H`, default 220)
@@ -182,6 +185,50 @@ of the arm. The pitch's natural release is about 1047 px/s, 9 deg below horizont
 x about 725. Misses at the floor height: target 400 (arm rotated 35 deg) +7 px, 500 +4,
 600 +5, 850 -1, 1000 (arm rotated -18 deg) -7; the ball trim needed 0.4-4 deg.
 
+**A lumpy ball (`BALL_LUMP=<amp>`).** A snowball is not a sphere. `BALL_LUMP` is the lump
+height as a fraction of the radius (default `0` = the circle SVG, unchanged); the outline
+is generated **once at spawn** from the shared noise primitive `walker_terrain::noise::Fbm`
+— the same seeded fractal the FBM map uses, sampled on the unit circle so the loop closes
+with no seam — and turned into a C1 quad loop by `walker_snow::fit::closed`. The collider is
+then built directly (the burst's recipe) instead of through `ColliderRoot`, and because the
+lobes make the shape asymmetric the hand/elbow uv come from the generated bounding box.
+
+| key | default | meaning |
+|---|---|---|
+| `BALL_LUMP` | `0` (off) | lump amplitude, fraction of radius, clamped to 0.35 |
+| `BALL_LOBES` | `3` | base bumps around the circumference (the 2nd octave adds finer ones) |
+| `BALL_SEED` | `7` | the ball's noise seed, independent of `FBM_SEED` |
+
+The snow budget follows the shape: `snow: deposited <area>` uses the generated polygon area
+(465 px² at radius 12, amp 0.22) instead of `pi r²` (452). `tools/splash/rings.py` draws the
+ball's live outline, which is the quickest way to see the lumps (`tmp/walker_qa/burst_strip.png`).
+
+### The three scene switches: `BALL`, `BALL_BURST`, `SNOW`
+
+All three go through [`env_flag`](../../walker_qa/src/env.rs): **set and not `0`/empty** is
+true, so `BALL=1` and `BALL=yes` both turn it on and `BALL=0` turns it off. Each switch
+turns on a separate subsystem, and they compose:
+
+| switch | read in | what it adds | needs |
+|---|---|---|---|
+| `BALL=1` | `ball.rs` | a ball (`BALL_RADIUS`, 12 px) held in the throwing hand (`BALL_HAND`), released at the clip's `release` event, its flight in `ball.csv` | a mocap clip that has a release |
+| `BALL_BURST=1` | `burst.rs` | on the first hit >= 350 px/s the ball is replaced by fracture chunks plus splash bits (`BURST_*` knobs) | `BALL=1` — `burst::enabled()` is `BALL && BALL_BURST` |
+| `SNOW=1` | `snow.rs` | the `walker_snow` layer over the map: drawn snow, support colliders, footprints, the hand dig, landed burst snow | a supported map (flat, fbm, slope_stairs) |
+
+What you get for each combination:
+
+| flags | scene |
+|---|---|
+| none | plain walk/pick scene, no ball |
+| `BALL=1` | the ball is thrown and bounces off |
+| `BALL=1 BALL_BURST=1` | it bursts into pieces and paints the wall/floor (no snow layer) |
+| `BALL=1 SNOW=1` | no pieces: the ball deposits its whole area at the first hard hit |
+| `BALL=1 BALL_BURST=1 SNOW=1` | the snowball scene: pieces deposit on first static contact, bits where they stick, together carrying the ball's area |
+
+`SNOW` stands on its own — without any ball it is just the layer, the test mounds,
+footprints and the dig. `BALL_BURST` without `BALL` does nothing at all. `BALL_LUMP`
+modifies `BALL` only (see "A lumpy ball" below).
+
 ### Reproducing the snowball against the wall
 
 The ball, burst and wall flags compose the snowball scene: the pitch clip throws the
@@ -193,11 +240,27 @@ above):
 COMMON="WALK_HIP_HEIGHT=88 JOINT_GUARD=1 KINEMATIC=0 WALK_FORCE_KP=2000.0 SWING_TS=0.28 SCRIPT=tmp/mocap/mocap_script.json"
 tools/physics-qa/run_walker_qa.sh snowball $COMMON \
   MOCAP_CLIP=tmp/mocap/pitch_124_01.anim2d.json \
-  BALL=1 BALL_BURST=1 \
+  BALL=1 BALL_BURST=1 SNOW=1 \
   WALL_X=700 WALL_H=220 \
   BALL_TARGET=700,160
 python3 tools/splash/rings.py --wall 700
 ```
+
+The same scene in one command, with the defaults above baked in:
+
+```bash
+tools/physics-qa/run_throw_scene.sh                 # headless, lumpy ball
+tools/physics-qa/run_throw_scene.sh shot --visible  # window + frames in tmp/walker_qa/shot_frames/
+tools/physics-qa/run_throw_scene.sh round BALL_LUMP=0 SNOW=0
+```
+
+It appends your `KEY=VALUE` pairs after its defaults (so they win), then prints the burst
+line, every snow deposit, and the ball's outline roundness measured from
+`burst_rings.csv` (`1.000` is a perfect circle; `BALL_LUMP=0.22` lands near `0.82`).
+`--rings` also renders `tmp/walker_qa/burst_strip.png`.
+
+Drop `SNOW=1` for the burst on its own: pieces fly, and the splash paints the wall and
+floor from the particle effect's persistent buffer instead of becoming the layer.
 
 - `WALL_X=700` puts the wall's left face 513 px downrange of the release (the hand
   is at x≈187); `WALL_H=220` makes it span y 92..312 (the floor is at 312), tall
@@ -209,7 +272,7 @@ python3 tools/splash/rings.py --wall 700
 - The burst needs an impact >= 350 px/s (`MIN_SPLIT_SPEED` in `burst.rs`); this throw
   arrives at ~1000 px/s. Move the wall much further out and the ball lands short;
   closer or lower still bursts, since the hit only gets harder.
-- Add `SNOW=1` to make the burst *become* the layer: a fracture piece deposits on its
+- With `SNOW=1` the burst *becomes* the layer: a fracture piece deposits on its
   first contact with a static surface and is removed, and a splash bit deposits where it
   sticks instead of painting. Together they carry the ball's area, split by
   `BURST_SNOW_SPLAT` (default 0.25 to the bits; the pieces are scaled by the rest). The
@@ -224,8 +287,8 @@ zoom with `--before S --after S --fps F --cols C`.
 
 ### Snow layer in the QA scene (`SNOW=1`)
 
-The pure `walker_snow` prototype is drawn in the QA scene for the **flat and FBM** maps
-(any other map logs a warning and ignores the flag):
+The pure `walker_snow` prototype is drawn in the QA scene for the **flat, FBM and
+slope-stairs** maps (any other map logs a warning and ignores the flag):
 
 ```bash
 COMMON="WALK_HIP_HEIGHT=88 JOINT_GUARD=1 KINEMATIC=0 WALK_FORCE_KP=2000.0 SWING_TS=0.28 SCRIPT=tmp/mocap/mocap_script.json"

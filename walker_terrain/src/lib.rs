@@ -24,6 +24,14 @@
 //! others — the ramp is what the QA `MAP=ramp` level spawns through the same
 //! pipeline, so an authored surface and noise terrain cannot drift apart.
 //!
+//! # The noise itself
+//!
+//! [`noise::Fbm`] is the seeded fractal, separate from the height field that
+//! adapts it. Anything procedural should ask it rather than grow its own RNG
+//! recipe: the terrain profile samples it along `y = 0`, and the QA snowball
+//! samples it on the unit circle to get a closed lumpy outline
+//! ([`noise::Fbm::lumpy_circle`]). Same seed, same numbers, every run.
+//!
 //! # Frame
 //!
 //! Everything is Vello/physics **y-down**: a smaller `y` is higher ground. Blob
@@ -36,10 +44,12 @@ use serde::{Deserialize, Serialize};
 
 pub mod fbm;
 pub mod flat;
+pub mod noise;
 pub mod ramp;
 pub mod stairs;
 
-pub use fbm::{FbmHeightMap, NoiseKind};
+pub use fbm::FbmHeightMap;
+pub use noise::{Fbm, NoiseKind};
 pub use flat::{FlatHeightMap, PieceHeightMap};
 pub use ramp::RampHeightMap;
 pub use stairs::{

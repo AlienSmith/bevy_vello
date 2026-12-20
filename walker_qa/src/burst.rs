@@ -134,7 +134,7 @@ fn piece_path(p: &Piece) -> kurbo::BezPath {
     path
 }
 
-fn pbr_brush(images: &VelloImageAssetManager, assets: &Assets<VelloImageAsset>) -> Option<peniko::Brush> {
+pub(crate) fn pbr_brush(images: &VelloImageAssetManager, assets: &Assets<VelloImageAsset>) -> Option<peniko::Brush> {
     let get = |name: &str| assets.get(&images.get_index_from_name(name)?);
     let albedo = get("ammo_albedo.png")?.image.clone().with_usage(peniko::ImageUsageType::MASKED);
     let normals = get("ammo_normal.png")?.image.clone().with_usage(peniko::ImageUsageType::NORMAL);
@@ -349,10 +349,12 @@ pub fn burst_ball(
         } else {
             None
         };
-        info!(
-            "burst: snow budget {area_total:.0} px²: splash {:.0}%, pieces x{piece_scale:.2}",
-            splat_frac * 100.0
-        );
+        if snow_on {
+            info!(
+                "burst: snow budget {area_total:.0} px²: splash {:.0}%, pieces x{piece_scale:.2}",
+                splat_frac * 100.0
+            );
+        }
         crate::splash::spawn_splash(&mut commands, spawns, bit_areas, surfaces, 800, deposit_sink);
     }
     commands.entity(entity).despawn();

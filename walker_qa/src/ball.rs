@@ -11,6 +11,21 @@
 //!
 //! The ball is centred on the hand: its local x axis points elbow to hand at spawn,
 //! the hand is at uv (0.5, 0.5), and the elbow sits `arm length / diameter` behind it.
+//!
+//! # A lumpy ball (`BALL_LUMP=<amp>`)
+//! A thrown snowball is not a sphere. `BALL_LUMP` is the lump height as a fraction of
+//! the radius (default `0` = off, and the circle SVG path is used unchanged). With it
+//! set, the outline is generated **once at spawn** from the shared noise primitive
+//! ([`walker_terrain::noise::Fbm`]): the field is sampled on the unit circle, so the
+//! loop closes with no seam, and the points become a C1 quad loop through
+//! [`walker_snow::fit::closed`] — the same midpoint-quad style the terrain colliders and
+//! the burst pieces use. `BALL_LOBES` (default 3) is how many bumps fit around the
+//! circumference and `BALL_SEED` (default 7) picks them; both are independent of the
+//! terrain's `FBM_*`. The collider is then built directly (the burst's recipe) instead
+//! of through `ColliderRoot`, and because the lumps make the shape asymmetric the hand
+//! and elbow uv are derived from the generated bounding box rather than assumed to be
+//! `(0.5, 0.5)` and `2 · radius`.
+//!
 //! # Aim assist (`BALL_TARGET=x,y`)
 //! The flight is decided by the release velocity, and the clip gives a good coarse one.
 //! With a target (physics coordinates, y down; the floor is about y 312) the ball's
@@ -37,6 +52,7 @@
 
 use bevy::prelude::*;
 use bevy_vello::{
+    collision::{path_to_ccw_quad_path, VELLO_COLLISION_COOL_DOWN_TIME},
     integrations::{
         physics::{ColliderExternalImpulseEvent, VelloConstraintWorld, VelloParticle},
         svg_collider::{
@@ -44,17 +60,25 @@ use bevy_vello::{
             VelloImageAssetManager, VelloImageAssetMetaData,
         },
     },
+    vello::{
+        kurbo::{self, Shape},
+        peniko, Quad,
+    },
     VelloCollider, VelloSceneBundle,
 };
 use game_lib::{
     flush_rows, CharacterPartEvent, ColliderRoot, Connectivity, LeftArmController,
     RightArmController,
 };
-use vello_physics::{CollisionConstraintConfig, ConnectionConstraintInitConfig, SoftBodyInitConfig};
+use vello_physics::{
+    generate_uvs, CollisionConstraintConfig, ConnectionConstraintInitConfig, SoftBodyInitConfig,
+};
 use walker_control::{
     plugin::{WalkerControlSet, WalkerTelemetryBuffer},
     walker::Walker,
 };
+use walker_snow::fit;
+use walker_terrain::noise::Fbm;
 
 use crate::env::{env_f32, env_flag};
 
@@ -62,6 +86,13 @@ const BALL_CSV_PATH: &str = "tmp/walker_qa/ball.csv";
 /// The circle SVG's own radius; the transform scale maps it to `BALL_RADIUS`.
 const SVG_RADIUS: f32 = 100.0;
 const PART_ID: &str = "ball";
+/// Samples around a `BALL_LUMP` outline. Also the quad count of its closed loop, so
+/// the engine's fine ring is `2 · 16`: even and well above the 6 that
+/// `burst::burst_ball` requires to fracture it.
+const LUMP_SAMPLES: usize = 16;
+/// `BALL_LUMP` is clamped here: past this the lobes start cutting into the ball and
+/// the outline gets star-shaped, which the soft body does not like.
+const LUMP_AMP_MAX: f32 = 0.35;
 
 /// The pitch's natural release, measured at rotation 0 (`MOCAP_THROW_ROT=0`): the ball's
 /// settled launch speed (px/s) and direction (deg below horizontal), the hand's position
@@ -113,6 +144,10 @@ impl Plugin for BallPlugin {
             right,
             target,
             max_deg: env_f32("BALL_AIM_MAX_DEG").unwrap_or(if steer_enabled() { 5.0 } else { 15.0 }).max(0.0),
+            lump: env_f32("BALL_LUMP").unwrap_or(0.0).clamp(0.0, LUMP_AMP_MAX),
+            lobes: env_f32("BALL_LOBES").unwrap_or(3.0).max(0.5),
+            seed: env_f32("BALL_SEED").unwrap_or(7.0) as i32,
+            centre_uv: Vec2::new(0.5, 0.5),
             ..default()
         })
         .add_systems(Startup, register_ball_assets)
@@ -163,6 +198,18 @@ pub(crate) struct Ball {
     /// Ticks since the ball stopped being a part of the character.
     pub(crate) aim_tick_free: u32,
     pub(crate) crossed: bool,
+    /// Lump height as a fraction of the radius. `0` keeps the circle SVG.
+    pub(crate) lump: f32,
+    /// Base bumps around the lumpy circumference.
+    pub(crate) lobes: f32,
+    /// The noise seed behind a lumpy outline.
+    pub(crate) seed: i32,
+    /// The generated outline's area in px² (`0` until spawned; the circle path
+    /// leaves it at `0` and callers fall back to `π r²`).
+    pub(crate) outline_area: f32,
+    /// Where the hand sits in the ball's uv space. `(0.5, 0.5)` for the symmetric
+    /// circle; derived from the bounding box for a lumpy outline.
+    pub(crate) centre_uv: Vec2,
 }
 
 fn register_ball_assets(
@@ -198,6 +245,48 @@ fn mark_ball_assets_loaded(
     }
 }
 
+fn pt(p: Vec2) -> kurbo::Point {
+    kurbo::Point::new(p.x as f64, p.y as f64)
+}
+
+/// The lumpy snowball outline, generated once: control points around the origin and
+/// the polygon area they enclose, in px².
+///
+/// The noise is sampled on the unit circle, so θ = 0 and θ = 2π land on the same
+/// noise coordinate and the loop closes with no seam. The radius only scales the
+/// result, so a small and a large ball get the same relative lumpiness.
+fn lumpy_outline(radius: f32, amp: f32, lobes: f32, seed: i32) -> (Vec<Vec2>, f32) {
+    let points = Fbm::lobed(seed, lobes).lumpy_circle(radius, amp, LUMP_SAMPLES);
+    let pts: Vec<Vec2> = points.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+    let area = fit::closed_area(&pts).abs();
+    (pts, area)
+}
+
+/// The control points as a closed C1 quad path: the chain runs through the segment
+/// midpoints with each vertex as a control point, the same construction the terrain
+/// colliders and the burst pieces use (`walker_snow::fit::closed`).
+fn outline_path(points: &[Vec2]) -> kurbo::BezPath {
+    let quads = fit::closed(points);
+    let mut path = kurbo::BezPath::new();
+    if let Some(first) = quads.first() {
+        path.move_to(pt(first[0]));
+        for q in &quads {
+            path.quad_to(pt(q[1]), pt(q[2]));
+        }
+        path.close_path();
+    }
+    path
+}
+
+/// Where the hand and the elbow bind a ball of local width `width`, centred at uv
+/// `centre`. The elbow is `arm_len` behind the hand along u, and the bilinear uv
+/// spans the bounding box, so the denominator is the width — `2 · radius` for the
+/// circle, the generated bbox for a lumpy outline.
+fn bind_uvs(centre: Vec2, arm_len: f32, width: f32) -> (Vec2, Vec2) {
+    let w = width.max(1.0);
+    (centre, Vec2::new(centre.x - arm_len / w, centre.y))
+}
+
 /// The hand and elbow particle entities of the chosen arm (`[2]` elbow, `[3]` hand).
 fn arm_particles(
     right: bool,
@@ -218,6 +307,7 @@ fn spawn_ball(
     mut ball: ResMut<Ball>,
     colliders: Res<SvgColliderAssetManager>,
     images: Res<VelloImageAssetManager>,
+    image_assets: Res<Assets<VelloImageAsset>>,
     chars: Query<(Entity, Option<&RightArmController>, Option<&LeftArmController>), With<Walker>>,
     particles: Query<&VelloParticle>,
 ) {
@@ -231,32 +321,86 @@ fn spawn_ball(
     let (e, h) = (Vec2::new(e.x, -e.y), Vec2::new(h.x, -h.y));
     let dir = (h - e).normalize_or_zero();
     let angle = dir.y.atan2(dir.x);
-    let scale = ball.radius / SVG_RADIUS;
-    let transform = Transform {
-        translation: h.extend(0.0),
-        rotation: Quat::from_rotation_z(angle),
-        scale: Vec3::new(scale, scale, 1.0),
-    };
     let cfg = SoftBodyInitConfig::default();
-    let entity = commands
-        .spawn((
-            VelloSceneBundle::default(),
-            ColliderRoot {
-                svg_asset_id: "ball.collider.svg".to_string(),
-                albedo_asset_id: "ammo_albedo.png".to_string(),
-                normal_asset_id: "ammo_normal.png".to_string(),
-                metallic: 0.9,
-                roughness: 0.2,
-                softbody_config: cfg,
-                collision_config: CollisionConstraintConfig::default(),
-                soft_body_init_transform: transform,
-                initial_velocity: Vec2::ZERO,
-                // The character's own group, so the ball does not fight the hand.
-                collision_group: 1,
-                collision_inverse_mass: cfg.total_inv_mass,
-            },
-        ))
-        .id();
+    let entity = if ball.lump > 0.0 {
+        // The generated outline is already at world radius, so the transform carries
+        // no scale and the collider is built directly — the burst's recipe. Only
+        // `assemble_collider` reads `ColliderRoot`, and `attach_ball` needs just the
+        // `VelloCollider`, so nothing downstream notices the difference.
+        let (points, area) = lumpy_outline(ball.radius, ball.lump, ball.lobes, ball.seed);
+        let path = path_to_ccw_quad_path(&outline_path(&points));
+        let rect = path.bounding_box();
+        let brush = if crate::snow::enabled() {
+            peniko::Brush::Solid(crate::snow::snow_fill())
+        } else {
+            let Some(brush) = crate::burst::pbr_brush(&images, &image_assets) else {
+                return; // textures not ready; retried next frame
+            };
+            brush
+        };
+        let uvs = Some(generate_uvs(&path, &rect));
+        let place = Transform {
+            translation: h.extend(0.0),
+            rotation: Quat::from_rotation_z(angle),
+            scale: Vec3::ONE,
+        };
+        ball.outline_area = area;
+        // The lumps make the bbox asymmetric, so the local origin (the hand particle)
+        // is not at uv (0.5, 0.5): derive it from the same rect `generate_uvs` used.
+        ball.centre_uv = Vec2::new(
+            -rect.x0 as f32 / rect.width() as f32,
+            -rect.y0 as f32 / rect.height() as f32,
+        );
+        commands
+            .spawn((
+                VelloSceneBundle::default(),
+                VelloCollider::new(
+                    &path,
+                    Some(Quad::from_rect(rect)),
+                    &rect,
+                    Vec2::ZERO,
+                    brush,
+                    cfg.total_inv_mass,
+                    true,
+                    uvs,
+                    Some(cfg),
+                    Some(CollisionConstraintConfig::default()),
+                    // The character's own group, so the ball does not fight the hand.
+                    1,
+                    place,
+                    VELLO_COLLISION_COOL_DOWN_TIME,
+                ),
+            ))
+            .id()
+    } else {
+        // The circle path: the SVG is radius 100, so the size rides on the transform
+        // scale and the collider is assembled by `ColliderRoot`'s observer.
+        let scale = ball.radius / SVG_RADIUS;
+        let transform = Transform {
+            translation: h.extend(0.0),
+            rotation: Quat::from_rotation_z(angle),
+            scale: Vec3::new(scale, scale, 1.0),
+        };
+        commands
+            .spawn((
+                VelloSceneBundle::default(),
+                ColliderRoot {
+                    svg_asset_id: "ball.collider.svg".to_string(),
+                    albedo_asset_id: "ammo_albedo.png".to_string(),
+                    normal_asset_id: "ammo_normal.png".to_string(),
+                    metallic: 0.9,
+                    roughness: 0.2,
+                    softbody_config: cfg,
+                    collision_config: CollisionConstraintConfig::default(),
+                    soft_body_init_transform: transform,
+                    initial_velocity: Vec2::ZERO,
+                    // The character's own group, so the ball does not fight the hand.
+                    collision_group: 1,
+                    collision_inverse_mass: cfg.total_inv_mass,
+                },
+            ))
+            .id()
+    };
     if crate::burst::enabled() {
         commands.entity(entity).observe(crate::burst::on_ball_hit);
     }
@@ -266,15 +410,30 @@ fn spawn_ball(
     ball.entity = Some(entity);
     ball.character = Some(character);
     ball.phase = Phase::Spawned;
-    info!("ball: spawned (radius {:.0} px) on the {} hand at ({:.0}, {:.0})", ball.radius,
-        if ball.right { "right" } else { "left" }, h.x, -h.y);
+    if ball.lump > 0.0 {
+        info!(
+            "ball: spawned lumpy (radius {:.0} px, amp {:.2}, lobes {:.1}, seed {}, area {:.0} px², {} quads) on the {} hand at ({:.0}, {:.0})",
+            ball.radius,
+            ball.lump,
+            ball.lobes,
+            ball.seed,
+            ball.outline_area,
+            LUMP_SAMPLES,
+            if ball.right { "right" } else { "left" },
+            h.x,
+            -h.y
+        );
+    } else {
+        info!("ball: spawned (radius {:.0} px) on the {} hand at ({:.0}, {:.0})", ball.radius,
+            if ball.right { "right" } else { "left" }, h.x, -h.y);
+    }
 }
 
 /// Once the collider exists, register it as a part and bind it to hand and elbow.
 fn attach_ball(
     mut ball: ResMut<Ball>,
     mut events: EventWriter<CharacterPartEvent>,
-    exists: Query<(), With<VelloCollider>>,
+    colliders: Query<&VelloCollider>,
     chars: Query<(Option<&RightArmController>, Option<&LeftArmController>)>,
     particles: Query<&VelloParticle>,
 ) {
@@ -282,17 +441,25 @@ fn attach_ball(
     else {
         return;
     };
-    if !exists.contains(entity) {
+    let Ok(collider) = colliders.get(entity) else {
         return;
-    }
+    };
     let Ok((r, l)) = chars.get(character) else { return };
     let Some([elbow, hand]) = arm_particles(ball.right, r, l) else { return };
     let (Ok(e), Ok(h)) = (particles.get(elbow), particles.get(hand)) else { return };
     let arm_len = (h.particle.pos - e.particle.pos).length();
     let (hand_name, elbow_name) = if ball.right { ("PRLA", "P13") } else { ("PLLA", "P10") };
     // The hand is the centre of the ball; the elbow is `arm_len` behind it along u.
-    let hand_uv = Vec2::new(0.5, 0.5);
-    let elbow_uv = Vec2::new(0.5 - arm_len / (2.0 * ball.radius), 0.5);
+    // The circle path keeps its original literal expression so the documented
+    // throw baselines stay bit-identical; the lumpy one measures its own bbox.
+    let (hand_uv, elbow_uv) = if ball.lump > 0.0 {
+        bind_uvs(ball.centre_uv, arm_len, collider.initial_scale.x)
+    } else {
+        (
+            Vec2::new(0.5, 0.5),
+            Vec2::new(0.5 - arm_len / (2.0 * ball.radius), 0.5),
+        )
+    };
     events.write(CharacterPartEvent::RegisterPart {
         character,
         entity,
@@ -501,6 +668,81 @@ mod tests {
 
     fn deg_below(v: Vec2) -> f32 {
         v.y.atan2(v.x.abs()).to_degrees()
+    }
+
+    #[test]
+    fn the_lumpy_outline_is_seeded_and_stable() {
+        let a = lumpy_outline(12.0, 0.22, 3.0, 7);
+        let b = lumpy_outline(12.0, 0.22, 3.0, 7);
+        assert_eq!(a.0, b.0, "same seed must give the same ball");
+        assert_eq!(a.1, b.1);
+        let c = lumpy_outline(12.0, 0.22, 3.0, 8);
+        assert_ne!(a.0, c.0, "a different seed must differ");
+    }
+
+    #[test]
+    fn the_lump_stays_within_its_amplitude() {
+        let (pts, area) = lumpy_outline(12.0, 0.3, 3.0, 7);
+        assert_eq!(pts.len(), LUMP_SAMPLES);
+        for p in &pts {
+            let r = p.length();
+            assert!(
+                r > 12.0 * (1.0 - 0.3) - 1e-3 && r < 12.0 * (1.0 + 0.3) + 1e-3,
+                "radius {r} outside the band"
+            );
+        }
+        assert!(area > 0.0, "{area}");
+    }
+
+    #[test]
+    fn the_lumpy_loop_closes_and_feeds_an_even_ring() {
+        use bevy_vello::vello::kurbo::PathEl;
+        let (pts, _) = lumpy_outline(12.0, 0.22, 3.0, 7);
+        let path = path_to_ccw_quad_path(&outline_path(&pts));
+        let mut start = None;
+        let mut end = None;
+        let mut quads = 0;
+        for el in path.elements() {
+            match el {
+                PathEl::MoveTo(p) => start = Some(*p),
+                PathEl::QuadTo(_, q) => {
+                    quads += 1;
+                    end = Some(*q);
+                }
+                other => panic!("the engine wants a quad-only loop, got {other:?}"),
+            }
+        }
+        assert_eq!(quads, LUMP_SAMPLES);
+        assert_eq!(start, end, "the outline must close");
+        // `burst_ball` bails unless the fine ring has an even length of at least 6;
+        // the engine puts two particles on every quad segment.
+        assert!(quads * 2 >= 6 && (quads * 2).is_multiple_of(2));
+    }
+
+    #[test]
+    fn the_lumpy_area_tracks_the_circle() {
+        let ideal = std::f32::consts::PI * 12.0 * 12.0;
+        let (_, flat) = lumpy_outline(12.0, 0.0, 3.0, 7);
+        assert!(
+            ((flat - ideal) / ideal).abs() < 0.03,
+            "flat outline {flat} vs circle {ideal}"
+        );
+        let (_, lumpy) = lumpy_outline(12.0, 0.22, 3.0, 7);
+        assert!(
+            ((lumpy - ideal) / ideal).abs() < 0.1,
+            "lumpy outline {lumpy} vs circle {ideal}"
+        );
+    }
+
+    #[test]
+    fn the_bind_uv_matches_the_circle_formula() {
+        // The circle branch of `attach_ball` still uses `0.5 - arm_len / (2 * radius)`
+        // literally; this pins `bind_uvs` to the same numbers so the lumpy path is the
+        // only thing that changes.
+        let (hand, elbow) = bind_uvs(Vec2::new(0.5, 0.5), 40.0, 24.0);
+        assert_eq!(hand, Vec2::new(0.5, 0.5));
+        assert!((elbow.x - (0.5 - 40.0 / 24.0)).abs() < 1e-6, "{elbow}");
+        assert_eq!(elbow.y, 0.5);
     }
 
     #[test]

@@ -1,5 +1,9 @@
-//! **FBM height map** — the procedural source: FastNoiseLite fractal brownian
-//! motion sampled on the CPU.
+//! **FBM height map** — the terrain adapter over [`crate::noise::Fbm`].
+//!
+//! The noise itself lives in [`crate::noise`], where every procedural shape in
+//! the repo can reach it (the snowball outline does); this file is only the
+//! height-field half of it: the flat spawn pad, the `base_y` remap, and the
+//! [`HeightMapSource`] plumbing the packer consumes.
 //!
 //! This is deliberately not the GPU fog noise texture. A collider needs heights
 //! at *arbitrary* world x at map-build time, on the CPU, deterministically for a
@@ -19,36 +23,10 @@
 //! samples. Keeping the two separate means an authored source (stairs, cliffs)
 //! can opt out of the clamp without changing the FBM source at all.
 
-use fastnoise_lite::{FastNoiseLite, FractalType, NoiseType};
-
+use crate::noise::Fbm;
 use crate::HeightMapSource;
 
-/// Which FastNoiseLite algorithm the fractal is built on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NoiseKind {
-    OpenSimplex2,
-    Perlin,
-    ValueCubic,
-}
-
-impl NoiseKind {
-    fn noise_type(self) -> NoiseType {
-        match self {
-            NoiseKind::OpenSimplex2 => NoiseType::OpenSimplex2,
-            NoiseKind::Perlin => NoiseType::Perlin,
-            NoiseKind::ValueCubic => NoiseType::ValueCubic,
-        }
-    }
-
-    /// Env-code used by the QA harness: 0 OpenSimplex2, 1 Perlin, 2 ValueCubic.
-    pub fn from_code(code: i32) -> Self {
-        match code {
-            1 => NoiseKind::Perlin,
-            2 => NoiseKind::ValueCubic,
-            _ => NoiseKind::OpenSimplex2,
-        }
-    }
-}
+pub use crate::noise::NoiseKind;
 
 /// A seeded FBM height field centred on `base_y`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -95,15 +73,17 @@ impl Default for FbmHeightMap {
 }
 
 impl FbmHeightMap {
-    fn sampler(&self) -> FastNoiseLite {
-        let mut n = FastNoiseLite::with_seed(self.seed);
-        n.set_frequency(Some(self.freq));
-        n.set_noise_type(Some(self.noise.noise_type()));
-        n.set_fractal_type(Some(FractalType::FBm));
-        n.set_fractal_octaves(Some(self.octaves.max(1)));
-        n.set_fractal_lacunarity(Some(self.lacunarity.max(1.0)));
-        n.set_fractal_gain(Some(self.gain.clamp(0.0, 1.0)));
-        n
+    /// The same field, expressed as the reusable primitive. Kept as a constructor
+    /// of the *identical* parameters so the terrain numbers do not move.
+    fn field(&self) -> Fbm {
+        Fbm {
+            seed: self.seed,
+            freq: self.freq,
+            octaves: self.octaves,
+            gain: self.gain,
+            lacunarity: self.lacunarity,
+            kind: self.noise,
+        }
     }
 }
 
@@ -124,8 +104,7 @@ impl HeightMapSource for FbmHeightMap {
         if pad == 0.0 || self.amp == 0.0 {
             return self.base_y;
         }
-        let n = self.sampler().get_noise_2d(x, 0.0).clamp(-1.0, 1.0);
-        self.base_y - self.amp * n * pad
+        self.base_y - self.amp * self.field().sample(x, 0.0) * pad
     }
 
     fn sample_step(&self) -> f32 {
@@ -192,6 +171,33 @@ mod tests {
         let m = FbmHeightMap::default();
         assert_eq!(m.describe(), m.describe());
         assert!(m.describe().starts_with("fbm(seed=1337,"));
+    }
+
+    /// The extraction into `crate::noise::Fbm` must not move a single height: the
+    /// QA baselines (walk traces, blob packing) are compared across runs. This
+    /// re-runs the pre-extraction sampler inline and demands exact equality.
+    #[test]
+    fn the_noise_extraction_left_the_heights_alone() {
+        use fastnoise_lite::{FastNoiseLite, FractalType, NoiseType};
+        let m = FbmHeightMap::default();
+        let old = |x: f32| -> f32 {
+            let mut n = FastNoiseLite::with_seed(m.seed);
+            n.set_frequency(Some(m.freq));
+            n.set_noise_type(Some(match m.noise {
+                NoiseKind::OpenSimplex2 => NoiseType::OpenSimplex2,
+                NoiseKind::Perlin => NoiseType::Perlin,
+                NoiseKind::ValueCubic => NoiseType::ValueCubic,
+            }));
+            n.set_fractal_type(Some(FractalType::FBm));
+            n.set_fractal_octaves(Some(m.octaves.max(1)));
+            n.set_fractal_lacunarity(Some(m.lacunarity.max(1.0)));
+            n.set_fractal_gain(Some(m.gain.clamp(0.0, 1.0)));
+            n.get_noise_2d(x, 0.0).clamp(-1.0, 1.0)
+        };
+        for i in 0..40 {
+            let x = 220.0 + i as f32 * 111.0;
+            assert_eq!(m.field().sample(x, 0.0), old(x), "at x={x}");
+        }
     }
 
     #[test]

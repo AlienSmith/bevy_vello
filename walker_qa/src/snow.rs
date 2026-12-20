@@ -441,7 +441,13 @@ pub fn on_snow_hit(
     let normal = (ball.centre - contact)
         .try_normalize()
         .unwrap_or(Vec2::NEG_Y);
-    let area = std::f32::consts::PI * ball.radius * ball.radius;
+    // A lumpy ball (`BALL_LUMP`) carries its generated polygon area; the circle
+    // path leaves `outline_area` unset and keeps the `pi r^2` budget.
+    let area = if ball.outline_area > 0.0 {
+        ball.outline_area
+    } else {
+        std::f32::consts::PI * ball.radius * ball.radius
+    };
     let dirty = layer.snow.deposit(contact, normal, area);
     layer.snow.cap();
     layer.last_ball = ball.entity;
@@ -457,13 +463,14 @@ pub fn on_snow_hit(
 
 /// `SNOW=1`: a thrown ball is snow, so draw its collider with the snow fill
 /// instead of the ammunition PBR texture. Retried until the collider factory
-/// has inserted the collider.
+/// has inserted the collider. Optional because the `Ball` resource only exists
+/// with `BALL=1`, while snow alone (walk, dig) is the common case.
 fn paint_snowball(
-    ball: Res<Ball>,
+    ball: Option<Res<Ball>>,
     mut colliders: Query<&mut VelloCollider>,
     mut painted: Local<Option<Entity>>,
 ) {
-    let Some(entity) = ball.entity else {
+    let Some(entity) = ball.as_ref().and_then(|ball| ball.entity) else {
         return;
     };
     if *painted == Some(entity) {
