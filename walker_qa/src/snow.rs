@@ -171,6 +171,10 @@ pub enum GroundSource {
     Hand { slot: usize },
     /// A stance foot pressing the snow it stands in.
     Foot,
+    /// A CONSTRUCTED landing under a loaded stance foot, for the acceptance scene
+    /// below (`SNOW_TRIGGER=<s>`). Not a thing the walker does; a thing the harness
+    /// makes happen at an enumerable tick so a rebuild under load is deterministic.
+    Trigger,
 }
 
 /// The ground changes waiting to be applied.
@@ -307,6 +311,10 @@ impl Plugin for SnowPlugin {
             FixedUpdate,
             apply_ground_changes.before(make_collision_constraints),
         )
+            // The constructed trigger fires BEFORE the apply point, so its deposits
+            // land in the batch the SAME tick applies and rebuilds — the window the
+            // defect needs is exactly "collider list swapped under a loaded foot".
+            .add_systems(FixedUpdate, trigger_landing.before(apply_ground_changes))
             // Producers. Each reads state that only exists this late in the tick —
             // last tick's contact batch, this tick's actuated pose — and posts a
             // request instead of writing a cell.
@@ -630,6 +638,8 @@ fn apply_ground_changes(
         applied = layer.snow.apply_ops(&ops);
         let mut bits = 0usize;
         let mut bit_area = 0.0f32;
+        let mut trig = 0usize;
+        let mut trig_area = 0.0f32;
         for ((from, op), out) in batch.iter().zip(&applied.outcomes) {
             match from {
                 // Each action is reported as its requester would have reported it,
@@ -689,6 +699,12 @@ fn apply_ground_changes(
                         radius
                     );
                 }
+                GroundSource::Trigger => {
+                    if out.dirty.is_some() {
+                        trig += 1;
+                        trig_area += out.amount;
+                    }
+                }
                 GroundSource::Foot => {
                     if out.dirty.is_some() && !*reported_press {
                         *reported_press = true;
@@ -711,6 +727,19 @@ fn apply_ground_changes(
         }
         if bits > 0 {
             info!("snow: splash deposited {bit_area:.0} px² in {bits} bits");
+        }
+        if trig > 0 {
+            // Per firing tick: the rebuild the defect needs, at a moment the run
+            // can name. `moved` means loaded ground actually re-entered colliders.
+            info!(
+                "snow: trigger t={:.3}: {trig} deposit(s), {trig_area:.0} px², support {}",
+                time.elapsed_secs(),
+                if applied.support_moved {
+                    "moved (blocks rebuilt)"
+                } else {
+                    "held"
+                }
+            );
         }
     }
     // Startup wrote the mounds and the uniform layer straight into the grid, so the
@@ -825,6 +854,59 @@ fn support_curve(snow: &Snow) -> kurbo::BezPath {
         }
     }
     path
+}
+
+/// `SNOW_TRIGGER=<s>` — the constructed rebuild-under-load, the acceptance
+/// instrument step (b) exists to allow.
+///
+/// The kneel used to be a lottery because the whole-map rebuild could land on any
+/// tick relative to the loaded stance — and pinning the particle clock (§6) removed
+/// that variation along with the repro. This system replaces the luck with a
+/// schedule: from fixed second `<s>` for 0.4 s, EVERY tick queues a deposit at each
+/// foot's own position. The apply point runs after, so the batch is applied — and
+/// the colliders rebuilt — at one enumerable moment of the tick, with a foot
+/// standing on them. A swung foot sits in air: the deposit finds no eligible cells
+/// and the batch reports itself clean, so only load-bearing ticks rebuild.
+/// `SNOW_TRIGGER_AREA` (px² per tick per foot, default 150) sizes the disturbance.
+fn trigger_landing(
+    time: Res<Time<Fixed>>,
+    ops: Option<Res<GroundOps>>,
+    rigs: Query<&WalkerRig>,
+    particles: Query<&VelloParticle>,
+    mut logged: Local<bool>,
+) {
+    let Some(at) = crate::env::env_f32("SNOW_TRIGGER") else {
+        return;
+    };
+    let Some(ops) = ops else {
+        return;
+    };
+    let t = time.elapsed_secs();
+    if t < at || t > at + 0.4 {
+        return;
+    }
+    let area = crate::env::env_f32("SNOW_TRIGGER_AREA").unwrap_or(150.0);
+    if !*logged {
+        *logged = true;
+        let tick = (t / time.delta_secs().max(1e-6)).round() as u64;
+        info!("snow: trigger window t={at:.2}..{:.2} (from tick {tick}): {area:.0} px²/tick at each foot", at + 0.4);
+    }
+    for rig in &rigs {
+        for slot in 0..2 {
+            let Ok(fp) = particles.get(rig.handles.feet[slot]) else {
+                continue;
+            };
+            ops.push(
+                GroundSource::Trigger,
+                GroundOp::Deposit {
+                    pos: fp.particle.pos,
+                    normal: Vec2::NEG_Y,
+                    area,
+                    salt: 0x7113 + slot as u32,
+                },
+            );
+        }
+    }
 }
 
 /// Press the layer under each foot from last tick's collision batch.
