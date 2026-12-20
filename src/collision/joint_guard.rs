@@ -239,7 +239,12 @@ pub fn emit_particle_guard_rays(
                     entry.anchor = Some(AnchorRef { last: p, ..a });
                     Some(p)
                 }
-                None => Some(a.last),
+                None => {
+                    if guard_log() {
+                        eprintln!("[anchor] stale-fallback block={} on {entity:?}", a.block);
+                    }
+                    Some(a.last)
+                }
             },
             None => entry.outside.take(),
         };
@@ -607,6 +612,12 @@ pub fn arm_particle_guards(
                     last: raw,
                 });
                 entry.outside = None;
+                if guard_log() {
+                    eprintln!(
+                        "[anchor] curve block={block} seq={} t={:.3} on {entity:?}",
+                        anchor.seq, anchor.t
+                    );
+                }
             }
             None => {
                 entry.anchor = None;

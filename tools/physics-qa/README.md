@@ -499,6 +499,14 @@ logged 43 k). The constructed trigger is still the right regression net: it prov
 rebuild-under-load window occurs (the `support moved` counts) and that the foot rides through it
 cleanly (+6.7 px worst, deep-run 0) on the new tree.
 
+Live proof the (c) anchor path itself runs (`GUARD_LOG=1`, `SNOW_TRIGGER=6.5
+SNOW_TRIGGER_AREA=3000`, 28 rebuild ticks in the window): **52 `[anchor] curve
+block=N seq=S` writes into blocks 26..31** — exactly the blocks under the walker's
+feet (x ≈ 200..700 of the ±2400 grid) — **0 `[anchor] stale-fallback`, 0
+far-from-plane**. Every stance arm went through the block id space, and every
+re-resolution across a rebuild found its block: the rebuild re-points the registry
+in the same apply tick, before the guard systems run.
+
 ### Snow layer in the QA scene (`SNOW=1`)
 
 The pure `walker_snow` prototype is drawn in the QA scene for the **flat, FBM and
