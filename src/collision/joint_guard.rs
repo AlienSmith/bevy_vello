@@ -242,6 +242,16 @@ pub struct GuardState {
 #[derive(Resource, Default)]
 pub struct JointGuardState {
     pub entries: std::collections::HashMap<Entity, GuardState>,
+    /// Frames on which a guarded, enabled foot crossed a surface and still armed
+    /// nothing — the one state in which a foot has NO ground response, since the
+    /// engine exempts a guarded joint from the soft-collision transmission only
+    /// while a plane is armed for it. Every miss is now survivable (the joint falls
+    /// back to ordinary collision), so this count measures whether the acquisition
+    /// is doing its job, not whether the character is safe.
+    pub misses: u32,
+    /// Last miss: why the acquisition stood down, and the depth it saw (px below the
+    /// plane for `far-from-plane`, the ray length otherwise).
+    pub miss_reason: Option<(&'static str, f32)>,
 }
 
 /// Arm the engine guards from the previous tick's raytrace batch. For each
@@ -280,6 +290,11 @@ pub fn arm_particle_guards(
     // the arm order deterministic across runs (Entity order).
     let mut chosen: std::collections::BTreeMap<Entity, (Option<HitPlane>, Option<HitPlane>)> =
         std::collections::BTreeMap::new();
+    // (particle, why it stood down, depth seen) for every motion-ray crossing that
+    // produced no plane. `hit_entity` empty means the ray found nothing, so the foot
+    // did not cross a surface and it is not a miss; `len` means the surface sits past
+    // the motion segment for the same reason.
+    let mut crossed: Vec<(Entity, &'static str, f32)> = Vec::new();
 
     for entry in &batch.entries {
         let kind = entry.command.kind;
@@ -288,7 +303,13 @@ pub fn arm_particle_guards(
         }
         let src = entry.command.source_entity;
         let rejects = guard_log();
-        let reject = |reason: &str, len: f32, maxd: f32| {
+        let mut reject = |reason: &'static str, len: f32, maxd: f32| {
+            if kind == RayTraceKind::JointGuardMotion
+                && entry.hit_entity.is_some()
+                && reason != "len"
+            {
+                crossed.push((src, reason, len));
+            }
             if rejects {
                 eprintln!(
                     "[acq] src={:?} kind={:?} len={:.1}/{:.1} t={:.3} origin=({:.1},{:.1}) dir=({:.2},{:.2}) -> {reason}",
@@ -401,6 +422,9 @@ pub fn arm_particle_guards(
         // the guard can only act near its plane (inside or within pin_band).
         let height = (cur_bevy - plane_point).dot(hit.normal);
         if height > guard_pin_band() + CCD_MARGIN {
+            // The deepest kind of miss: the foot is already past what a plane can
+            // catch, so the guard stands down by design.
+            crossed.push((entity, "far-from-plane", height));
             if guard_log() {
                 eprintln!(
                     "[acq] src={:?} far-from-plane height={:.1} > pin_band+margin",
@@ -456,6 +480,28 @@ pub fn arm_particle_guards(
         // the curve. emit_particle_guard_rays consumes (clears) it.
         guard_state.entries.entry(entity).or_default().outside =
             Some(anchor.point + anchor.normal * (guard_standoff() + ORIGIN_BACKOFF));
+    }
+
+    // --- miss accounting ---
+    // A foot that crossed a surface while guarded and enabled, and armed nothing.
+    // `guard_disabled` is excluded: the jump release asks for ordinary collision,
+    // which is what it now gets.
+    for (entity, reason, depth) in crossed {
+        let Ok(vp) = particles.get(entity) else {
+            continue;
+        };
+        if !vp.particle.contact_guarded || vp.guard_disabled {
+            continue;
+        }
+        guard_state.misses += 1;
+        guard_state.miss_reason = Some((reason, depth));
+        let n = guard_state.misses;
+        if n <= 3 || n % 30 == 0 {
+            warn!(
+                "joint guard miss #{n}: {reason} at {depth:.1} px on {entity:?} \
+                 (the joint falls back to soft collision this frame)"
+            );
+        }
     }
 
     // GUARD_LOG=1 diagnostic.
