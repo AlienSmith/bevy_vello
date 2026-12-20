@@ -732,7 +732,7 @@ fn apply_ground_changes(
             // Per firing tick: the rebuild the defect needs, at a moment the run
             // can name. `moved` means loaded ground actually re-entered colliders.
             info!(
-                "snow: trigger t={:.3}: {trig} deposit(s), {trig_area:.0} px², support {}",
+                "snow: trigger t={:.3}: {trig} op(s), {trig_area:.0} px², support {}",
                 time.elapsed_secs(),
                 if applied.support_moved {
                     "moved (blocks rebuilt)"
@@ -862,12 +862,25 @@ fn support_curve(snow: &Snow) -> kurbo::BezPath {
 /// The kneel used to be a lottery because the whole-map rebuild could land on any
 /// tick relative to the loaded stance — and pinning the particle clock (§6) removed
 /// that variation along with the repro. This system replaces the luck with a
-/// schedule: from fixed second `<s>` for 0.4 s, EVERY tick queues a deposit at each
-/// foot's own position. The apply point runs after, so the batch is applied — and
-/// the colliders rebuilt — at one enumerable moment of the tick, with a foot
-/// standing on them. A swung foot sits in air: the deposit finds no eligible cells
+/// schedule: from fixed second `<s>` for 0.4 s, EVERY tick queues a ground op at
+/// each foot's own position. The apply point runs after, so the batch is applied —
+/// and the colliders rebuilt — at one enumerable moment of the tick, with a foot
+/// standing on them. A swung foot sits in air: a deposit finds no eligible cells
 /// and the batch reports itself clean, so only load-bearing ticks rebuild.
-/// `SNOW_TRIGGER_AREA` (px² per tick per foot, default 150) sizes the disturbance.
+///
+/// Two modes, both stressing a DIFFERENT failure:
+/// - `deposit` (default) raises the surface under the foot. `SNOW_TRIGGER_AREA`
+///   px²/tick per foot, default 150.
+/// - `dig` (`SNOW_TRIGGER_MODE=dig`) LOWERS the support out from under the foot —
+///   the scenario that strands a stale outside anchor at a band seam (the raw-point
+///   bug) while a curve-referenced anchor re-resolves to the new surface.
+///   `SNOW_TRIGGER_VOLUME` px³/tick per foot, default 2000, radius 30 px.
+///
+/// The discriminating measurement is not the kneel — with the armed-only
+/// exemption (commit (a)) already merged, an unarmed frame falls back to soft
+/// collision, so nothing sinks unboundedly on EITHER tree. It is the guard's own
+/// verdict: `far-from-plane` misses, the deep signature of a stale anchor, should
+/// appear on the raw-point tree and not on the curve-anchor tree.
 fn trigger_landing(
     time: Res<Time<Fixed>>,
     ops: Option<Res<GroundOps>>,
@@ -885,26 +898,45 @@ fn trigger_landing(
     if t < at || t > at + 0.4 {
         return;
     }
-    let area = crate::env::env_f32("SNOW_TRIGGER_AREA").unwrap_or(150.0);
+    let dig = std::env::var("SNOW_TRIGGER_MODE")
+        .map(|v| v.trim().eq_ignore_ascii_case("dig"))
+        .unwrap_or(false);
+    let amount = crate::env::env_f32(if dig {
+        "SNOW_TRIGGER_VOLUME"
+    } else {
+        "SNOW_TRIGGER_AREA"
+    })
+    .unwrap_or(if dig { 2000.0 } else { 150.0 });
     if !*logged {
         *logged = true;
         let tick = (t / time.delta_secs().max(1e-6)).round() as u64;
-        info!("snow: trigger window t={at:.2}..{:.2} (from tick {tick}): {area:.0} px²/tick at each foot", at + 0.4);
+        info!(
+            "snow: trigger window t={at:.2}..{:.2} (from tick {tick}): {} {amount:.0} px²/tick at each foot",
+            at + 0.4,
+            if dig { "dig" } else { "deposit" }
+        );
     }
     for rig in &rigs {
         for slot in 0..2 {
             let Ok(fp) = particles.get(rig.handles.feet[slot]) else {
                 continue;
             };
-            ops.push(
-                GroundSource::Trigger,
+            let pos = fp.particle.pos;
+            let op = if dig {
+                GroundOp::Dig {
+                    center: pos,
+                    radius: 30.0,
+                    volume: amount,
+                }
+            } else {
                 GroundOp::Deposit {
-                    pos: fp.particle.pos,
+                    pos,
                     normal: Vec2::NEG_Y,
-                    area,
+                    area: amount,
                     salt: 0x7113 + slot as u32,
-                },
-            );
+                }
+            };
+            ops.push(GroundSource::Trigger, op);
         }
     }
 }

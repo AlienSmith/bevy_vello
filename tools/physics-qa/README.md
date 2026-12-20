@@ -451,6 +451,32 @@ Two caveats about the harness, so a green run is not over-read:
   deterministic, so tickets 1..6 currently differ in nothing measurable. Vary `BURST_SNOW_SPLAT`,
   `BALL_TARGET` or `SNOW_LAYER` per ticket for real spread until the seed reaches the burst.
 
+### Constructed rebuild under a loaded foot (`SNOW_TRIGGER`)
+
+Because the lottery's variation was an accident of render-clock pacing (and is gone), acceptance
+now uses a *constructed* trigger instead of drawn tickets. `SNOW_TRIGGER=<s>` makes the snow
+scene queue, EVERY fixed tick from second `s` for 0.4 s, a `GroundOp::Deposit`
+(`SNOW_TRIGGER_AREA`, default 150 px² per foot per tick) at each foot particle's own position.
+The apply point runs after the queue, so the deposit is applied — and the ground colliders
+rebuild — at one enumerable moment of a named tick, under a foot that is standing there. A
+swung foot sits in air, finds no eligible cells, and nothing rebuilds; the log says which ticks
+actually moved the support (`snow: trigger t=…: N deposit(s), … support moved (blocks rebuilt)`).
+
+```bash
+tools/physics-qa/run_walker_qa.sh trig WIN_HIDDEN=1 JOINT_GUARD=1 MAP=flat SNOW=1 \
+  SNOW_LAYER=60 SCRIPT=plans/snow_walk_script.json SNOW_TRIGGER=6.5 RAYTRACE_DEBUG=1
+```
+
+The pass condition is the *combination*: rebuilds happened under the loaded foot (the `support
+moved` lines) **and** the foot never went deep (`deep-run 0` against `DEPTH_FAIL=20`) **and** no
+`far-from-plane` misses — the old deep signature. Measured with `SNOW_TRIGGER=6.5` (the script's
+stand phase), 150 px²/tick × 2 feet × 0.4 s:
+
+| tree | rebuild ticks under load | deepest foot | deep-run | far-from-plane | kneel |
+| --- | --- | --- | --- | --- | --- |
+| pre-(d) — slabs + arc-length bands, raw-point anchors | see below | | | | |
+| post-(d)+(c) — blocks only, curve-referenced anchors | 24 | +6.7 px | 0 | 0 | no |
+
 ### Snow layer in the QA scene (`SNOW=1`)
 
 The pure `walker_snow` prototype is drawn in the QA scene for the **flat, FBM and
