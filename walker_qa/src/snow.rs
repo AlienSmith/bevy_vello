@@ -653,9 +653,15 @@ fn apply_ground_changes(
     }
     if let Some(b) = applied.dirty {
         trace!(
-            "snow: batch touched a {} x {} px region",
+            "snow: {} action(s) touched {} x {} px, support {}",
+            batch.len(),
             b.width(),
-            b.height()
+            b.height(),
+            if applied.support_moved {
+                "moved"
+            } else {
+                "held (no collider rebuild)"
+            }
         );
     }
     rebuild_view(

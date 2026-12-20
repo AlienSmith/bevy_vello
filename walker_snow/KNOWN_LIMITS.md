@@ -107,10 +107,14 @@ and what the next steps must add. It is the honest companion to the invariants i
   a uniform layer for the walking test. Other maps log a warning and ignore `SNOW`. The
   standalone SVG preview remains the fast iteration path.
 - **Support colliders are rebuilt whole.** Every usable chunk becomes a closed static band
-  (support top + 40 px into the ground). A deposit despawns and respawns all of them with
-  the visual; if the walker is standing on one when that happens, the despawn and respawn
-  land in one command batch rather than as a frame gap, but there is no per-chunk update
-  yet.
+  (support top + 40 px into the ground). A landing or a dig despawns and respawns all of
+  them; a foot press no longer does, because converting soft to hard in place leaves the
+  surface a band presents unchanged. The rebuild happens at one point — the head of
+  `FixedUpdate`, before collision constraint creation — so the contact batch, the collider
+  list and the grid are always describing the same frame; that gap used to be open, and a
+  band list swapped mid-tick under a loaded foot is what stranded a foot on the wrong face
+  of the ground. Still no per-chunk update, and the region the batch touched is reported
+  but not yet used to narrow the respawn.
 - **Walking is tested on a uniform layer only.** `SNOW_LAYER=60` settles to ~6 px of
   compressed support; the walk crosses it at the commanded speed (feet ≈303 vs 311.5,
   hip ≈200 vs 209, grounded 0.96). The 15/30 px layers and walking onto/off discrete bumps

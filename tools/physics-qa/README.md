@@ -442,7 +442,11 @@ Two caveats about the harness, so a green run is not over-read:
   tick the whole-map support rebuild landed on differed run to run. `update_particle_instances`'
   companion `update_system` now runs in `FixedUpdate` on `Time<Fixed>`, which removes that
   variation — and with it, this particular repro. A pacing-dependent bug needs a *constructed*
-  trigger (deposit under a loaded stance foot) rather than more tickets.
+  trigger (deposit under a loaded stance foot) rather than more tickets. That trigger is now
+  buildable on purpose: every cell change arrives as a `GroundOp` and is applied by
+  `snow::apply_ground_changes`, first in `FixedUpdate`, so a scene can queue a landing under a
+  stance foot and know it will be applied — and rebuild the bands — at a fixed, enumerable
+  moment of the tick instead of whenever a collision observer happened to fire.
 - `PARTICLE_SEED` seeds the splash stream only; the burst's fracture and landing salt are already
   deterministic, so tickets 1..6 currently differ in nothing measurable. Vary `BURST_SNOW_SPLAT`,
   `BALL_TARGET` or `SNOW_LAYER` per ticket for real spread until the seed reaches the burst.
@@ -472,9 +476,14 @@ tools/physics-qa/run_walker_qa.sh snow $COMMON \
   coordinates, y-down). With `BALL_BURST=1` the whole-ball deposit is skipped (it would
   count the snow twice): the pieces and stuck splash bits carry the area instead and log
   `snow: piece deposited ...` / `snow: splash deposited ... in N bits`.
-- The whole scene and all support colliders are rebuilt on each deposit. Still open: other
-  maps, splash replacement, dirty chunk updates, dig/absorb, and deeper support tests. See
-  [`walker_snow/KNOWN_LIMITS.md`](../../walker_snow/KNOWN_LIMITS.md).
+- Nothing writes snow where it is noticed. A hit, a sticking bit, a pressing foot and a
+  digging hand each post a `GroundOp`; one system (`snow::apply_ground_changes`, first in
+  `FixedUpdate`) applies the batch, settles it once, and rebuilds from what the field reported
+  — the drawn shape whenever anything moved, the support colliders only when a landing or a dig
+  moved the surface, so a foot compacting snow no longer respawns the bands under it. Still
+  whole-map rather than per region: the batch reports the box it touched and nothing narrows to
+  it yet. Still open: other maps, splash replacement, dirty chunk updates, dig/absorb, and
+  deeper support tests. See [`walker_snow/KNOWN_LIMITS.md`](../../walker_snow/KNOWN_LIMITS.md).
 
 To walk on snow, replace the test mounds with a uniform layer
 (`SNOW_LAYER=<soft px>` fills every column above the terrain):

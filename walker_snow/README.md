@@ -23,6 +23,14 @@ cell's rank and the share of its room the landing takes — so a thrown ball lea
 irregular patch instead of the same symmetric dome every time. It reorders and subdivides
 the same budget, so the placed area is exactly `area` either way.
 
+A host that changes the field from several places should not have to remember, at each of
+them, that the cap is owed and that the support may have moved. `GroundOp` is the three
+actions as data — `Deposit`, `Dig`, `Compact` — and `Snow::apply_ops` applies a whole set in
+the order given, settling once at the end. It answers with `Applied`: what each op did, the
+union of the cells touched, and whether the support surface moved. Only a landing or a dig
+moves the support; a press converts soft to hard in place, which is the invariant
+`compact` exists to hold.
+
 The visible shape is two pieces:
 
 - `contour_quads`: the bulk marching-squares contour of cells at or above iso 0.5,
