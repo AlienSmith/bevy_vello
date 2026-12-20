@@ -15,6 +15,11 @@
 //!
 //! This opens a window like the tuning app. The character stands — the walking
 //! controller is a stub until the gait seam lands (plan §12).
+//!
+//! Most scenes here are driven by `SCRIPT=path.json`, a fixed timeline. `GAME=1` is
+//! the exception: no script, so [`keyboard_intent`] owns the walker and the two mocap
+//! actions come from the keyboard — **E** picks up a snowball, **F** throws it at the
+//! mouse. See [`game`].
 
 use bevy::{
     asset::AssetMetaCheck,
@@ -58,6 +63,7 @@ use walker_nn::PolicyBundle;
 mod ball;
 mod burst;
 mod env;
+mod game;
 mod maps;
 mod snow;
 mod splash;
@@ -283,6 +289,9 @@ fn main() {
         // `SNOW=1`: the walker_snow layer over the flat/FBM map, filled by ball
         // hits (plan step 3).
         .add_plugins(snow::SnowPlugin)
+        // `GAME=1`: E picks up, F throws, the mouse aims, and the ball in hand is
+        // the snowball count. Needs `BALL=1 SNOW=1` and no `SCRIPT`.
+        .add_plugins(game::GamePlugin)
         // Optional scripted command track: `SCRIPT=path.json` drives the state
         // machine through the JSON cells (boost/move/wait). Absent ⇒ keyboard.
         .init_resource::<ScriptSlot>()

@@ -475,13 +475,10 @@ pub fn on_snow_hit(
     let normal = (ball.centre - contact)
         .try_normalize()
         .unwrap_or(Vec2::NEG_Y);
-    // A lumpy ball (`BALL_LUMP`) carries its generated polygon area; the circle
-    // path leaves `outline_area` unset and keeps the `pi r^2` budget.
-    let area = if ball.outline_area > 0.0 {
-        ball.outline_area
-    } else {
-        std::f32::consts::PI * ball.radius * ball.radius
-    };
+    // A ball the game picked up (`snow_area`) hands back the scoop it took; a
+    // lumpy ball carries its generated polygon area; the plain circle keeps
+    // `pi r^2`. See [`crate::ball::Ball::deposit_area`].
+    let area = ball.deposit_area();
     let rough = layer.deposit_rough;
     let dirty = layer.snow.deposit_rough(
         contact,
@@ -750,6 +747,7 @@ impl DigLatch {
 /// y-down, the same frame as the snow grid.
 fn dig_hands(
     layer: Option<ResMut<SnowLayer>>,
+    mut scoop: Option<ResMut<crate::game::PickScoop>>,
     rigs: Query<(Entity, &WalkerRig, &Walker)>,
     particles: Query<&VelloParticle>,
     mut latches: Local<HashMap<(Entity, usize), DigLatch>>,
@@ -786,6 +784,11 @@ fn dig_hands(
         }
         latch.dug(hand.y);
         changed = true;
+        // `GAME=1` only, and only while the pick-up clip is what is playing: the
+        // scoop the hand took becomes the snowball's deposit budget.
+        if let Some(s) = scoop.as_mut().filter(|s| s.window) {
+            s.taken += dig.removed;
+        }
         let after = layer.snow.sample(hand).total();
         info!(
             "snow: hand dig slot {} at t={:.2}: removed {:.0} px² at ({:.0}, {:.0}), \

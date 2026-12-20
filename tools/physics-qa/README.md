@@ -10,6 +10,7 @@ the dozen stand-alone analysis scripts) has been removed.
 | --- | --- |
 | `run_jump_during_walk.sh` | one-command scripted run of the integrated hop inside `WalkingCtrl`, then a jump-flight analysis |
 | `run_throw_scene.sh` | one-command **snowball against the wall**: pitch + burst + snow layer, with `--visible` frame capture, `--rings` outline strip, and a deposit/roundness summary |
+| `run_game_scene.sh` | one-command **playable** snow scene: keyboard pick-up and throw, mouse aim, snowball inventory (`GAME_AUTO=1` replays it headless) |
 | `run_walker_qa.sh` | build + run the headless `walker_qa` scene, move the tagged CSV, call `plot_p3.py`, print a standing summary |
 | `plot_p3.py` | hip (`P3`) and both feet (`PLLL`/`PRLL`) x/y over time, with gait-phase shading |
 | `CSV_USAGE.md` | column reference, frame conventions, and Python examples (jump apex, airborne runs) |
@@ -220,9 +221,9 @@ still adds up to the ball. `cargo test -p walker_snow -- --ignored show_a_rough_
 Foot compaction and the hand dig are unaffected — a foot presses what is there, it does not
 throw anything.
 
-### The three scene switches: `BALL`, `BALL_BURST`, `SNOW`
+### The four scene switches: `BALL`, `BALL_BURST`, `SNOW`, `GAME`
 
-All three go through [`env_flag`](../../walker_qa/src/env.rs): **set and not `0`/empty** is
+All four go through [`env_flag`](../../walker_qa/src/env.rs): **set and not `0`/empty** is
 true, so `BALL=1` and `BALL=yes` both turn it on and `BALL=0` turns it off. Each switch
 turns on a separate subsystem, and they compose:
 
@@ -231,6 +232,7 @@ turns on a separate subsystem, and they compose:
 | `BALL=1` | `ball.rs` | a ball (`BALL_RADIUS`, 12 px) held in the throwing hand (`BALL_HAND`), released at the clip's `release` event, its flight in `ball.csv` | a mocap clip that has a release |
 | `BALL_BURST=1` | `burst.rs` | on the first hit >= 350 px/s the ball is replaced by fracture chunks plus splash bits (`BURST_*` knobs) | `BALL=1` — `burst::enabled()` is `BALL && BALL_BURST` |
 | `SNOW=1` | `snow.rs` | the `walker_snow` layer over the map: drawn snow, support colliders, footprints, the hand dig, landed burst snow | a supported map (flat, fbm, slope_stairs) |
+| `GAME=1` | `game.rs` | the playable scene: **E** picks up, **F** throws, the mouse aims, and the ball in hand is the snowball count | `BALL=1 SNOW=1`, and **no `SCRIPT`** |
 
 What you get for each combination:
 
@@ -241,10 +243,12 @@ What you get for each combination:
 | `BALL=1 BALL_BURST=1` | it bursts into pieces and paints the wall/floor (no snow layer) |
 | `BALL=1 SNOW=1` | no pieces: the ball deposits its whole area at the first hard hit |
 | `BALL=1 BALL_BURST=1 SNOW=1` | the snowball scene: pieces deposit on first static contact, bits where they stick, together carrying the ball's area |
+| `+ GAME=1` | the same subsystems, but driven by the keyboard instead of a timeline (see "The playable snow scene") |
 
 `SNOW` stands on its own — without any ball it is just the layer, the test mounds,
 footprints and the dig. `BALL_BURST` without `BALL` does nothing at all. `BALL_LUMP`
-modifies `BALL` only (see "A lumpy ball" below).
+modifies `BALL` only (see "A lumpy ball" below). `GAME` without `BALL`/`SNOW` logs an
+error and stays inert.
 
 ### Reproducing the snowball against the wall
 
@@ -301,6 +305,62 @@ format as above), `burst_rings.csv` and `burst_bits.csv` (the snow). The harness
 `tmp/walker_qa/snowball.csv` and `snowball.log`. The `rings.py` line writes
 `tmp/walker_qa/burst_strip.png` — the snapshots around the hit with the wall drawn in;
 zoom with `--before S --after S --fps F --cols C`.
+
+### The playable snow scene (`GAME=1`)
+
+Everything above is a timeline: `SCRIPT` decides when the pitch happens and the ball is
+there from boot. `GAME=1` is the same subsystems driven by the keyboard instead — and the
+only scene here that runs **without** `SCRIPT`, because `intent_system` is inert while a
+`ScriptResource` exists:
+
+```bash
+tools/physics-qa/run_game_scene.sh              # play it (window opens)
+tools/physics-qa/run_game_scene.sh head WIN_HIDDEN=1 GAME_AUTO=1   # scripted presses, headless
+tools/physics-qa/run_game_scene.sh solo GAME_MAX_BALLS=1 SNOW_LAYER=0
+```
+
+| key | action |
+|---|---|
+| `A` / `D`, `←` / `→` | walk |
+| `W` / `↑` | jump |
+| `Shift` | boost |
+| **`E`** | **pick up** a snowball (the squash-and-pick clip) |
+| **`F`** | **throw** at the mouse cursor (the pitch clip) |
+| mouse | aim |
+
+The ball in hand *is* the inventory: `snowballs > 0` keeps a ball attached to the hand,
+`snowballs == 0` leaves the hand empty and **F does nothing at all**. During the pick-up
+animation the ball is detached and despawned, so the reaching-down hand is visibly bare and
+the ball reappears when the hand comes up. A pick only grants a ball if the dig actually
+took snow (`SNOW_LAYER` too thin, or the hand missed the pile, and nothing happens).
+
+Snow is conserved through the cycle: the scoop's removed area is stored on the ball, so the
+burst budget and the landing report **that** number rather than the ball's own `πr²`. A
+measured run: dig `removed 300 px²` → `burst: snow budget 300 px²`.
+
+| key | default | meaning |
+|---|---|---|
+| `GAME_MAX_BALLS` | `3` | carry at most this many; `E` is inert at the cap |
+| `GAME_AUTO` | off | scripted presses for a headless run: `1` = `3:pick,10:throw,17:pick,24:throw`, or your own `t:pick,t:throw` list |
+| `GAME_AIM=fix` | mouse | ignore the cursor and throw at the fixed point ahead of the hand |
+| `GAME_CLIP_PICK` | `tmp/mocap/pickup_02_06.anim2d.json` | the pick clip |
+| `GAME_CLIP_THROW` | `tmp/mocap/pitch_124_01.anim2d.json` | the throw clip |
+
+Two things worth knowing before you debug it:
+
+- **A clip starts only from a quiet stance, on a one-tick pulse.** The state machine's
+  transition is `(Standing, mocap_rising_edge) => Mocap`, and a *held* mocap command parks
+  the body in `Standing` forever without re-arming. So `game_step` raises the flag for one
+  tick, only while `mode == Standing`, and drops it — pressing `E` mid-walk queues the action
+  (up to `LAUNCH_WAIT` = 2 s) rather than eating it, and cancels if you never stop.
+- **`SNOW_LAYER` needs headroom.** A 60 px blanket is already at the soft cap at the surface,
+  so a fresh landing has nowhere to go and most of the ball silently vanishes; 40 px leaves
+  room and lands ~95% of it. This is the "a deposit can exhaust the reachable cells" limit in
+  [`walker_snow/KNOWN_LIMITS.md`](../../walker_snow/KNOWN_LIMITS.md), not a game bug.
+
+There is no gamepad path in the repo at all (`bevy_gilrs` is not a bevy feature), so the keys
+above are the control scheme; `game::game_step` reads `ButtonInput<KeyCode>` the same way
+`keyboard_intent` does, which is where a pad would plug in.
 
 ### Snow layer in the QA scene (`SNOW=1`)
 

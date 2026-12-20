@@ -82,6 +82,23 @@ struct Watch {
     velocity: Vec2,
 }
 
+impl Burst {
+    /// Forget the shot, so the next ball can burst too. Every field here is a
+    /// once-per-ball latch: `done` gates `on_ball_hit`, `pieces`/`piece_area`/`watch`
+    /// name entities that no longer exist, and `started` suppresses the second
+    /// "burst:" log line.
+    pub(crate) fn reset_shot(&mut self) {
+        self.pending = None;
+        self.done = false;
+        self.counter = 0;
+        self.watch.clear();
+        self.watch_ticks = 0;
+        self.pieces.clear();
+        self.piece_area.clear();
+        self.started = false;
+    }
+}
+
 /// Observer on the ball: remember the first hit hard enough to split it.
 pub fn on_ball_hit(trigger: Trigger<VelloCollisionTrigger>, ball: Res<Ball>, mut burst: ResMut<Burst>) {
     let ev = trigger.event();
@@ -214,7 +231,16 @@ pub fn burst_ball(
     // ball's own area. The splash gets `BURST_SNOW_SPLAT` of it (the snow that
     // meets the surface); the fracture pieces carry the rest, scaled by their
     // plan area. A bit that dies in the air loses its share, as it should.
-    let area_total = result.shape_area.max(1e-3);
+    // A ball the game picked up carries the scoop it took rather than its own
+    // outline, so the landing gives back exactly what the dig removed. Without a
+    // scoop (`snow_area` 0) the live fracture area stays the budget, which is what
+    // the scripted scenes measure.
+    let area_total = if ball.snow_area > 0.0 {
+        ball.snow_area
+    } else {
+        result.shape_area
+    }
+    .max(1e-3);
     let splat_frac = env_f32("BURST_SNOW_SPLAT").unwrap_or(0.25).clamp(0.0, 0.95);
     let piece_scale = 1.0 - splat_frac;
 

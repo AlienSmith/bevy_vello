@@ -113,6 +113,16 @@ pub struct WalkerIntent {
     /// **integrated hop** inside the walking gait (`WalkingCtrl`), so the body
     /// keeps its horizontal speed through the jump.
     pub jump: bool,
+    /// Play the mocap clip currently selected on the walker
+    /// (`Walker::config.mocap`): the machine reads that field exactly when it enters
+    /// `LocoMode::Mocap`, so which clip plays is the host's choice on the press tick.
+    ///
+    /// **Raise this for one tick, then drop it.** The machine starts a clip on the
+    /// rising edge and only from `Standing`, and a *held* mocap command parks the body
+    /// in `Standing` while keeping the edge consumed — so a flag left set plays one
+    /// clip, then blocks every later one until it goes false. See
+    /// `walker_qa::game::game_step`, which pulses it.
+    pub mocap: bool,
 }
 
 /// The fixed-tick chain, in order. Observe must see the physics world before
@@ -225,14 +235,15 @@ pub fn intent_system(
             // `intent.jump` alone is a real command (an in-place hop with no
             // horizontal move), so it must pass the "is there anything to do?"
             // gate — otherwise a jump key with no direction would erase the
-            // command instead of holding it.
-            if intent.dir.length() > 0.0 || intent.speed > 0.0 || intent.jump {
+            // command instead of holding it. Same for `intent.mocap`: an action
+            // press is usually made standing still.
+            if intent.dir.length() > 0.0 || intent.speed > 0.0 || intent.jump || intent.mocap {
                 walker.command = Some(Command {
                     dir: intent.dir,
                     speed: intent.speed,
                     boost: intent.boost,
                     jump: intent.jump,
-                    mocap: false,
+                    mocap: intent.mocap,
                 });
             } else {
                 walker.command = None;

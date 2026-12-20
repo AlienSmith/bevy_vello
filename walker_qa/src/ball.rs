@@ -100,22 +100,23 @@ const LUMP_AMP_MAX: f32 = 0.35;
 /// a launch-direction change.
 const NAT_SPEED: f32 = 1047.0;
 const NAT_DIR_DEG: f32 = 9.2;
-const NAT_POS: Vec2 = Vec2::new(187.0, 91.0);
+pub(crate) const NAT_POS: Vec2 = Vec2::new(187.0, 91.0);
 const STEER_GAIN: f32 = 0.85;
 
 fn steer_enabled() -> bool {
-    env_flag("BALL") && std::env::var("BALL_TARGET").is_ok() && std::env::var("BALL_STEER").map_or(true, |v| v.trim() != "0")
+    env_flag("BALL") && std::env::var("BALL_TARGET").is_ok() && steer_switch_on()
+}
+
+/// `BALL_STEER=0` leaves the arm alone and aims the ball only.
+pub(crate) fn steer_switch_on() -> bool {
+    std::env::var("BALL_STEER").map_or(true, |v| v.trim() != "0")
 }
 
 /// The hand-path rotation (radians, positive toward the floor) that turns the pitch's
-/// natural release toward `BALL_TARGET`, or `None` without a target. Targets behind the
-/// thrower are left to the ball-side trim.
-pub fn throw_steer(gravity: f32) -> Option<f32> {
-    if !steer_enabled() {
-        return None;
-    }
-    let (x, y) = std::env::var("BALL_TARGET").ok()?.split_once(',').map(|(a, b)| (a.trim().parse::<f32>().ok(), b.trim().parse::<f32>().ok()))?;
-    let target = Vec2::new(x?, y?);
+/// natural release toward `target`. Pure in `target` so the game scene can re-aim it
+/// from the mouse every tick; `None` for a target behind the thrower, which is left
+/// to the ball-side trim.
+pub fn steer_for(gravity: f32, target: Vec2) -> Option<f32> {
     if target.x <= NAT_POS.x {
         return None;
     }
@@ -125,6 +126,15 @@ pub fn throw_steer(gravity: f32) -> Option<f32> {
     let (want, _) = aim_velocity(NAT_POS, v, target, gravity, max / STEER_GAIN);
     let change = want.y.atan2(want.x) - nat;
     Some((change / STEER_GAIN).clamp(-max / STEER_GAIN, max / STEER_GAIN))
+}
+
+/// The env-driven form, applied once at config build for `BALL_TARGET=...`.
+pub fn throw_steer(gravity: f32) -> Option<f32> {
+    if !steer_enabled() {
+        return None;
+    }
+    let (x, y) = std::env::var("BALL_TARGET").ok()?.split_once(',').map(|(a, b)| (a.trim().parse::<f32>().ok(), b.trim().parse::<f32>().ok()))?;
+    steer_for(gravity, Vec2::new(x?, y?))
 }
 
 pub struct BallPlugin;
@@ -142,6 +152,13 @@ impl Plugin for BallPlugin {
         app.insert_resource(Ball {
             radius: env_f32("BALL_RADIUS").unwrap_or(12.0).max(2.0),
             right,
+            // A game scene starts empty-handed: the first ball appears with the
+            // first pick, not at boot. Every scripted scene keeps the startup ball.
+            phase: if crate::game::enabled() {
+                Phase::Empty
+            } else {
+                Phase::Waiting
+            },
             target,
             max_deg: env_f32("BALL_AIM_MAX_DEG").unwrap_or(if steer_enabled() { 5.0 } else { 15.0 }).max(0.0),
             lump: env_f32("BALL_LUMP").unwrap_or(0.0).clamp(0.0, LUMP_AMP_MAX),
@@ -164,8 +181,9 @@ impl Plugin for BallPlugin {
     }
 }
 
-#[derive(Default, PartialEq, Eq, Clone, Copy)]
+#[derive(Default, PartialEq, Eq, Clone, Copy, Debug)]
 pub(crate) enum Phase {
+    /// A spawn is requested: `spawn_ball` will put the next ball in the hand.
     #[default]
     Waiting,
     Spawned,
@@ -173,6 +191,10 @@ pub(crate) enum Phase {
     Released,
     /// Split into pieces on a hard hit (`BALL_BURST=1`).
     Burst,
+    /// Nothing in hand and none wanted: the game scene's empty-handed state
+    /// (`GAME=1`, snowball count 0). Spawns stay suppressed until
+    /// [`Ball::rearm_for_next_throw`].
+    Empty,
 }
 
 #[derive(Resource, Default)]
@@ -210,6 +232,57 @@ pub(crate) struct Ball {
     /// Where the hand sits in the ball's uv space. `(0.5, 0.5)` for the symmetric
     /// circle; derived from the bounding box for a lumpy outline.
     pub(crate) centre_uv: Vec2,
+    /// Snow px² this ball will hand back to the layer, set by the pick that made it
+    /// (`GAME=1`). `0` keeps the geometric budget: `outline_area` if the shape was
+    /// generated, else `π r²`.
+    pub(crate) snow_area: f32,
+}
+
+impl Ball {
+    /// The area this ball owes the snow layer: what the scoop took, else its own.
+    pub(crate) fn deposit_area(&self) -> f32 {
+        if self.snow_area > 0.0 {
+            self.snow_area
+        } else if self.outline_area > 0.0 {
+            self.outline_area
+        } else {
+            std::f32::consts::PI * self.radius * self.radius
+        }
+    }
+
+    /// Put the ball out of existence and ask for a fresh one: the game scene's
+    /// throw (the entity is already gone, burst or released) and the start of a
+    /// pick-up animation (the hand must read as empty while it reaches down).
+    ///
+    /// Every per-ball latch has to come back here too, or the second throw
+    /// inherits the first one's aim, telemetry and burst state.
+    pub(crate) fn rearm_for_next_throw(&mut self) {
+        self.entity = None;
+        self.character = None;
+        self.phase = Phase::Waiting;
+        self.outline_area = 0.0;
+        self.centre_uv = Vec2::new(0.5, 0.5);
+        self.aim_pending = false;
+        self.aim_tick = 0;
+        self.aim_tick_free = 0;
+        self.crossed = false;
+        self.wanted_vel = None;
+        self.centre = Vec2::ZERO;
+        self.vel = Vec2::ZERO;
+        self.prev_vel = Vec2::ZERO;
+    }
+
+    /// Empty-handed: no entity, and no spawn requested.
+    pub(crate) fn withdraw(&mut self) {
+        self.entity = None;
+        self.character = None;
+        self.phase = Phase::Empty;
+        self.outline_area = 0.0;
+        self.snow_area = 0.0;
+        self.aim_pending = false;
+        self.crossed = false;
+        self.wanted_vel = None;
+    }
 }
 
 fn register_ball_assets(
@@ -612,7 +685,7 @@ fn record_ball(
     colliders: Query<&VelloCollider>,
     walker_buf: Res<WalkerTelemetryBuffer>,
     time: Res<Time<Fixed>>,
-    mut prev: Local<Option<Vec2>>,
+    mut prev: Local<Option<(Entity, Vec2)>>,
     mut last_flushed: Local<usize>,
 ) {
     let Some(entity) = ball.entity else { return };
@@ -620,8 +693,13 @@ fn record_ball(
     let n = c.frame_particles.len() as f32;
     let centre = c.frame_particles.iter().map(|p| p.pos).sum::<Vec2>() / n;
     let dt = time.delta_secs();
-    let v = prev.map(|p| (centre - p) / dt).unwrap_or(Vec2::ZERO);
-    *prev = Some(centre);
+    // Keyed by entity: a respawned ball must not inherit the dead one's centre,
+    // or the first tick reports a teleport as a velocity.
+    let v = prev
+        .filter(|(e, _)| *e == entity)
+        .map(|(_, p)| (centre - p) / dt)
+        .unwrap_or(Vec2::ZERO);
+    *prev = Some((entity, centre));
     ball.centre = centre;
     ball.prev_vel = ball.vel;
     ball.vel = v;
