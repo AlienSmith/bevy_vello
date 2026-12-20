@@ -11,6 +11,11 @@
 //! carried by the fracture pieces and the splash bits, which deposit when they
 //! land (`burst::on_piece_hit` and the [`SnowDeposits`] queue).
 //!
+//! Every landing goes in through [`Snow::deposit_rough`] at `SNOW_ROUGH` (default
+//! 0.5), so it leans and leaves half-full cells instead of stamping the same
+//! symmetric dome. The salt comes from the contact position, so two splashes in one
+//! spot differ but a replay is identical; the placed area is untouched either way.
+//!
 //! `SNOW_LAYER=<px>` replaces the test mounds with a uniform soft layer of that
 //! thickness over the whole map (settled by `cap`, so 60 px of soft becomes
 //! ~6 px of compressed support under ~20 px of visible snow). That is the mode
@@ -89,6 +94,11 @@ const MIN_HIT_SPEED: f32 = 120.0;
 /// Width of the disk a foot presses into the snow, px. Two 10 px cells; the
 /// plan's "2-4 cells touched". `SNOW_FOOT_WIDTH` overrides it for tuning.
 const FOOT_WIDTH: f32 = 20.0;
+/// How irregularly a landing fills its cells. A thrown ball does not pour itself
+/// into a symmetric dome, so each cell's rank and its share of the fill are
+/// tilted per landing; `SNOW_ROUGH=0` gets the old smooth mound back. See
+/// [`Snow::deposit_rough`].
+const DEPOSIT_ROUGH: f32 = 0.5;
 /// Radius of the brush a hand digs with, px. `SNOW_DIG_RADIUS` overrides it.
 const DIG_RADIUS: f32 = 16.0;
 /// Visible area a hand scoop removes, px². Smaller than the whole disk
@@ -151,13 +161,27 @@ impl SnowDeposits {
     }
 }
 
+/// A per-landing salt from the contact position (and a tie-breaker), so two
+/// splashes at the same spot still differ while a replay stays identical.
+fn landing_salt(pos: Vec2, extra: u32) -> u32 {
+    let x = pos.x.to_bits();
+    let y = pos.y.to_bits();
+    (x ^ y.rotate_left(11) ^ extra.wrapping_mul(0x9e37_79b1)) as u32
+}
+
 impl SnowLayer {
     /// Place one landing in the grid. The caller settles with [`Self::settle`]
     /// after a batch; a single piece can settle immediately.
     fn place(&mut self, deposit: SnowDeposit) -> bool {
         if self
             .snow
-            .deposit(deposit.pos, deposit.normal, deposit.area)
+            .deposit_rough(
+                deposit.pos,
+                deposit.normal,
+                deposit.area,
+                self.deposit_rough,
+                landing_salt(deposit.pos, deposit.area.to_bits()),
+            )
             .is_some()
         {
             self.visual_dirty = true;
@@ -192,6 +216,10 @@ pub struct SnowLayer {
     /// The support surface moved: the static collider bands need rebuilding.
     /// Compaction never sets this (it preserves the compressed depth).
     support_dirty: bool,
+    /// How irregularly a landing fills its cells (`SNOW_ROUGH`): 0 is the smooth
+    /// nearest-first dome, 1 tilts each cell's rank by a whole cell and lets it
+    /// take as little as half its room. The placed area never changes.
+    deposit_rough: f32,
     /// Width of the disk a foot presses, px.
     foot_width: f32,
     /// Radius of a hand's dig brush, px.
@@ -313,10 +341,15 @@ pub fn setup_snow(mut commands: Commands, map: Res<crate::maps::Map>) {
     }
 
     let mut snow = Snow::new(terrain);
+    let deposit_rough = crate::env::env_f32("SNOW_ROUGH")
+        .unwrap_or(DEPOSIT_ROUGH)
+        .clamp(0.0, 1.0);
     let layer_px = crate::env::env_f32("SNOW_LAYER").unwrap_or(0.0).max(0.0);
     if layer_px > 0.0 {
         fill_layer(&mut snow, layer_px);
     } else {
+        // The test mounds stay smooth: they are set dressing for the dig tests, and
+        // their exact profile is what those tests assert on.
         for (contact, area) in tests {
             snow.deposit(contact, Vec2::NEG_Y, area);
         }
@@ -330,6 +363,7 @@ pub fn setup_snow(mut commands: Commands, map: Res<crate::maps::Map>) {
         snow,
         visual_dirty: true,
         support_dirty: true,
+        deposit_rough,
         foot_width: crate::env::env_f32("SNOW_FOOT_WIDTH")
             .unwrap_or(FOOT_WIDTH)
             .max(1.0),
@@ -448,7 +482,14 @@ pub fn on_snow_hit(
     } else {
         std::f32::consts::PI * ball.radius * ball.radius
     };
-    let dirty = layer.snow.deposit(contact, normal, area);
+    let rough = layer.deposit_rough;
+    let dirty = layer.snow.deposit_rough(
+        contact,
+        normal,
+        area,
+        rough,
+        landing_salt(contact, area.to_bits() ^ ball.seed as u32),
+    );
     layer.snow.cap();
     layer.last_ball = ball.entity;
     if dirty.is_some() {

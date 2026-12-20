@@ -128,6 +128,12 @@ and what the next steps must add. It is the honest companion to the invariants i
   the ball's area (`BURST_SNOW_SPLAT`, default 0.25, goes to the bits; the pieces are scaled
   by the rest). The splash's persistent paint buffer is only used when `SNOW` is off.
   Airborne bits that die before landing lose their share; the burst does not recover it.
+- **Landing lumpiness is a fill-order trick, not a shape model.** `deposit_rough` tilts each
+  candidate cell's rank by up to `roughness` cell lengths and lets it take as little as half
+  its room, salted by the contact position. It is a plain integer hash, not FBM — a landing
+  spans a handful of cells, and the crate keeps no noise dependency. Nothing about the mass,
+  the cap or the support changes: the same area goes in, into different cells. There is no
+  pile angle, so a big landing still spreads flat rather than forming a heap.
 - **Dig is the mocap pick; collapse and pieces are not built.** With `SNOW=1`, while the
   walker is in `LocoMode::Mocap` the acting hand (right by default; `SNOW_DIG_HAND=left`
   switches it) digs one brush at the hand particle when it enters the drawn snow

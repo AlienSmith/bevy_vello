@@ -255,26 +255,31 @@ fn collapse_releases_only_snow_with_no_path_to_the_ground() {
 
 #[test]
 fn the_visible_shape_is_closed_and_matches_the_snow_area() {
-    let mut snow = flat();
-    snow.deposit(base(0.0), Vec2::NEG_Y, 900.0);
-    let loops = snow.contours();
-    let partials = snow.partial_cells();
-    assert!(!loops.is_empty());
-    let contour_area: f32 = loops.iter().map(|l| fit::closed_area(l).abs()).sum();
-    let partial_area: f32 = partials.iter().map(|p| fit::closed_area(p).abs()).sum();
-    let snow_area = snow.total_area();
-    let visible = contour_area + partial_area;
-    assert!(
-        (visible - snow_area).abs() < snow_area * 0.2,
-        "bulk {contour_area} + partial {partial_area} vs snow {snow_area}"
-    );
+    // Rough landings leave many half-full cells rather than a row of whole ones,
+    // which is the case the outline has to survive: every partial cell is its own
+    // polygon and a missed one opens the shape.
+    for rough in [0.0f32, 0.5] {
+        let mut snow = flat();
+        snow.deposit_rough(base(0.0), Vec2::NEG_Y, 900.0, rough, 3);
+        let loops = snow.contours();
+        let partials = snow.partial_cells();
+        assert!(!loops.is_empty());
+        let contour_area: f32 = loops.iter().map(|l| fit::closed_area(l).abs()).sum();
+        let partial_area: f32 = partials.iter().map(|p| fit::closed_area(p).abs()).sum();
+        let snow_area = snow.total_area();
+        let visible = contour_area + partial_area;
+        assert!(
+            (visible - snow_area).abs() < snow_area * 0.2,
+            "rough {rough}: bulk {contour_area} + partial {partial_area} vs snow {snow_area}"
+        );
 
-    let quads = snow.contour_quads();
-    assert!(!quads.is_empty());
-    for q in &quads {
-        let start = q[0][0];
-        let end = q[q.len() - 1][2];
-        assert!((start - end).length() < 1e-4, "open quad loop");
+        let quads = snow.contour_quads();
+        assert!(!quads.is_empty());
+        for q in &quads {
+            let start = q[0][0];
+            let end = q[q.len() - 1][2];
+            assert!((start - end).length() < 1e-4, "open quad loop");
+        }
     }
 }
 
@@ -297,6 +302,91 @@ fn a_compacted_cell_is_kept_by_the_partial_cells() {
         "partial {area} vs snow {}",
         snow.total_area()
     );
+}
+
+#[test]
+fn a_rough_deposit_places_the_same_area_as_a_smooth_one() {
+    for roughness in [0.0, 0.4, 1.0] {
+        let mut snow = flat();
+        snow.deposit_rough(base(0.0), Vec2::NEG_Y, 260.0, roughness, 11);
+        assert!(
+            (snow.total_area() - 260.0).abs() < 1e-2,
+            "roughness {roughness} placed {}",
+            snow.total_area()
+        );
+    }
+}
+
+#[test]
+fn roughness_zero_is_the_plain_deposit() {
+    let mut smooth = flat();
+    let mut still = flat();
+    let a = smooth.deposit(base(30.0), Vec2::NEG_Y, 300.0);
+    let b = still.deposit_rough(base(30.0), Vec2::NEG_Y, 300.0, 0.0, 7);
+    assert_eq!(a, b, "the same dirty box");
+    for i in 0..smooth.grid.cols() {
+        for j in 0..smooth.grid.rows() {
+            assert_eq!(
+                smooth.get_cell(i as i32, j as i32),
+                still.get_cell(i as i32, j as i32),
+                "cell ({i},{j})"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_rough_deposit_leans_differently_per_landing() {
+    // 750 px² is 7.5 cells, so which cells end up full and which are the odd one
+    // out is decided by the fill alone — no cap, no compaction involved.
+    let fill = |roughness: f32, salt: u32| {
+        let mut s = flat();
+        s.deposit_rough(base(0.0), Vec2::NEG_Y, 750.0, roughness, salt);
+        (0..s.grid.cols())
+            .flat_map(|i| (0..s.grid.rows()).map(move |j| (i as i32, j as i32)))
+            .map(|(i, j)| ((i, j), s.get_cell(i, j).total()))
+            .filter(|(_, total)| *total > 0.0)
+            .collect::<Vec<_>>()
+    };
+    let smooth = fill(0.0, 0);
+    assert_eq!(smooth.len(), 8, "seven full cells and one half");
+    assert!(
+        (smooth.iter().map(|(_, t)| t).sum::<f32>() - 7.5).abs() < 1e-3,
+        "the placed fractions sum to {}",
+        smooth.iter().map(|(_, t)| t).sum::<f32>()
+    );
+    assert!(
+        (1..8).any(|salt| fill(0.8, salt) != smooth),
+        "no salt changed the fill: {smooth:?}"
+    );
+    // Same total, different arrangement: the mound is irregular, not bigger.
+    for salt in 1..8 {
+        let mut s = flat();
+        s.deposit_rough(base(0.0), Vec2::NEG_Y, 750.0, 0.8, salt);
+        assert!(
+            (s.total_area() - 750.0).abs() < 1e-2,
+            "salt {salt} placed {}",
+            s.total_area()
+        );
+    }
+}
+
+#[test]
+fn the_same_salt_replays_the_same_mound() {
+    let mut a = flat();
+    let mut b = flat();
+    a.deposit_rough(base(-40.0), Vec2::NEG_Y, 300.0, 0.7, 99);
+    b.deposit_rough(base(-40.0), Vec2::NEG_Y, 300.0, 0.7, 99);
+    assert_eq!(a.total_area(), b.total_area());
+    for i in 0..a.grid.cols() {
+        for j in 0..a.grid.rows() {
+            assert_eq!(
+                a.get_cell(i as i32, j as i32),
+                b.get_cell(i as i32, j as i32),
+                "cell ({i},{j}) must replay"
+            );
+        }
+    }
 }
 
 #[test]
@@ -394,4 +484,52 @@ fn timings_on_the_noise_map() {
     assert!(!loops.is_empty());
     assert!(!chunks.is_empty());
     assert!(!partials_after.is_empty());
+}
+
+/// Not a check, a picture: print the silhouette one landing leaves, for a few
+/// salts and roughnesses, on a floor and against a wall. Run with
+/// `cargo test -p walker_snow -- --ignored show_a_rough_mound --nocapture`.
+#[test]
+#[ignore = "printing only; run with --ignored --nocapture to look at the shape"]
+fn show_a_rough_mound() {
+    fn dump(snow: &Snow, tag: &str) {
+        println!("{tag}");
+        for iy in 0..snow.grid().rows() as i32 {
+            let mut line = String::new();
+            for ix in 0..snow.grid().cols() as i32 {
+                let c = snow.grid().get(ix, iy);
+                line.push(if snow.terrain().is_solid_cell(ix, iy) {
+                    '#'
+                } else if c.total() > 0.99 {
+                    '@'
+                } else if c.total() > AIR_EPS {
+                    'o'
+                } else {
+                    '.'
+                });
+            }
+            if line.contains(['@', 'o', '#']) {
+                println!("  {line}");
+            }
+        }
+    }
+    for rough in [0.0f32, 0.25, 0.5] {
+        for salt in 1..=4u32 {
+            let mut snow = flat();
+            snow.deposit_rough(base(0.0), Vec2::NEG_Y, 450.0, rough, salt);
+            snow.cap();
+            dump(&snow, &format!("floor rough {rough} salt {salt}"));
+        }
+    }
+    // A wall face: solid columns on the right, snow hanging to their left.
+    let bounds = Bounds::new(Vec2::new(-200.0, 100.0), Vec2::new(200.0, 400.0));
+    let terrain = Terrain::heightfield(bounds, 10.0, 2.0, |x| if x > 40.0 { -1e3 } else { SURFACE });
+    for rough in [0.0f32, 0.5] {
+        for salt in 1..=3u32 {
+            let mut snow = Snow::new(terrain.clone());
+            snow.deposit_rough(Vec2::new(40.0, 200.0), Vec2::X, 450.0, rough, salt);
+            snow.cap();
+            dump(&snow, &format!("wall rough {rough} salt {salt}"));
+        }
+    }
 }

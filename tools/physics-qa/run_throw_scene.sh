@@ -14,6 +14,8 @@
 #   WALL_X=700 WALL_H=220          the wall in the throw's path
 #   BALL_TARGET=700,160            steer the throw into the wall face
 #   BALL_LUMP=0.22                 a lumpy ball, not a sphere (0 = the plain circle)
+#   SNOW_ROUGH=0.5                 lumpy landings: each cell's rank and share are tilted
+#                                  per hit (0 = the smooth nearest-first dome)
 #   MOCAP_CLIP=tmp/mocap/pitch_124_01.anim2d.json
 #   SCRIPT=tmp/mocap/mocap_script.json   stand, play the clip, stand
 #   MAP=flat, plus the tuned walk settings from the README
@@ -25,6 +27,7 @@
 #   tools/physics-qa/run_throw_scene.sh --visible           # ...and grab frames too
 #   tools/physics-qa/run_throw_scene.sh head WIN_HIDDEN=1   # no window
 #   tools/physics-qa/run_throw_scene.sh flat BALL_LUMP=0    # the old circle ball
+#   tools/physics-qa/run_throw_scene.sh smooth SNOW_ROUGH=0  # tidy domes instead of lumps
 #   tools/physics-qa/run_throw_scene.sh paint SNOW=0        # burst + paint, no snow layer
 #   tools/physics-qa/run_throw_scene.sh rings --rings       # also render the outline strip
 #
@@ -65,7 +68,7 @@ DEFAULTS=(
   "MAP=flat"
   "BALL=1" "BALL_BURST=1" "SNOW=1"
   "WALL_X=700" "WALL_H=220" "BALL_TARGET=700,160"
-  "BALL_LUMP=0.22"
+  "BALL_LUMP=0.22" "SNOW_ROUGH=0.5"
   "CAM_FOLLOW=xy" "TERRAIN_DEBUG=0" "SNOW_DEBUG=0" "WIN_HIDDEN=0"
 )
 

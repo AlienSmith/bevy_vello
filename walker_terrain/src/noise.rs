@@ -115,7 +115,7 @@ impl Fbm {
     /// a 40 px ball get the same number of lobes.
     pub fn lumpy_circle(&self, radius: f32, amp: f32, samples: usize) -> Vec<[f32; 2]> {
         let samples = samples.max(3);
-        let mut noise = self.sampler();
+        let noise = self.sampler();
         (0..samples)
             .map(|i| {
                 let t = std::f32::consts::TAU * i as f32 / samples as f32;

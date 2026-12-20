@@ -79,6 +79,29 @@ impl Snow {
     /// The normal points out of the surface (away from the solid). The deposit
     /// never enters a solid cell and never exceeds a cell's area.
     pub fn deposit(&mut self, contact: Vec2, normal: Vec2, area: f32) -> Option<Bounds> {
+        self.deposit_rough(contact, normal, area, 0.0, 0)
+    }
+
+    /// [`Self::deposit`] with an irregular fill.
+    ///
+    /// `roughness` in `0..=1` tilts two things per candidate cell (`0` is exactly
+    /// [`Self::deposit`], bit for bit): how far it *counts* in the nearest-first
+    /// order, and what share of its room this landing takes — so a landing leans
+    /// and leaves some cells only partly filled instead of a neat row of whole
+    /// ones. `salt` makes two landings at the same contact differ.
+    ///
+    /// The placed total is still exactly `area`: the tilt only reorders and
+    /// subdivides the same budget, and an underfilled cell hands the rest to the
+    /// next cells in the queue, so volume conservation and the compressed-depth
+    /// invariant are untouched.
+    pub fn deposit_rough(
+        &mut self,
+        contact: Vec2,
+        normal: Vec2,
+        area: f32,
+        roughness: f32,
+        salt: u32,
+    ) -> Option<Bounds> {
         if area <= 0.0 {
             return None;
         }
@@ -96,6 +119,8 @@ impl Snow {
             contact,
             n,
             tangent,
+            roughness: roughness.clamp(0.0, 1.0),
+            salt,
         };
 
         // Seed a small window around the contact; fall back to walking into the
@@ -141,7 +166,17 @@ impl Snow {
             if capacity <= 1e-5 {
                 continue;
             }
-            let take = remaining.min(capacity);
+            // Take a per-cell share of the room on offer. Without this a landing
+            // fills whole cells in a neat row and only the last one is partial, so
+            // the surface is a straight line; leaving some cells underfilled breaks
+            // that up. The share is a *fraction of what this cell could take*, so it
+            // never places more than the smooth deposit would and the total is still
+            // exactly `area` — the rest simply goes to the next cells in the queue.
+            let lean = 1.0 - ctx.roughness * 0.5 * (0.5 + 0.5 * jitter(ix, iy, ctx.salt));
+            // The last partial bit goes in whole: underfilling it would smear a few
+            // px² over yet more cells without changing the look.
+            let share = if remaining < capacity { 1.0 } else { lean };
+            let take = remaining.min(capacity * share);
             if take <= 1e-6 {
                 break;
             }
@@ -509,6 +544,30 @@ struct DepositCtx {
     contact: Vec2,
     n: Vec2,
     tangent: Vec2,
+    /// How far the fill is tilted per cell: `0` fills strictly nearest-first and
+    /// fills each cell before moving on (a symmetric dome of whole cells), `1`
+    /// tilts a cell's rank by up to a whole cell length and lets it take as
+    /// little as half its room.
+    roughness: f32,
+    /// Per-landing salt, so two hits at the same spot do not stack identical
+    /// domes on top of each other.
+    salt: u32,
+}
+
+/// A stable per-cell jitter in `[-1, 1]`.
+///
+/// Deliberately a plain integer hash, not the terrain's FBM: the deposit spans a
+/// handful of cells, so there is no room for a smooth feature to develop, and the
+/// crate stays free of a noise dependency. Same cell + same salt ⇒ same number,
+/// which keeps a run replayable.
+fn jitter(ix: i32, iy: i32, salt: u32) -> f32 {
+    let mut h = (ix as u32).wrapping_mul(0x27d4_eb2d)
+        ^ (iy as u32).wrapping_mul(0x1656_67b1)
+        ^ salt.rotate_left(7);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2c1b_3c6d);
+    h ^= h >> 12;
+    (h as f32 / u32::MAX as f32) * 2.0 - 1.0
 }
 
 fn push_node(
@@ -522,7 +581,16 @@ fn push_node(
     let rel = grid.center(ix, iy) - ctx.contact;
     let dn = rel.dot(ctx.n);
     let dt = rel.dot(ctx.tangent);
-    let d = (dt * crate::DEPOSIT_TANGENT_WEIGHT).powi(2) + dn * dn;
+    // Anisotropic distance: spreading along the surface is cheaper than stacking
+    // off it, so a landing is a low wide dome.
+    let dist = ((dt * crate::DEPOSIT_TANGENT_WEIGHT).powi(2) + dn * dn).sqrt();
+    // Tilt the ranking by up to `roughness` cell lengths rather than replace it.
+    // A fixed *length* matters: scaling the distance instead lets a far cell win
+    // by a far bigger margin, which widens the mound instead of lumping it.
+    // Squaring back keeps the ordering the plain deposit produces at 0.
+    let d = (dist + ctx.roughness * jitter(ix, iy, ctx.salt) * grid.cell())
+        .max(0.0)
+        .powi(2);
     let key = (ix, iy);
     if best.get(&key).is_none_or(|&b| d < b - 1e-6) {
         best.insert(key, d);

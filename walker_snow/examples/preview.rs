@@ -22,6 +22,10 @@ use walker_terrain::{FbmHeightMap, HeightMapSource};
 /// A 12 px-radius ball: π r².
 const BALL_AREA: f32 = std::f32::consts::PI * 12.0 * 12.0;
 
+/// How irregularly each landing fills its cells (`Snow::deposit_rough`). Set it to
+/// `0.0` to see the old row of identical domes.
+const ROUGHNESS: f32 = 0.5;
+
 fn main() {
     let height = FbmHeightMap::default();
     let bounds = Bounds::new(Vec2::new(-1200.0, 80.0), Vec2::new(1200.0, 380.0));
@@ -40,17 +44,23 @@ fn main() {
     let floor_xs = [
         -900.0, -750.0, -600.0, -450.0, -300.0, -150.0, 0.0, 150.0, 300.0, 450.0, 600.0,
     ];
-    for x in floor_xs {
-        snow.deposit(
-            Vec2::new(x, height.height(x)),
-            surface_normal(&height, x),
+    // `ROUGHNESS` tilts each landing's fill (0 gives the old row of identical
+    // domes). The salt differs per ball so the row reads as twelve separate throws.
+    for (i, x) in floor_xs.iter().enumerate() {
+        snow.deposit_rough(
+            Vec2::new(*x, height.height(*x)),
+            surface_normal(&height, *x),
             BALL_AREA,
+            ROUGHNESS,
+            1000 + i as u32,
         );
     }
-    snow.deposit(
+    snow.deposit_rough(
         Vec2::new(wall.min.x, 220.0),
         Vec2::new(-1.0, 0.0),
         BALL_AREA,
+        ROUGHNESS,
+        77,
     );
     snow.cap();
     snapshot(&snow, &height, wall, &mut frame, "deposits");

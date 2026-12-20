@@ -203,6 +203,23 @@ The snow budget follows the shape: `snow: deposited <area>` uses the generated p
 (465 px² at radius 12, amp 0.22) instead of `pi r²` (452). `tools/splash/rings.py` draws the
 ball's live outline, which is the quickest way to see the lumps (`tmp/walker_qa/burst_strip.png`).
 
+**Lumpy landings (`SNOW_ROUGH=<tilt>`).** A ball that bursts against a wall does not leave a
+symmetric dome, and neither does a piece. `Snow::deposit_rough` tilts the fill two ways per
+candidate cell — how far it *counts* in the nearest-first order (by up to `tilt` cell lengths)
+and what share of its room the landing takes (down to half at `tilt = 1`) — salted by the
+contact position so two splashes in one spot differ while a replay is identical. A plain
+integer hash does the job, not FBM: a landing spans a handful of cells, and `walker_snow`
+stays noise-free. **The placed area is untouched** — only which cells hold it — so the budget
+still adds up to the ball. `cargo test -p walker_snow -- --ignored show_a_rough_mound
+--nocapture` prints the resulting silhouettes — floor and wall, several salts each — as text.
+
+| key | default | meaning |
+|---|---|---|
+| `SNOW_ROUGH` | `0.5` | per-cell tilt for every landing (ball hit, fracture piece, splash bit), clamped to 0..1; `0` is the smooth dome |
+
+Foot compaction and the hand dig are unaffected — a foot presses what is there, it does not
+throw anything.
+
 ### The three scene switches: `BALL`, `BALL_BURST`, `SNOW`
 
 All three go through [`env_flag`](../../walker_qa/src/env.rs): **set and not `0`/empty** is

@@ -16,6 +16,13 @@ compressed height       hard + soft / 10
 surface) and integrates those. The support is that integral along each exact terrain
 normal.
 
+`Snow::deposit` fills the nearest empty cells with `area` px² of soft snow, spreading along
+the surface rather than stacking off it (an anisotropic distance, `DEPOSIT_TANGENT_WEIGHT`).
+`Snow::deposit_rough` is the same fill with a per-cell tilt — a bounded hash jitters each
+cell's rank and the share of its room the landing takes — so a thrown ball leaves an
+irregular patch instead of the same symmetric dome every time. It reorders and subdivides
+the same budget, so the placed area is exactly `area` either way.
+
 The visible shape is two pieces:
 
 - `contour_quads`: the bulk marching-squares contour of cells at or above iso 0.5,
@@ -32,7 +39,8 @@ cargo test -p walker_snow
 cargo run --release -p walker_snow --example preview
 ```
 
-The preview builds the FBM noise map plus a wall, throws twelve 12 px balls, caps the
+The preview builds the FBM noise map plus a wall, throws twelve 12 px balls (rough landings,
+`ROUGHNESS` at the top of `examples/preview.rs`), caps the
 drifts, presses a footprint, digs a hole, and writes:
 
 ```
