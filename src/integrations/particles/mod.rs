@@ -259,15 +259,43 @@ macro_rules! define_particle_effect {
                 Self(ParticleGroup::new(pc, ec, persistent_capacity))
             }
 
+            /// Integrate the effect by the fixed step. Runs in `FixedUpdate` on
+            /// `Time<Fixed>`: a splash
+            /// whose bits land in the snow decides later physics (deposits, support
+            /// rebuilds), and an `Update`-clocked step makes that depend on how many
+            /// frames the machine rendered — i.e. a QA run is a lottery instead of a
+            /// measurement. `update_particle_instances` stays in `Update`, so the
+            /// visual is still refreshed every frame.
             pub fn update_system(
                 mut commands: Commands,
                 mut query: Query<(Entity, &mut $name)>,
-                time: Res<Time>
+                time: Res<Time<Fixed>>,
+                mut rng_local: Local<Option<rand::rngs::StdRng>>,
             ){
                 let delta = time.delta_secs();
-                let mut rng = rand::thread_rng();
+                // `PARTICLE_SEED` picks the splash jitter stream instead of taking it
+                // from the OS entropy pool, so a given seed replays a given scene. The rng
+                // is built ONCE and carried across ticks — reseeding per tick would also
+                // be reproducible, but every tick would then draw the same sequence.
+                if rng_local.is_none() {
+                    *rng_local = Some(
+                        match std::env::var("PARTICLE_SEED")
+                            .ok()
+                            .and_then(|v| v.trim().parse::<u64>().ok())
+                        {
+                            Some(seed) => {
+                                <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(seed)
+                            }
+                            None => <rand::rngs::StdRng as rand::SeedableRng>::from_rng(
+                                rand::thread_rng(),
+                            )
+                            .expect("thread_rng seeds StdRng"),
+                        },
+                    );
+                }
+                let rng = rng_local.as_mut().expect("an rng is always built");
                 for (entity, mut effect) in query.iter_mut() {
-                    effect.0.update(delta, &mut rng);
+                    effect.0.update(delta, rng);
                     if !effect.0.active && effect.0.is_empty() {
                         commands.entity(entity).despawn();
                     }
@@ -283,7 +311,7 @@ macro_rules! define_particle_effect {
 
 
             pub fn register(app: &mut App) {
-                app.add_systems(Update, Self::update_system);
+                app.add_systems(FixedUpdate, Self::update_system);
                 app.add_systems(Update, Self::update_particle_instances.in_set(ParticleSystemState::UpdateParticleInstances));
             }
 
