@@ -40,7 +40,7 @@ use walker_fracture::{flatten, piece_velocity, plan, Params, Piece, Rng, Seg};
 
 use crate::ball::{Ball, Phase};
 use crate::env::{env_f32, env_flag};
-use crate::snow::{SnowDeposit, SnowLayer, SnowDeposits};
+use crate::snow::{deposit_op, GroundOps, GroundSource};
 
 /// Below this impact speed the hit is only a bounce (px/s).
 pub(crate) const MIN_SPLIT_SPEED: f32 = 350.0;
@@ -167,7 +167,7 @@ pub fn burst_ball(
     world: Res<VelloConstraintWorld>,
     images: Res<VelloImageAssetManager>,
     image_assets: Res<Assets<VelloImageAsset>>,
-    snow_deposits: Option<Res<SnowDeposits>>,
+    snow_deposits: Option<Res<GroundOps>>,
 ) {
     let Some(hit) = burst.pending.take() else { return };
     let Some(entity) = ball.entity else { return };
@@ -404,9 +404,9 @@ pub fn on_piece_hit(
     trigger: Trigger<VelloCollisionTrigger>,
     mut burst: ResMut<Burst>,
     mut commands: Commands,
-    layer: Option<ResMut<SnowLayer>>,
+    ops: Option<Res<GroundOps>>,
 ) {
-    let Some(mut layer) = layer else {
+    let Some(ops) = ops else {
         return;
     };
     let ev = trigger.event();
@@ -422,20 +422,11 @@ pub fn on_piece_hit(
     let normal = Vec2::new(ev.normal_self.x, -ev.normal_self.y)
         .try_normalize()
         .unwrap_or(Vec2::NEG_Y);
-    let placed = layer.land(SnowDeposit {
-        pos: contact,
-        normal,
-        area,
-    });
+    // A request, not a placement: whether there was room, and how much of the
+    // piece's share that turned out to be, is the field's answer at the apply point.
+    ops.push(GroundSource::Piece, deposit_op(contact, normal, area));
     burst.pieces.retain(|e| *e != ev.entity_self);
     commands.entity(ev.entity_self).despawn();
-    info!(
-        "snow: piece deposited {:.0} px² at ({:.0}, {:.0}){}",
-        area,
-        contact.x,
-        contact.y,
-        if placed { "" } else { " (no room)" }
-    );
 }
 
 /// A few ticks after the burst, compare each piece's measured motion with what was asked of

@@ -9,7 +9,7 @@
 //! squash-and-pick digs a handful at the hand (direct removal; collapse and
 //! pieces are later steps). With `BALL_BURST=1` the ball's area is instead
 //! carried by the fracture pieces and the splash bits, which deposit when they
-//! land (`burst::on_piece_hit` and the [`SnowDeposits`] queue).
+//! land (`burst::on_piece_hit` and the [`GroundOps`] queue).
 //!
 //! Every landing goes in through [`Snow::deposit_rough`] at `SNOW_ROUGH` (default
 //! 0.5), so it leans and leaves half-full cells instead of stamping the same
@@ -34,13 +34,19 @@
 //! tracing the support surface; `SNOW_DEBUG=0` leaves only snow over terrain.
 //!
 //! Every support chunk deeper than 1.5 px becomes a closed, static collider band
-//! (support top + the ground beneath). The visible shape and the support
-//! colliders have separate dirty flags: deposit and the hand dig move the support
-//! and rebuild both, while foot compaction settles the pressed columns to the
-//! support (the print's surface meets the foot) with the compressed depth
-//! invariant, and re-encodes only the visible shape. Both are rebuilt whole at this scale
-//! (~0.2 ms for the 2400 px FBM map); chunked dirty-region rebuilds are a later
-//! step.
+//! (support top + the ground beneath).
+//!
+//! **Nothing here writes a cell.** A ball hit, a sticking splash bit, a pressing foot
+//! and a digging hand each post a [`GroundOp`] into [`GroundOps`], and
+//! [`apply_ground_changes`] — first system in `FixedUpdate`, ahead of collision
+//! constraint creation — drains the batch, settles it once, and rebuilds from what the
+//! field reported back: the drawn shape always, the support colliders only if a landing
+//! or a dig moved the surface (a foot press converts in place and leaves the compressed
+//! depth invariant, so it redraws without touching a collider). Dirtiness is therefore
+//! an answer, not a flag: there is no state between ticks saying "something changed",
+//! which is exactly what let a band list be swapped mid-frame under a loaded foot.
+//! Both are still rebuilt whole at this scale (~0.2 ms for the 2400 px FBM map); the
+//! batch reports the cells it touched, and a later step rebuilds inside that box.
 
 use std::collections::HashMap;
 
@@ -52,7 +58,7 @@ use bevy_vello::{
         VELLO_COLLISION_COOL_DOWN_TIME,
     },
     integrations::physics::{
-        systems::{run_gpu_collision, update_constraint_world},
+        systems::{make_collision_constraints, run_gpu_collision, update_constraint_world},
         VelloParticle,
     },
     vello::{kurbo, peniko},
@@ -60,7 +66,7 @@ use bevy_vello::{
 };
 use walker_control::{control::LocoMode, plugin::WalkerRig, walker::Walker};
 
-use walker_snow::{Bounds, Cell, Snow, Terrain, DEFAULT_CELL};
+use walker_snow::{Bounds, Cell, GroundOp, Snow, Terrain, DEFAULT_CELL};
 
 use crate::ball::{Ball, Phase};
 use crate::maps::{FbmTerrain, FOOT_SURFACE_Y};
@@ -131,29 +137,45 @@ pub fn enabled() -> bool {
     crate::env::env_flag("SNOW")
 }
 
-/// One landing of snow, in physics coordinates (y down): where it met the
-/// surface, the surface normal into the air, and the visible area it carries.
-#[derive(Clone, Copy, Debug)]
-pub struct SnowDeposit {
-    pub pos: Vec2,
-    pub normal: Vec2,
-    pub area: f32,
+/// Who asked for a ground change. The queue carries it so [`apply_ground_changes`]
+/// can report each action in the terms of whoever requested it, and credit the
+/// pick-up's scoop from the area the dig actually took, without the layer having to
+/// remember anything between ticks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroundSource {
+    /// A thrown ball's first hard hit after release.
+    Ball,
+    /// A fracture piece's first contact with a static surface.
+    Piece,
+    /// A splash bit that stuck.
+    Bit,
+    /// The acting hand's scoop, during the pick-up clip.
+    Hand { slot: usize },
+    /// A stance foot pressing the snow it stands in.
+    Foot,
 }
 
-/// Where the splash effect (which has no world access) queues the bits that
-/// stick. [`apply_snow_deposits`] drains it once per fixed tick, so a whole
-/// landing group costs one `cap` and one scene/support rebuild, not one each.
+/// The ground changes waiting to be applied.
+///
+/// This is the whole of step (b): nothing outside [`apply_ground_changes`] writes a
+/// cell. A hit, a sticking bit, a pressing foot and a digging hand each post a
+/// [`GroundOp`] and get on with what they were doing, so the field — and the drawn
+/// shape, the support colliders and the contact report derived from it — changes at
+/// one point of one fixed tick instead of whenever a callback happened to fire.
+///
+/// `Arc<Mutex<..>>` because the splash effect updates its particles with no world
+/// access; every other producer is an ordinary system that could hold a `ResMut`.
 #[derive(Resource, Clone, Default)]
-pub struct SnowDeposits(std::sync::Arc<std::sync::Mutex<Vec<SnowDeposit>>>);
+pub struct GroundOps(std::sync::Arc<std::sync::Mutex<Vec<(GroundSource, GroundOp)>>>);
 
-impl SnowDeposits {
-    pub fn push(&self, deposit: SnowDeposit) {
+impl GroundOps {
+    pub fn push(&self, from: GroundSource, op: GroundOp) {
         if let Ok(mut queue) = self.0.lock() {
-            queue.push(deposit);
+            queue.push((from, op));
         }
     }
 
-    fn take(&self) -> Vec<SnowDeposit> {
+    fn take(&self) -> Vec<(GroundSource, GroundOp)> {
         self.0
             .lock()
             .map(|mut queue| std::mem::take(&mut *queue))
@@ -169,57 +191,43 @@ fn landing_salt(pos: Vec2, extra: u32) -> u32 {
     (x ^ y.rotate_left(11) ^ extra.wrapping_mul(0x9e37_79b1)) as u32
 }
 
-impl SnowLayer {
-    /// Place one landing in the grid. The caller settles with [`Self::settle`]
-    /// after a batch; a single piece can settle immediately.
-    fn place(&mut self, deposit: SnowDeposit) -> bool {
-        if self
-            .snow
-            .deposit_rough(
-                deposit.pos,
-                deposit.normal,
-                deposit.area,
-                self.deposit_rough,
-                landing_salt(deposit.pos, deposit.area.to_bits()),
-            )
-            .is_some()
-        {
-            self.visual_dirty = true;
-            self.support_dirty = true;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Apply the soft cap after a batch of landings.
-    fn settle(&mut self) {
-        self.snow.cap();
-    }
-
-    /// Land a single piece and settle it at once (chunks are few, so this is
-    /// cheaper than the batching the splash needs).
-    pub(crate) fn land(&mut self, deposit: SnowDeposit) -> bool {
-        let placed = self.place(deposit);
-        if placed {
-            self.settle();
-        }
-        placed
+/// A landing where `pos` met the surface from the `normal` side, carrying `area`
+/// px². Salted from the contact so two splashes in one spot still differ.
+pub(crate) fn deposit_op(pos: Vec2, normal: Vec2, area: f32) -> GroundOp {
+    GroundOp::Deposit {
+        pos,
+        normal,
+        area,
+        salt: landing_salt(pos, area.to_bits()),
     }
 }
 
+/// The same, with the requester's own tie-breaker mixed into the salt — a ball
+/// mixes in its seed so two throws that land on the same pixel still pile apart.
+pub(crate) fn deposit_op_seeded(pos: Vec2, normal: Vec2, area: f32, mix: u32) -> GroundOp {
+    GroundOp::Deposit {
+        pos,
+        normal,
+        area,
+        salt: landing_salt(pos, area.to_bits() ^ mix),
+    }
+}
+
+/// The layer's configuration, read by the systems that request changes.
+///
+/// There are no dirty flags here, and no record of who deposited what. Both used to
+/// live here because the grid could be written from four places on three schedules,
+/// so somebody had to remember that a change happened between the write and the
+/// rebuild. With one apply point, dirtiness is what that point was *told* by
+/// [`walker_snow::Applied`] and it is consumed in the same breath. What remains is
+/// only what startup read from the environment and the shape of the support.
 #[derive(Resource)]
 pub struct SnowLayer {
     snow: Snow,
-    /// The visible shape needs re-encoding.
-    visual_dirty: bool,
-    /// The support surface moved: the static collider bands need rebuilding.
-    /// Compaction never sets this (it preserves the compressed depth).
-    support_dirty: bool,
-    /// How irregularly a landing fills its cells (`SNOW_ROUGH`): 0 is the smooth
-    /// nearest-first dome, 1 tilts each cell's rank by a whole cell and lets it
-    /// take as little as half its room. The placed area never changes.
-    deposit_rough: f32,
+    /// Nothing has published this layer yet. Startup writes mounds and the uniform
+    /// layer straight into the grid, so the first tick builds shape and colliders
+    /// regardless of whether it applied anything.
+    unbuilt: bool,
     /// Width of the disk a foot presses, px.
     foot_width: f32,
     /// Radius of a hand's dig brush, px.
@@ -229,9 +237,6 @@ pub struct SnowLayer {
     /// Which arm digs: `0` left, `1` right. The pickup's acting hand is the
     /// right; `SNOW_DIG_HAND=left` switches it for a mirrored clip.
     dig_hand: usize,
-    /// One deposit per ball entity; a ball that bounces again does not keep
-    /// piling snow.
-    last_ball: Option<Entity>,
     /// Static support collider entities, rebuilt with the support.
     colliders: Vec<Entity>,
 }
@@ -263,24 +268,27 @@ impl Plugin for SnowPlugin {
         if !enabled() {
             return;
         }
-        app.add_systems(Update, (rebuild_view, paint_snowball))
-            // Landed splash bits are queued by the particle update; drain them
-            // in a batch so one landing group settles and rebuilds once.
-            .add_systems(
-                FixedUpdate,
-                apply_snow_deposits.before(compact_feet),
-            )
-            // Read last tick's collision batch before `run_gpu_collision`
-            // clears it, the same detect→respond lag the walking observer uses.
+        // The ONLY writer of snow cells. First in `FixedUpdate`, ahead of
+        // constraint creation, guard arming and the step itself, so the grid, the
+        // drawn shape, the support colliders and the collider list all describe this
+        // tick before anything in it reads them. That ordering is the point of the
+        // whole step: a band list rebuilt mid-frame under a loaded foot is how a foot
+        // ended up stranded on the wrong face of the ground.
+        app.add_systems(
+            FixedUpdate,
+            apply_ground_changes.before(make_collision_constraints),
+        )
+            // Producers. Each reads state that only exists this late in the tick —
+            // last tick's contact batch, this tick's actuated pose — and posts a
+            // request instead of writing a cell.
             .add_systems(FixedUpdate, compact_feet.before(run_gpu_collision))
-            // The hands act after this tick's walker pose is actuated, and the
-            // dig lands before the collision snapshot.
             .add_systems(
                 FixedUpdate,
                 dig_hands
                     .after(update_constraint_world)
                     .before(run_gpu_collision),
-            );
+            )
+            .add_systems(Update, paint_snowball);
     }
 }
 
@@ -341,9 +349,13 @@ pub fn setup_snow(mut commands: Commands, map: Res<crate::maps::Map>) {
     }
 
     let mut snow = Snow::new(terrain);
-    let deposit_rough = crate::env::env_f32("SNOW_ROUGH")
-        .unwrap_or(DEPOSIT_ROUGH)
-        .clamp(0.0, 1.0);
+    // How irregularly a landing fills its cells. A property of this snow rather than
+    // of each request, so a burst of twenty bits fills alike however it was spawned.
+    snow.set_deposit_roughness(
+        crate::env::env_f32("SNOW_ROUGH")
+            .unwrap_or(DEPOSIT_ROUGH)
+            .clamp(0.0, 1.0),
+    );
     let layer_px = crate::env::env_f32("SNOW_LAYER").unwrap_or(0.0).max(0.0);
     if layer_px > 0.0 {
         fill_layer(&mut snow, layer_px);
@@ -354,16 +366,18 @@ pub fn setup_snow(mut commands: Commands, map: Res<crate::maps::Map>) {
             snow.deposit(contact, Vec2::NEG_Y, area);
         }
     }
+    // Startup is the map, not an action: the mounds and the uniform layer are bulk
+    // writes (`fill_layer` packs columns directly), so they settle here rather than
+    // posing as a landing. From the first tick on, the only writer of a cell is
+    // `apply_ground_changes`.
     snow.cap();
 
     let visible = snow.total_area();
     let chunks = snow.support_chunks().iter().filter(|c| c.usable()).count();
-    commands.insert_resource(SnowDeposits::default());
+    commands.insert_resource(GroundOps::default());
     commands.insert_resource(SnowLayer {
         snow,
-        visual_dirty: true,
-        support_dirty: true,
-        deposit_rough,
+        unbuilt: true,
         foot_width: crate::env::env_f32("SNOW_FOOT_WIDTH")
             .unwrap_or(FOOT_WIDTH)
             .max(1.0),
@@ -381,7 +395,6 @@ pub fn setup_snow(mut commands: Commands, map: Res<crate::maps::Map>) {
         } else {
             1
         },
-        last_ball: None,
         colliders: Vec::new(),
     });
     commands.spawn((
@@ -446,9 +459,10 @@ fn fill_layer(snow: &mut Snow, thickness: f32) {
 pub fn on_snow_hit(
     trigger: Trigger<VelloCollisionTrigger>,
     ball: Res<Ball>,
-    layer: Option<ResMut<SnowLayer>>,
+    ops: Option<Res<GroundOps>>,
+    mut deposited: Local<Option<Entity>>,
 ) {
-    let Some(mut layer) = layer else {
+    let Some(ops) = ops else {
         return;
     };
     if ball.phase != Phase::Released {
@@ -464,7 +478,10 @@ pub fn on_snow_hit(
     if crate::burst::enabled() && ev.self_velocity.length() >= crate::burst::MIN_SPLIT_SPEED {
         return;
     }
-    if layer.last_ball == ball.entity {
+    // One deposit per ball entity; a ball that bounces again does not keep piling
+    // snow. A latch on the *request*, so it lives with the requester and not on the
+    // field — the field has no idea who asked.
+    if *deposited == ball.entity {
         return;
     }
     // Bevy y-up -> physics y-down.
@@ -479,24 +496,11 @@ pub fn on_snow_hit(
     // lumpy ball carries its generated polygon area; the plain circle keeps
     // `pi r^2`. See [`crate::ball::Ball::deposit_area`].
     let area = ball.deposit_area();
-    let rough = layer.deposit_rough;
-    let dirty = layer.snow.deposit_rough(
-        contact,
-        normal,
-        area,
-        rough,
-        landing_salt(contact, area.to_bits() ^ ball.seed as u32),
+    ops.push(
+        GroundSource::Ball,
+        deposit_op_seeded(contact, normal, area, ball.seed as u32),
     );
-    layer.snow.cap();
-    layer.last_ball = ball.entity;
-    if dirty.is_some() {
-        layer.visual_dirty = true;
-        layer.support_dirty = true;
-        info!(
-            "snow: deposited {:.0} px² at ({:.0}, {:.0}), normal ({:.2}, {:.2})",
-            area, contact.x, contact.y, normal.x, normal.y
-        );
-    }
+    *deposited = ball.entity;
 }
 
 /// `SNOW=1`: a thrown ball is snow, so draw its collider with the snow fill
@@ -521,80 +525,193 @@ fn paint_snowball(
     }
 }
 
-/// Drain the bits the splash queued this tick, place them, then cap and mark
-/// the scene/support once. A burst drops tens of bits on the same few frames;
-/// settling each one separately would rebuild the whole layer each time.
-fn apply_snow_deposits(
+/// The single place the ground changes.
+///
+/// Everything that happened since the last tick — a ball hitting, bits sticking, a
+/// foot pressing, a hand scooping — arrives as a [`GroundOp`]. They are applied in the
+/// order they were posted, the batch is settled once, and the field answers with what
+/// it actually did: the cells touched, the area placed or removed, and whether the
+/// support surface moved. The rebuild below is driven by that answer and nothing else,
+/// so there is no flag set on one schedule and drained on another, and no producer has
+/// to know that a cap or a collider refresh is owed.
+///
+/// Running first in `FixedUpdate` is what makes the answer usable. A band list swapped
+/// mid-frame under a loaded foot used to mean the contact report, the collider list
+/// and the drawn shape each described a different frame; now they are all rebuilt
+/// before the tick reads any of them.
+fn apply_ground_changes(
+    mut commands: Commands,
     mut layer: Option<ResMut<SnowLayer>>,
-    queue: Option<Res<SnowDeposits>>,
+    queue: Option<Res<GroundOps>>,
+    mut scoop: Option<ResMut<crate::game::PickScoop>>,
+    mut view: Query<&mut VelloScene, (With<SnowView>, Without<SupportView>)>,
+    mut support: Query<&mut VelloScene, (With<SupportView>, Without<SnowView>)>,
+    time: Res<Time<Fixed>>,
+    mut reported_press: Local<bool>,
 ) {
-    let (Some(layer), Some(queue)) = (layer.as_mut(), queue) else {
+    let (Some(mut layer), Some(queue)) = (layer.as_mut(), queue) else {
         return;
     };
     let batch = queue.take();
-    if batch.is_empty() {
-        return;
-    }
-    let mut placed = 0.0;
-    let mut placed_bits = 0;
-    for deposit in batch {
-        if layer.place(deposit) {
-            placed += deposit.area;
-            placed_bits += 1;
-        }
-    }
-    if placed_bits > 0 {
-        layer.settle();
-        info!("snow: splash deposited {placed:.0} px² in {placed_bits} bits");
-    }
-}
-
-fn rebuild_view(
-    mut commands: Commands,
-    mut layer: Option<ResMut<SnowLayer>>,
-    mut view: Query<&mut VelloScene, (With<SnowView>, Without<SupportView>)>,
-    mut support: Query<&mut VelloScene, (With<SupportView>, Without<SnowView>)>,
-) {
-    let Some(layer) = layer.as_mut() else {
-        return;
-    };
-    if !layer.visual_dirty && !layer.support_dirty {
-        return;
-    }
-    if layer.visual_dirty {
-        layer.visual_dirty = false;
-        let built = build_scene(&layer.snow);
-        for mut target in &mut view {
-            *target = built.clone();
-        }
-    }
-    // Deposit and dig are the only operations that move the support.
-    // Compaction repacks in place and leaves the compressed depth unchanged.
-    if layer.support_dirty {
-        layer.support_dirty = false;
-        let old: Vec<Entity> = layer.colliders.drain(..).collect();
-        for entity in old {
-            commands.entity(entity).despawn();
-        }
-        layer.colliders = spawn_support_colliders(&mut commands, &layer.snow);
-        // Debug view: one red line on the support surface, nothing else.
-        let mut line = VelloScene::default();
-        if support_debug_enabled() {
-            let curve = support_curve(&layer.snow);
-            if !curve.elements().is_empty() {
-                line.stroke(
-                    &kurbo::Stroke::new(1.5),
-                    kurbo::Affine::IDENTITY,
-                    support_line_color(),
-                    None,
-                    &curve,
-                );
+    let mut applied = walker_snow::Applied::default();
+    if !batch.is_empty() {
+        let ops: Vec<GroundOp> = batch.iter().map(|(_, op)| *op).collect();
+        applied = layer.snow.apply_ops(&ops);
+        let mut bits = 0usize;
+        let mut bit_area = 0.0f32;
+        for ((from, op), out) in batch.iter().zip(&applied.outcomes) {
+            match from {
+                // Each action is reported as its requester would have reported it,
+                // now that its outcome is known instead of assumed.
+                GroundSource::Ball | GroundSource::Piece => {
+                    let GroundOp::Deposit { pos, normal, .. } = op else {
+                        continue;
+                    };
+                    if out.dirty.is_none() {
+                        if *from == GroundSource::Piece {
+                            info!(
+                                "snow: piece deposited 0 px² at ({:.0}, {:.0}) (no room)",
+                                pos.x, pos.y
+                            );
+                        }
+                        continue;
+                    }
+                    if *from == GroundSource::Ball {
+                        info!(
+                            "snow: deposited {:.0} px² at ({:.0}, {:.0}), normal ({:.2}, {:.2})",
+                            out.amount, pos.x, pos.y, normal.x, normal.y
+                        );
+                    } else {
+                        info!(
+                            "snow: piece deposited {:.0} px² at ({:.0}, {:.0})",
+                            out.amount, pos.x, pos.y
+                        );
+                    }
+                }
+                GroundSource::Bit => {
+                    if out.dirty.is_some() {
+                        bits += 1;
+                        bit_area += out.amount;
+                    }
+                }
+                GroundSource::Hand { slot } => {
+                    if out.amount <= 1e-3 {
+                        continue;
+                    }
+                    // The scoop is credited from what the dig took, at the moment it
+                    // took it — not from what the hand asked for.
+                    if let Some(s) = scoop.as_mut().filter(|s| s.window) {
+                        s.taken += out.amount;
+                    }
+                    let GroundOp::Dig {
+                        center, radius, ..
+                    } = op
+                    else {
+                        continue;
+                    };
+                    info!(
+                        "snow: hand dig slot {slot} at t={:.2}: removed {:.0} px² at ({:.0}, {:.0}), radius {:.0}",
+                        time.elapsed_secs(),
+                        out.amount,
+                        center.x,
+                        center.y,
+                        radius
+                    );
+                }
+                GroundSource::Foot => {
+                    if out.dirty.is_some() && !*reported_press {
+                        *reported_press = true;
+                        let GroundOp::Compact {
+                            contact,
+                            normal,
+                            width,
+                            ..
+                        } = op
+                        else {
+                            continue;
+                        };
+                        info!(
+                            "snow: foot compaction at ({:.0}, {:.0}), normal ({:.2}, {:.2}), width {:.0}",
+                            contact.x, contact.y, normal.x, normal.y, width
+                        );
+                    }
+                }
             }
         }
-        for mut target in &mut support {
-            *target = line.clone();
+        if bits > 0 {
+            info!("snow: splash deposited {bit_area:.0} px² in {bits} bits");
         }
     }
+    // Startup wrote the mounds and the uniform layer straight into the grid, so the
+    // first tick has to publish both shapes even though it applied no action. Without
+    // this the support colliders would never exist: this is the only place they are
+    // ever spawned.
+    let first = layer.unbuilt;
+    layer.unbuilt = false;
+    if applied.is_clean() && !first {
+        return;
+    }
+    if let Some(b) = applied.dirty {
+        trace!(
+            "snow: batch touched a {} x {} px region",
+            b.width(),
+            b.height()
+        );
+    }
+    rebuild_view(
+        &mut commands,
+        &mut layer,
+        applied.support_moved || first,
+        applied.dirty,
+        &mut view,
+        &mut support,
+    );
+}
+
+/// Publish the field: the drawn shape always, the support colliders only when the
+/// batch moved the surface. `dirty` is the union of the cells that changed — nothing
+/// narrows the rebuild with it yet, but it is what a chunked rebuild will scope
+/// itself to, and it only exists because the ops reported it.
+fn rebuild_view(
+    commands: &mut Commands,
+    layer: &mut SnowLayer,
+    support_moved: bool,
+    dirty: Option<Bounds>,
+    view: &mut Query<&mut VelloScene, (With<SnowView>, Without<SupportView>)>,
+    support: &mut Query<&mut VelloScene, (With<SupportView>, Without<SnowView>)>,
+) {
+    let built = build_scene(&layer.snow);
+    for mut target in view.iter_mut() {
+        *target = built.clone();
+    }
+    if !support_moved {
+        return;
+    }
+    // Only a landing or a dig gets here: compaction repacks in place and leaves the
+    // compressed depth unchanged, so the surface a foot stands on did not move.
+    let old: Vec<Entity> = layer.colliders.drain(..).collect();
+    for entity in old {
+        commands.entity(entity).despawn();
+    }
+    layer.colliders = spawn_support_colliders(commands, &layer.snow);
+    // Debug view: one red line on the support surface, nothing else.
+    let mut line = VelloScene::default();
+    if support_debug_enabled() {
+        let curve = support_curve(&layer.snow);
+        if !curve.elements().is_empty() {
+            line.stroke(
+                &kurbo::Stroke::new(1.5),
+                kurbo::Affine::IDENTITY,
+                support_line_color(),
+                None,
+                &curve,
+            );
+        }
+    }
+    for mut target in support.iter_mut() {
+        *target = line.clone();
+    }
+    let _ = dirty;
 }
 
 /// The support surface as a world-space (physics y-down) quad curve: one open
@@ -622,15 +739,17 @@ fn support_curve(snow: &Snow) -> kurbo::BezPath {
 /// frame point). The normal is geometric — from the contact toward the foot
 /// particle — which matches the ball path and avoids depending on the event's
 /// normal ordering. Points are in Bevy space (y-up), flipped to physics y-down.
+/// Reads only. The press it observes becomes a [`GroundOp::Compact`]; the apply
+/// point decides whether the field moved, and says so in the foot's terms.
 fn compact_feet(
     batch: Option<Res<CollisionEventBatch>>,
-    layer: Option<ResMut<SnowLayer>>,
+    layer: Option<Res<SnowLayer>>,
+    ops: Option<Res<GroundOps>>,
     rigs: Query<&WalkerRig>,
     particles: Query<&VelloParticle>,
     time: Res<Time<Fixed>>,
-    mut reported: Local<bool>,
 ) {
-    let (Some(batch), Some(mut layer)) = (batch, layer) else {
+    let (Some(batch), Some(layer), Some(ops)) = (batch, layer, ops) else {
         return;
     };
     let dt = time.delta_secs();
@@ -638,7 +757,6 @@ fn compact_feet(
         return;
     }
     let width = layer.foot_width;
-    let mut changed = false;
     for rig in &rigs {
         for slot in 0..2 {
             let foot = rig.handles.foot_colliders[slot];
@@ -681,20 +799,16 @@ fn compact_feet(
             if normal.y > 0.0 {
                 normal = -normal;
             }
-            if layer.snow.compact(contact, normal, width, dt).is_some() {
-                changed = true;
-                if !*reported {
-                    *reported = true;
-                    info!(
-                        "snow: foot compaction at ({:.0}, {:.0}), normal ({:.2}, {:.2}), width {:.0}",
-                        contact.x, contact.y, normal.x, normal.y, width
-                    );
-                }
-            }
+            ops.push(
+                GroundSource::Foot,
+                GroundOp::Compact {
+                    contact,
+                    normal,
+                    width,
+                    dt,
+                },
+            );
         }
-    }
-    if changed {
-        layer.visual_dirty = true;
     }
 }
 
@@ -733,31 +847,29 @@ impl DigLatch {
     }
 }
 
-/// Dig with the hand during the mocap squash-and-pick.
+/// Ask for a scoop when the acting hand enters the drawn snow.
 ///
 /// The pickup clip has no clip event (its hand speed is below the release
 /// detector's threshold), so the action is recognised positionally: while the
 /// walker is in `LocoMode::Mocap`, the acting hand (right by default;
-/// `SNOW_DIG_HAND=left` for a mirrored clip) scoops one brush when it enters the
-/// drawn snow (`Snow::dig`, soft first). The snow is removed directly — no
-/// collapse, no pieces, no absorption yet.
+/// `SNOW_DIG_HAND=left` for a mirrored clip) requests one brush where it is.
 ///
-/// A dig moves the support (hard removal especially), so both the visible shape
-/// and the support colliders are rebuilt. Hand positions are already physics
-/// y-down, the same frame as the snow grid.
+/// This system only decides *whether the hand is digging*. What the brush took is
+/// answered at the apply point, which is also where the scoop gets credited — before,
+/// the request assumed it would get the whole volume and simply hoped the dig
+/// delivered it. Hand positions are already physics y-down, the same frame as the
+/// grid.
 fn dig_hands(
-    layer: Option<ResMut<SnowLayer>>,
-    mut scoop: Option<ResMut<crate::game::PickScoop>>,
+    layer: Option<Res<SnowLayer>>,
+    ops: Option<Res<GroundOps>>,
     rigs: Query<(Entity, &WalkerRig, &Walker)>,
     particles: Query<&VelloParticle>,
     mut latches: Local<HashMap<(Entity, usize), DigLatch>>,
-    time: Res<Time<Fixed>>,
 ) {
-    let Some(mut layer) = layer else {
+    let (Some(layer), Some(ops)) = (layer, ops) else {
         return;
     };
     let (radius, volume) = (layer.dig_radius, layer.dig_volume);
-    let mut changed = false;
     for (entity, rig, walker) in &rigs {
         if walker.state.mode != LocoMode::Mocap {
             continue;
@@ -776,36 +888,19 @@ fn dig_hands(
         if !latch.wants_dig(inside, hand.y) {
             continue;
         }
-        let before = layer.snow.sample(hand).total();
-        let dig = layer.snow.dig(hand, radius, volume);
-        if dig.removed <= 1e-3 {
-            // Fringe/air touch: nothing to take; retry while still inside.
-            continue;
-        }
+        // `wants_dig` already requires the hand to be in drawn snow, judged on the
+        // field as the last tick left it. A fringe touch with nothing under the brush
+        // does not consume the latch, so the hand can dig on a later frame — the
+        // removal it turns out to have taken is answered at the apply point.
         latch.dug(hand.y);
-        changed = true;
-        // `GAME=1` only, and only while the pick-up clip is what is playing: the
-        // scoop the hand took becomes the snowball's deposit budget.
-        if let Some(s) = scoop.as_mut().filter(|s| s.window) {
-            s.taken += dig.removed;
-        }
-        let after = layer.snow.sample(hand).total();
-        info!(
-            "snow: hand dig slot {} at t={:.2}: removed {:.0} px² at ({:.0}, {:.0}), \
-             sample {:.2} -> {:.2}, radius {:.0}",
-            slot,
-            time.elapsed_secs(),
-            dig.removed,
-            hand.x,
-            hand.y,
-            before,
-            after,
-            radius
+        ops.push(
+            GroundSource::Hand { slot },
+            GroundOp::Dig {
+                center: hand,
+                radius,
+                volume,
+            },
         );
-    }
-    if changed {
-        layer.visual_dirty = true;
-        layer.support_dirty = true;
     }
 }
 

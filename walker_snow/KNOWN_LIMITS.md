@@ -83,14 +83,17 @@ and what the next steps must add. It is the honest companion to the invariants i
 ## Derived data and performance
 
 - **Full-map rebuilds.** `contours`, `partial_cells` and `support_chunks` scan the whole
-  grid/outline. Operations return dirty AABBs, but no `*_in(rect)` API exists yet. Release
-  timings on the 2400 px map: bulk contour 124 µs, partial 18 µs, support 52 µs.
+  grid/outline. `apply_ops` returns the union of the boxes it touched, but no `*_in(rect)`
+  API exists yet, so the host still rebuilds whole. Release timings on the 2400 px map:
+  bulk contour 124 µs, partial 18 µs, support 52 µs.
 - **No visible chunking.** The bulk contour is one set of loops; the engine step should cut
   it into chunks so a footprint re-encodes a small patch, not the whole layer.
 - **Support chunks are open curves.** They share endpoints and carry points/quads, but no
   closed collider band is built and no colliders are spawned yet (plan step 4).
-- **No dirty tracking inside the crate.** Operations return `Option<Bounds>`; the caller
-  unions them and decides what to rebuild.
+- **The batch reports its region but nothing narrows to it.** `Applied::dirty` is the union
+  of the cells the tick changed and `Applied::support_moved` says whether the surface moved;
+  a host can therefore rebuild per region, but the QA scene still rebuilds the whole layer
+  and respawns every band. That is the next step, not an open question.
 
 ## Engine and integration
 

@@ -4,8 +4,8 @@
 //!
 //! A bit flies under gravity and drag. If it reaches the floor or the wall face it sticks,
 //! flattened against the surface, and dies. With snow enabled the dying bit is queued as a
-//! [`SnowDeposit`] and the layer draws it; otherwise it is copied into the group's persistent
-//! buffer, which keeps the splat on the wall (or the pile on the floor) drawn after the
+//! deposit and applied by the snow layer's one apply point; otherwise it is copied into the
+//! group's persistent buffer, which keeps the splat on the wall (or the pile on the floor) drawn after the
 //! particle itself is gone. Capacity bounds how many splats are kept: the oldest are
 //! overwritten.
 //!
@@ -23,7 +23,7 @@ use bevy_vello::{
 };
 use rand::Rng;
 
-use crate::snow::{SnowDeposit, SnowDeposits};
+use crate::snow::{deposit_op, GroundOps, GroundSource};
 
 /// Where a bit can stick (Bevy y-up).
 #[derive(Clone, Copy, Debug)]
@@ -40,7 +40,7 @@ pub struct SnowConfig {
     pub surfaces: Surfaces,
     /// When present, a stuck bit becomes a deposit in the layer instead of
     /// permanent paint.
-    pub deposits: Option<SnowDeposits>,
+    pub ops: Option<GroundOps>,
     /// Snow area each spawn carries, consumed in emission order (one `emit`
     /// then one `spawn` per bit, so the queues stay aligned).
     pub areas: Option<Arc<Mutex<VecDeque<f32>>>>,
@@ -120,7 +120,7 @@ impl Particle for SnowBit {
         // A bit that ran out of time in the air just disappears; one that stuck
         // stays. With a snow layer it becomes a deposit instead (unless it
         // carries no area, in which case it is still a splat).
-        self.stuck.is_some() && (c.deposits.is_none() || self.snow_area <= 0.0)
+        self.stuck.is_some() && (c.ops.is_none() || self.snow_area <= 0.0)
     }
 
     fn as_instance(&self) -> kurbo::Affine {
@@ -143,12 +143,15 @@ impl SnowBit {
         if self.snow_area <= 0.0 {
             return;
         }
-        if let Some(deposits) = &c.deposits {
-            deposits.push(SnowDeposit {
-                pos: Vec2::new(self.pos.x, -self.pos.y),
-                normal: Vec2::new(n.x, -n.y),
-                area: self.snow_area,
-            });
+        if let Some(ops) = &c.ops {
+            ops.push(
+                GroundSource::Bit,
+                deposit_op(
+                    Vec2::new(self.pos.x, -self.pos.y),
+                    Vec2::new(n.x, -n.y),
+                    self.snow_area,
+                ),
+            );
         }
     }
 }
@@ -211,7 +214,7 @@ pub fn spawn_splash(
     areas: Vec<f32>,
     surfaces: Surfaces,
     persistent: usize,
-    deposits: Option<SnowDeposits>,
+    ops: Option<GroundOps>,
 ) {
     debug_assert_eq!(spawns.len(), areas.len(), "one area per splash bit");
     let areas = if areas.is_empty() {
@@ -222,7 +225,7 @@ pub fn spawn_splash(
     commands.spawn((
         VelloSceneBundle { scene: bit_scene(), transform: Transform::from_xyz(0.0, 0.0, 60.0), ..default() },
         SnowSplash::new(
-            SnowConfig { gravity: Vec2::new(0.0, -980.0), drag: 1.2, surfaces, deposits, areas },
+            SnowConfig { gravity: Vec2::new(0.0, -980.0), drag: 1.2, surfaces, ops, areas },
             SplashEmitterConfig { spawns },
             persistent,
         ),
