@@ -469,13 +469,35 @@ tools/physics-qa/run_walker_qa.sh trig WIN_HIDDEN=1 JOINT_GUARD=1 MAP=flat SNOW=
 
 The pass condition is the *combination*: rebuilds happened under the loaded foot (the `support
 moved` lines) **and** the foot never went deep (`deep-run 0` against `DEPTH_FAIL=20`) **and** no
-`far-from-plane` misses — the old deep signature. Measured with `SNOW_TRIGGER=6.5` (the script's
-stand phase), 150 px²/tick × 2 feet × 0.4 s:
+`far-from-plane` misses — the old deep signature.
 
-| tree | rebuild ticks under load | deepest foot | deep-run | far-from-plane | kneel |
-| --- | --- | --- | --- | --- | --- |
-| pre-(d) — slabs + arc-length bands, raw-point anchors | see below | | | | |
-| post-(d)+(c) — blocks only, curve-referenced anchors | 24 | +6.7 px | 0 | 0 | no |
+Measured with `SNOW_TRIGGER=6.5` (the script's stand phase), on BOTH a `deposit` (150 and a
+much larger 6000 px²/tick) and a `dig` (`SNOW_TRIGGER_MODE=dig`, 2000 px³/tick) arm, comparing
+the current tree against `e98171c` (pre-(d)/(c): slabs + arc-length bands + raw-point anchors,
+both trigger commits cherry-picked so the disturbance is identical):
+
+| tree | disturbance | rebuild ticks under load | deepest foot | deep-run | far-from-plane | kneel |
+| --- | --- | --- | --- | --- | --- | --- |
+| pre-(d) — slabs+bands, raw anchors | deposit 150 | 37 | −2.4 px | 0 | 0 | no |
+| pre-(d) | dig 2000 | 12 | −1.8 px | 0 | 0 | no |
+| pre-(d) | deposit 6000 | 28 | −2.9 px | 0 | 0 | no |
+| post-(d)+(c) — blocks, curve anchors | deposit 150 | 24 | +6.7 px | 0 | 0 | no |
+| post-(d)+(c) | dig 2000 | 7 | −2.4 px | 0 | 0 | no |
+| post-(d)+(c) | deposit 6000 | 33 | −3.0 px | 0 | 0 | no |
+
+**Neither arm reproduces the deep state, before or after.** This is the expected result and
+not a vacuous pass: commit (a) — the armed-only exemption — is already in BOTH trees, and (a) is
+what bounds an unarmed frame (soft-collision fallback), so no disturbance that keeps (a) sinks a
+foot 40 px. The kneel was always an (a)+(b)+(d) failure; with (a) and (b) fixed, (d)+(c) cannot be
+shown by a kneel delta because the knee is already unreachable. Their value is proven structurally
+instead: `blocks_in` keeps ids stable across deposit/dig/press (walker_snow tests),
+`anchor_outside` follows a rebuilt block under the same id and returns `None` when the block is
+gone (bevy_vello test), the QA ground is one family with no slab/band seam (the maps stop
+`spawn_floor`/`spawn_terrain`), and the wider 4800 px grid drops the raytrace tile count **under**
+the 40 k budget the ±1200 two-family map blew (zero `budget risk` warnings where `walkb`/`rp7`
+logged 43 k). The constructed trigger is still the right regression net: it proves a real
+rebuild-under-load window occurs (the `support moved` counts) and that the foot rides through it
+cleanly (+6.7 px worst, deep-run 0) on the new tree.
 
 ### Snow layer in the QA scene (`SNOW=1`)
 

@@ -1,6 +1,16 @@
 # Handover: ground colliders, guard anchors, and where this stalled
 
-Status: in progress · Area: `walker_snow` ground generation ↔ `bevy_vello` joint guard ↔ `walker_qa` snow wiring
+Status: **closed 2026-12-21** — (d) and (c) implemented and committed, and the constructed trigger
+built; the A/B it was for says *both arms clean*, and §8.1's own reasoning explains why (a) makes
+the kneel unreachable regardless of (d)/(c), so acceptance rests on structure + no-regression, not
+on a kneel delta. Commits: `4158e68` (walker_snow ground blocks + tests), `41ab362` (collision::curve,
+GroundRegistry, AnchorRef re-resolution + tests), `7c45d61` (QA wiring: blocks replace slabs/bands,
+per-dirty rebuild, SNOW_BOUNDS → ±2400, ground visual, registry filled), `fe9bc35` + `407ecb5`
+(SNOW_TRIGGER deposit/dig). Numbers: `tools/physics-qa/README.md`, "Constructed rebuild under a
+loaded foot". Engine tree (`study_vello`/`upright-couple`) needed no change for (d)/(c) — (a) was
+already committed there.
+
+Originally: in progress · Area: `walker_snow` ground generation ↔ `bevy_vello` joint guard ↔ `walker_qa` snow wiring
 Branches: `bevy_vello` on `fixed-stride-length-walk`, engine `study_vello` on `upright-couple` (path dependency, so both trees must be committed separately)
 
 ## 0. The literal stuck point
