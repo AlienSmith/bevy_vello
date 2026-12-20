@@ -11,6 +11,7 @@ the dozen stand-alone analysis scripts) has been removed.
 | `run_jump_during_walk.sh` | one-command scripted run of the integrated hop inside `WalkingCtrl`, then a jump-flight analysis |
 | `run_throw_scene.sh` | one-command **snowball against the wall**: pitch + burst + snow layer, with `--visible` frame capture, `--rings` outline strip, and a deposit/roundness summary |
 | `run_game_scene.sh` | one-command **playable** snow scene: keyboard pick-up and throw, mouse aim, snowball inventory (`GAME_AUTO=1` replays it headless) |
+| `run_turn_penetration.sh` | one-command repro of the **feet-penetrate-the-floor** bug on hard direction changes — snow-free, single collider, with a penetration budget it exits non-zero against |
 | `run_walker_qa.sh` | build + run the headless `walker_qa` scene, move the tagged CSV, call `plot_p3.py`, print a standing summary |
 | `plot_p3.py` | hip (`P3`) and both feet (`PLLL`/`PRLL`) x/y over time, with gait-phase shading |
 | `CSV_USAGE.md` | column reference, frame conventions, and Python examples (jump apex, airborne runs) |
@@ -361,6 +362,49 @@ Two things worth knowing before you debug it:
 There is no gamepad path in the repo at all (`bevy_gilrs` is not a bevy feature), so the keys
 above are the control scheme; `game::game_step` reads `ButtonInput<KeyCode>` the same way
 `keyboard_intent` does, which is where a pad would plug in.
+
+### Feet penetrating the floor on a hard turn
+
+Found while chasing a snow bug that turned out not to be one. A walker that changes
+direction hard drives its feet through the floor. **No snow is involved** — `MAP=flat`,
+`SNOW=0`, one terrain slab, one collider — and it reproduces at the rig's default
+`swing_clearance` of 6, so it is not a tuning artifact either:
+
+```bash
+tools/physics-qa/run_turn_penetration.sh                      # one run, prints the numbers
+tools/physics-qa/run_turn_penetration.sh sweep SWEEP="80 120 160"
+tools/physics-qa/run_turn_penetration.sh unguarded JOINT_GUARD=0
+tools/physics-qa/run_turn_penetration.sh strict FAIL_ABOVE=2.0  # exits non-zero
+```
+
+The track ([`plans/turn_penetration_script.json`](../../plans/turn_penetration_script.json))
+stands, makes **six** direction changes at speed, and stands again. Six, not one, because a
+single reversal only breaks at certain points in the gait cycle — a one-turn track is a coin
+flip on the phase, which makes a bad regression scene.
+
+Measured, `JOINT_GUARD=1`, bit-identical across runs:
+
+| turn speed | penetration below y=312 | hip max y | grounded |
+|---|---|---|---|
+| 80 | 1.9 px | 225.1 | 1.00 |
+| 120 | **5.4 px** | **282.8** | 0.86 |
+| 160 | **6.3 px** | **286.2** | 0.76 |
+| any, `JOINT_GUARD=0` | **56.3 px** | 261.1 | 0.94 |
+
+The shallow penetration is **expected, not a defect**: the guard detects a crossing in tick N
+and arms the contact for tick N+1 — the same one-frame contract as the engine's own
+collider-vs-collider path — so the foot is inside the surface by whatever it travelled in
+that frame. That is why it scales with turn speed: 1.9 px at 80 px/s and 6.3 px at 160 are
+the same latency at different foot speeds. Without the guard the same track puts the foot
+56 px through at every speed, which is exactly what the guard exists to prevent.
+
+The defect the scene actually holds is the **hip collapse**: between 80 and 120 px/s of turn
+speed the hip drops from a ~225 standing height to ~283 and `grounded` falls to 0.86 — the
+stance leg stops loading through the turn. That is what *looks* like the feet going through
+the floor, and it is not latency: nothing recovers it within the run.
+
+The runner prints the guard's armed count when `GUARD_LOG=1` is set, so a suspiciously clean
+number can be checked rather than trusted.
 
 ### Snow layer in the QA scene (`SNOW=1`)
 

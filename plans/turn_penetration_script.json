@@ -1,0 +1,10 @@
+{"script":[
+  {"stand":{"dur":3.0}},
+  {"move":{"dir":[1,0],"speed":120.0,"dur":1.4}},
+  {"move":{"dir":[-1,0],"speed":120.0,"dur":1.4}},
+  {"move":{"dir":[1,0],"speed":120.0,"dur":1.4}},
+  {"move":{"dir":[-1,0],"speed":120.0,"dur":1.4}},
+  {"move":{"dir":[1,0],"speed":120.0,"dur":1.4}},
+  {"move":{"dir":[-1,0],"speed":120.0,"dur":1.4}},
+  {"stand":{"dur":2.0}}
+]}
