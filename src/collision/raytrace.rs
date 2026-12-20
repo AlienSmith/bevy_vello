@@ -544,6 +544,21 @@ fn compare_cpu_and_gpu(
     let mut gpu_hits = 0usize;
     let mut cpu_hits = 0usize;
     let mut mismatches = 0usize;
+    // Hits BOTH sides place beyond the ray's `max_distance`. Every consumer
+    // rejects those (the guard's "len" reject, probe clamps), and the pipeline
+    // quantises t coarsely over long ranges — a guard motion ray of ~2 px can
+    // "hit" a face 50 px ahead where cpu/gpu t differ by a fraction of a pixel.
+    // Comparing t there measures noise nobody reads; counted, not a mismatch.
+    let mut beyond_len = 0usize;
+    // Ray-TIP straddles: both sides agree on the SEGMENT (same idx) and place
+    // the hit within `TIP_TOL` of `max_distance` on either side of it — the GPU
+    // says the tip fell just short of the face, the exact CPU says just past
+    // (or vice versa). One tile of quantisation decides hit-vs-miss there, and
+    // consumers cannot tell the difference either (the guard rejects `len`,
+    // probes clamp). Counted, not a mismatch. Kept NARROW: segment must agree,
+    // and mid-ray `T`/`POINT` disagreement stays fatal.
+    const TIP_TOL: f64 = 1.0; // vello units (0.25 bevy px)
+    let mut tip_straddle = 0usize;
     // Index-only differences: the GPU's `cubic_index` is a bump-allocated cubic
     // id (arbitrary order across lanes), NOT a path-element index, so it cannot
     // be normalized on the CPU. Consumers resolve the segment from the hit POINT
@@ -597,7 +612,19 @@ fn compare_cpu_and_gpu(
             (Some(g), cpu_hit) => match (g.t >= 0.0, cpu_hit) {
                 (true, Some((t_cpu, idx_cpu))) => {
                     let t_gpu = g.t as f64;
+                    let maxd_v = cmd.max_distance as f64 * VELLO_COLLISION_WORLD_RATIO as f64;
+                    if t_gpu > maxd_v && t_cpu > maxd_v {
+                        beyond_len += 1;
+                        None
+                    } else {
                     let local_idx = g.cubic_index as i64 - pair_base[pair_idx] as i64;
+                    if (t_gpu - maxd_v).abs() <= TIP_TOL
+                        && (t_cpu - maxd_v).abs() <= TIP_TOL
+                        && local_idx == idx_cpu as i64
+                    {
+                        tip_straddle += 1;
+                        None
+                    } else {
                     // Position agreement is the contract: recompute the CPU hit
                     // point and compare against the GPU's reported point.
                     let ox = cmd.origin.x as f64 * VELLO_COLLISION_WORLD_RATIO as f64;
@@ -619,9 +646,35 @@ fn compare_cpu_and_gpu(
                             g.point_x, g.point_y, px, py
                         ))
                     }
+                    }
+                    }
                 }
-                (true, None) => Some(String::from("gpu-hit/cpu-miss")),
-                (false, Some(_)) => Some(String::from("gpu-miss/cpu-hit")),
+                (true, None) => {
+                    // Mirror of the (false, Some) case below: a GPU hit beyond
+                    // the ray's max_distance against a CPU miss is agreement.
+                    let maxd_v = cmd.max_distance as f64 * VELLO_COLLISION_WORLD_RATIO as f64;
+                    if g.t as f64 > maxd_v {
+                        beyond_len += 1;
+                        None
+                    } else {
+                        Some(String::from("gpu-hit/cpu-miss"))
+                    }
+                }
+                (false, Some((t_cpu, _))) => {
+                    // A CPU hit beyond the ray's max_distance next to a GPU
+                    // miss is AGREEMENT: the GPU correctly reports nothing
+                    // within range (or returns the miss sentinel), and no
+                    // consumer reads a hit the ray never reached. An
+                    // in-range CPU hit against a GPU miss stays fatal — that
+                    // is the dropped-path signature this check exists for.
+                    let maxd_v = cmd.max_distance as f64 * VELLO_COLLISION_WORLD_RATIO as f64;
+                    if t_cpu > maxd_v {
+                        beyond_len += 1;
+                        None
+                    } else {
+                        Some(String::from("gpu-miss/cpu-hit"))
+                    }
+                }
                 (false, None) => None,
             },
             _ => Some(String::from("missing-result-slot")),
@@ -656,7 +709,7 @@ fn compare_cpu_and_gpu(
 
     if mismatches > 0 || idx_only > 0 || !structural.is_empty() {
         eprintln!(
-            "[raytrace-cmp] t={:.3}s rays={} pairs={} skips={} gpu_hits={} cpu_hits={} mismatches={} idx_only={} results={}{}",
+            "[raytrace-cmp] t={:.3}s rays={} pairs={} skips={} gpu_hits={} cpu_hits={} mismatches={} idx_only={} beyond={} tip={} results={}{}",
             now,
             ray_candidates.len(),
             pair_count,
@@ -665,6 +718,8 @@ fn compare_cpu_and_gpu(
             cpu_hits,
             mismatches,
             idx_only,
+            beyond_len,
+            tip_straddle,
             results.len(),
             if structural.is_empty() {
                 String::new()
