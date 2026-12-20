@@ -18,6 +18,13 @@ impl FlatGround {
     }
 
     pub fn spawn(&self, commands: &mut Commands) {
+        // With snow on, the ground blocks (`crate::snow`) are the ONLY ground
+        // colliders — spawning the slab row as well is the two-family overlap
+        // that stranded the knee. This map must stay in sync with `setup_snow`'s
+        // supported set.
+        if crate::snow::enabled() {
+            return;
+        }
         spawn_floor(
             commands,
             FLOOR_HALF_LEN,

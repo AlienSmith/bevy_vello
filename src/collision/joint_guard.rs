@@ -234,7 +234,7 @@ pub fn emit_particle_guard_rays(
         // as before; a block that resolves to nothing falls back to its `last`
         // for this frame only, dropping the anchor so acquisition starts fresh.
         let outside = match entry.anchor.take() {
-            Some(a) => match anchor_outside(&registry, &colliders, a) {
+            Some(a) => match anchor_outside(&registry, |e| colliders.get(e).ok(), a) {
                 Some(p) => {
                     entry.anchor = Some(AnchorRef { last: p, ..a });
                     Some(p)
@@ -294,13 +294,16 @@ pub struct AnchorRef {
 /// `(block, quad, t)` on the block's CURRENT collider, offset along the outward
 /// normal by the stored standoff. `None` when the block has no live entity, the
 /// path no longer has that quad, or the quad is degenerate at `t`.
-fn anchor_outside(
+///
+/// `collider_of` looks a registry entity up in the world; the system passes
+/// `|e| colliders.get(e).ok()`, tests pass a direct table.
+fn anchor_outside<'c>(
     registry: &GroundRegistry,
-    colliders: &Query<&VelloCollider>,
+    mut collider_of: impl FnMut(Entity) -> Option<&'c VelloCollider>,
     anchor: AnchorRef,
 ) -> Option<Vec2> {
     let entity = *registry.block_entities.get(&anchor.block)?;
-    let collider = colliders.get(entity).ok()?;
+    let collider = collider_of(entity)?;
     let affine = bevy_affine_of(collider);
     let frames = quads_of(&collider.shape);
     let (point, normal) = quad_frame(&affine, &frames, anchor.seq, anchor.t)?;
@@ -881,6 +884,65 @@ mod tests {
         let (rp, rn) = quad_frame(&affine, &quads, seq, t).expect("stored frame resolves");
         assert!((rp - point).length() < 0.1, "{rp} vs {point}");
         assert!(rn.dot(normal) > 0.999, "{rn} vs {normal}");
+    }
+
+    #[test]
+    fn anchor_outside_resolves_through_the_registry_to_the_current_shape() {
+        // Block 3 is the test slab (top edge local y=0, identity transform).
+        // An anchor at (seq 0, t 0.5) with 1 px standoff must land on the TOP
+        // face +1 up in bevy space — through the registry, not from `last`.
+        let collider = test_collider();
+        let mut reg = GroundRegistry::default();
+        let e = Entity::from_raw(42);
+        reg.set(3, e);
+        let a = AnchorRef {
+            block: 3,
+            seq: 0,
+            t: 0.5,
+            standoff: 1.0,
+            last: Vec2::new(99.0, 99.0),
+        };
+        let p = anchor_outside(&reg, |q| (q == e).then_some(&collider), a)
+            .expect("registered block resolves");
+        assert!(
+            (p - Vec2::new(0.0, 1.0)).length() < 0.05,
+            "top-face point + 1 px up, `last` unused: {p}"
+        );
+
+        // A rebuild replaces the entity under the SAME id: the anchor
+        // re-resolves to the new collider's geometry (the slab's top face is now
+        // at bevy y=-50), which is exactly what a guard needs when a landing
+        // respawns the band under its foot.
+        let e2 = Entity::from_raw(43);
+        reg.set(3, e2);
+        let moved = VelloCollider::new(
+            &flat_ground_path(),
+            None,
+            &vello::kurbo::Rect::new(-50.0, 0.0, 50.0, 40.0),
+            Vec2::ZERO,
+            vello::peniko::Color::WHITE.into(),
+            0.0,
+            false,
+            None,
+            None,
+            None,
+            0,
+            Transform::from_xyz(0.0, -50.0, 0.0),
+            0.0,
+        );
+        let p2 = anchor_outside(&reg, |q| (q == e2).then_some(&moved), a)
+            .expect("rebuilt block under the same id resolves");
+        assert!(
+            (p2 - Vec2::new(0.0, -49.0)).length() < 0.05,
+            "followed the rebuilt shape: {p2}"
+        );
+        // The stale entity no longer answers for block 3.
+        assert!(anchor_outside(&reg, |q| (q == e).then_some(&collider), a).is_none());
+
+        // Block gone from the registry entirely: None — the caller falls back to
+        // `last` for one frame and drops the anchor.
+        reg.remove(3);
+        assert!(anchor_outside(&reg, |_| None, a).is_none());
     }
 
     #[test]

@@ -117,7 +117,14 @@ impl FbmTerrain {
     ///
     /// All of the packing and the y-down CCW path construction lives in
     /// [`spawn_terrain`]; this map only owns the env-driven parameters.
+    ///
+    /// With snow on, the ground blocks (`crate::snow`) are built from THIS
+    /// height function and replace the blob family entirely — one ground, one
+    /// seam-free cut. Must stay in sync with `setup_snow`'s supported set.
     pub fn spawn(&self, commands: &mut Commands) {
+        if crate::snow::enabled() {
+            return;
+        }
         spawn_terrain(commands, self);
     }
 }

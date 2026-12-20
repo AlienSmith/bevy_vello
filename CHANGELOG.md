@@ -10,6 +10,15 @@ Subheadings to categorize changes are `added, changed, deprecated, removed, fixe
 
 ## Unreleased
 
+### Added
+
+- `walker_snow::ground`: **ground blocks** — the terrain outline cut at fixed world columns (`origin + i·block_cols·cell`) and displaced by the compressed-depth march, one per block. Unlike `support::chunks` (cut by arc length, so every cut position moved when snow landed anywhere), a block set, each block's sample count and each block's quad count are invariants for the life of the map: `(block, quad)` is a stable curve id a host can respawn geometry behind. No `usable()` filter (bare ground is still ground) and risers stay at the terrain position; adjacent blocks share the boundary sample. `Snow::ground_blocks` / `Snow::ground_blocks_in` scope a rebuild to a dirty box without renumbering.
+- `collision::curve`: the CPU collider-path evaluation shared by the joint guard — `quads_of`, `quad_nearest_t`, `bevy_affine_of`, and a new `quad_frame` returning (point, outward normal) from `(quad, t)`. `resolve_hit_plane` now reports the segment ordinal and parameter it located, and `GroundRegistry` (a `Resource`, engine-side; the game fills it) maps ground-block ids to the collider entities that currently implement them.
+
+### Changed
+
+- The joint guard's outside anchor for a registered ground block is stored as a **curve reference** (`AnchorRef { block, seq, t, standoff, last }`) instead of a raw world point, and re-resolved against the block's current collider on every emission. A rebuild under a loaded foot now moves the anchor exactly as the ground moves; the previous stale point — "outside one band, inside the slab below it" — rejected acquisition past ~9 px and left a guarded joint with no ground response. Unregistered surfaces keep the raw one-frame anchor.
+
 ### Fixed
 
 - A skeleton particle flagged `contact_guarded` is now exempt from the soft-collision transmission only on the frames the game actually armed a contact plane for it. Previously the exemption followed the static rig flag, so any frame left unarmed — a rejected acquisition, or the jump's `guard_disabled` release, which asks to "behave as unguarded" — gave the joint no ground response at all, and a foot that sank past the guard's pin band could not get back. Such a frame now falls back to ordinary collision. `JointGuardState::misses` counts them.

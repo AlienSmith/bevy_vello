@@ -118,9 +118,14 @@ the new chunks.
    instead of painting, so the persistent paint buffer is bypassed when `SNOW` is on. Dirty
    rebuilds still pending.*
 4. Support colliders in chunks; the walker standing and walking on a snow bump; hip and foot
-   traces at 6, 15 and 30 px. *Started: closed static bands per usable chunk, rebuilt whole;
-   a uniform ~6 px compressed layer is walked across cleanly; the 15/30 px layers and
-   walking on discrete bumps are pending.*
+   traces at 6, 15 and 30 px. *Superseded for the collider path by fixed-column **ground
+   blocks** (`walker_snow::ground`): the arc-length chunk cut moved every boundary whenever
+   snow landed anywhere, so no collider id survived a rebuild and a foot could be stranded on
+   the wrong ground face. Blocks are cut at fixed world columns, bare ground is still a block
+   (one family, no slab/band seam), and the block set / per-block quad count is a map-life
+   invariant that the joint guard anchors `(block, quad, t)` into via `GroundRegistry`. The
+   `support::chunks` outline is kept for the debug support line and other consumers;
+   the 15/30 px layers and walking on discrete bumps are still pending.*
 5. Compaction from foot contact. *Started: `compact` settles each pressed column's whole
    run from the solid outward (hard against the solid, soft above) with residual 0, so
    the print reaches the support and the surface meets the foot; `walker_qa` presses under
@@ -211,7 +216,7 @@ rebuilt cell-by-cell and that a compacted cell's polygon carries its whole area.
 
 **Engine slice (plan steps 3-7, partial).** `walker_qa` with `SNOW=1` builds the layer
 over the flat, FBM or slope-stairs map, adds `WALL_X`, draws the visible snow in one `z = 105` scene
-above the character, spawns a closed static support band per usable chunk,
+above the character, spawns a closed static ground band per block
 deposits a ball's area at its first hit after release (or, with `BALL_BURST=1`, deposits
 the fracture pieces on their first static contact and the splash bits where they stick,
 sharing the ball's area), and presses the
@@ -221,9 +226,11 @@ on the compressed support — measured feet rise from ~311.5 to 308.5 and hip fr
 206 in the pitch run. A uniform layer (`SNOW_LAYER=60`, ~6 px compressed support under
 ~20 px visible) is walked across at the commanded speed with grounded 0.96 (feet ≈303,
 hip ≈200). Foot compaction rebuilds only the visible shape (the support is invariant);
-the colliders still rebuild whole for a deposit. Still open: judging the footprints on
-the deeper 15/30 px layers and on discrete mounds, other maps, dig pieces/collapse, and
-dirty-region rebuilds.
+a deposit/dig now rebuilds **only the blocks** overlapping `Applied::dirty` and re-points
+the registry at them, no longer the whole map, and the snow maps spawn no floor slab or
+terrain blob — the block bands are the ground (the bare outline is drawn as a
+collider-free picture entity). Still open: judging the footprints on
+the deeper 15/30 px layers and on discrete mounds, other maps, and dig pieces/collapse.
 
 The full list of approximations and missing integration is in
 [`walker_snow/KNOWN_LIMITS.md`](../walker_snow/KNOWN_LIMITS.md). Prototype simplifications

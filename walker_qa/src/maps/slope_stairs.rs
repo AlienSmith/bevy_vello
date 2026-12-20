@@ -161,6 +161,13 @@ impl SlopeStairs {
     }
 
     pub fn spawn(&self, commands: &mut Commands) {
+        // With snow on, the ground blocks (`crate::snow`) are built from this
+        // map's full height function (floor AND flight) and are the ONLY ground
+        // colliders: no slab row, no blob flight — one family, no seams. Must
+        // stay in sync with `setup_snow`'s supported set.
+        if crate::snow::enabled() {
+            return;
+        }
         spawn_floor(
             commands,
             FLOOR_HALF_LEN,

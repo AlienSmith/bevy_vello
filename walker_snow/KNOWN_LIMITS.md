@@ -82,18 +82,20 @@ and what the next steps must add. It is the honest companion to the invariants i
 
 ## Derived data and performance
 
-- **Full-map rebuilds.** `contours`, `partial_cells` and `support_chunks` scan the whole
-  grid/outline. `apply_ops` returns the union of the boxes it touched, but no `*_in(rect)`
-  API exists yet, so the host still rebuilds whole. Release timings on the 2400 px map:
-  bulk contour 124 µs, partial 18 µs, support 52 µs.
+- **Full-map rebuilds (visible shape only).** `contours`, `partial_cells` and
+  `support_chunks` scan the whole grid/outline, and the drawn layer is still rebuilt
+  whole per change. The COLLIDER path narrowed: `ground::blocks_in(snow, rect, cols)`
+  returns only the blocks intersecting `rect` with whole-map indices, and
+  `walker_qa::apply_ground_changes` respawns just those. Release timings on the
+  2400 px map: bulk contour 124 µs, partial 18 µs, support 52 µs (the map is now
+  4800 px wide; per-block rebuilds are what keep the doubled grid affordable).
 - **No visible chunking.** The bulk contour is one set of loops; the engine step should cut
   it into chunks so a footprint re-encodes a small patch, not the whole layer.
 - **Support chunks are open curves.** They share endpoints and carry points/quads, but no
   closed collider band is built and no colliders are spawned yet (plan step 4).
-- **The batch reports its region but nothing narrows to it.** `Applied::dirty` is the union
-  of the cells the tick changed and `Applied::support_moved` says whether the surface moved;
-  a host can therefore rebuild per region, but the QA scene still rebuilds the whole layer
-  and respawns every band. That is the next step, not an open question.
+- **The visible layer still rebuilds whole.** `Applied::dirty` scopes the collider
+  rebuild now (blocks overlapping the box), but a deposit re-encodes the entire drawn
+  shape; contour/partial `*_in(rect)` APIs are the remaining narrowing.
 
 ## Engine and integration
 
@@ -106,15 +108,22 @@ and what the next steps must add. It is the honest companion to the invariants i
   during the mocap pick. `SNOW_LAYER=<soft px>` replaces the test mounds with
   a uniform layer for the walking test. Other maps log a warning and ignore `SNOW`. The
   standalone SVG preview remains the fast iteration path.
-- **Support colliders are rebuilt whole.** Every usable chunk becomes a closed static band
-  (support top + 40 px into the ground). A landing or a dig despawns and respawns all of
-  them; a foot press no longer does, because converting soft to hard in place leaves the
-  surface a band presents unchanged. The rebuild happens at one point — the head of
-  `FixedUpdate`, before collision constraint creation — so the contact batch, the collider
-  list and the grid are always describing the same frame; that gap used to be open, and a
-  band list swapped mid-tick under a loaded foot is what stranded a foot on the wrong face
-  of the ground. Still no per-chunk update, and the region the batch touched is reported
-  but not yet used to narrow the respawn.
+- **The QA ground is one block family, rebuilt per dirty region.** Every
+  `ground_blocks_in(dirty)` block — usable or not — is a closed static band (block
+  surface + 40 px skirt). A landing or dig respawns only the blocks its `Applied::dirty`
+  box intersects and re-points `GroundRegistry` at them; a foot press rebuilds nothing
+  (converting soft to hard in place leaves the surface a band presents unchanged). The
+  rebuild happens at one point — the head of `FixedUpdate`, before constraint creation,
+  guard arming and the step — so the contact batch, the collider list, the registry and
+  the grid all describe the same frame; that gap used to be open, and a band list swapped
+  mid-tick under a loaded foot is what stranded a foot on the wrong face of the ground.
+  The maps snow supports spawn no slabs/blobs, so no slab/band seam remains. The joint
+  guard anchors `(block, quad, t)` through the registry and re-resolves it every emission,
+  so a rebuild under the foot moves the anchor with the ground instead of stranding it.
+  Measured (`blocks_walk`, SNOW_LAYER=60, flat, 4800 px grid): 48 blocks, sim 89.9 Hz,
+  grounded 0.99, feet ≈300, hip ≈196, **zero raytrace tile-budget warnings** (the ±1200
+  map with bands+slabs logged 43k tiles > 40k before), zero CPU/GPU disagreements, 2
+  shallow `plane-reject` misses (0.9 / 2.0 px), no `far-from-plane`.
 - **Walking is tested on a uniform layer only.** `SNOW_LAYER=60` settles to ~6 px of
   compressed support; the walk crosses it at the commanded speed (feet ≈303 vs 311.5,
   hip ≈200 vs 209, grounded 0.96). The 15/30 px layers and walking onto/off discrete bumps

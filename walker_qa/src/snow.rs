@@ -33,20 +33,27 @@
 //! (the default) the snow adds exactly one mark — a red line at `SUPPORT_Z`
 //! tracing the support surface; `SNOW_DEBUG=0` leaves only snow over terrain.
 //!
-//! Every support chunk deeper than 1.5 px becomes a closed, static collider band
-//! (support top + the ground beneath).
+//! The ground is ONE collider family: the snow's `ground_blocks` — the terrain
+//! outline cut at fixed world columns (100 px), floor samples lifted by the
+//! compressed depth, risers left at the terrain — each spawned as one closed band
+//! (block surface + a skirt below the block's lowest point). Bare ground is still
+//! a block, so the maps that snow supports spawn no floor slabs or terrain blobs
+//! at all: there is no slab/band seam left to fall through. Block ids are stable
+//! for the life of the map, so a rebuild under a loaded foot only moves points;
+//! the joint guard anchors its outside ray to `(block, quad, t)` through
+//! `GroundRegistry`, which this module fills as it spawns.
 //!
 //! **Nothing here writes a cell.** A ball hit, a sticking splash bit, a pressing foot
 //! and a digging hand each post a [`GroundOp`] into [`GroundOps`], and
 //! [`apply_ground_changes`] — first system in `FixedUpdate`, ahead of collision
 //! constraint creation — drains the batch, settles it once, and rebuilds from what the
-//! field reported back: the drawn shape always, the support colliders only if a landing
+//! field reported back: the drawn shape always, the ground colliders only if a landing
 //! or a dig moved the surface (a foot press converts in place and leaves the compressed
 //! depth invariant, so it redraws without touching a collider). Dirtiness is therefore
 //! an answer, not a flag: there is no state between ticks saying "something changed",
 //! which is exactly what let a band list be swapped mid-frame under a loaded foot.
-//! Both are still rebuilt whole at this scale (~0.2 ms for the 2400 px FBM map); the
-//! batch reports the cells it touched, and a later step rebuilds inside that box.
+//! The collider rebuild is now scoped by that answer: only the blocks whose x range
+//! overlaps [`Applied::dirty`] respawn, and the registry follows them.
 
 use std::collections::HashMap;
 
@@ -54,7 +61,9 @@ use bevy::prelude::*;
 use bevy::time::Fixed;
 use bevy_vello::{
     collision::{
-        path_to_ccw_quad_path, ColliderDebugHidden, CollisionEventBatch, VelloCollisionTrigger,
+        joint_guard::GroundRegistry,
+        path_to_ccw_quad_path,
+        ColliderDebugHidden, CollisionEventBatch, VelloCollisionTrigger,
         VELLO_COLLISION_COOL_DOWN_TIME,
     },
     integrations::physics::{
@@ -66,18 +75,27 @@ use bevy_vello::{
 };
 use walker_control::{control::LocoMode, plugin::WalkerRig, walker::Walker};
 
-use walker_snow::{Bounds, Cell, GroundOp, Snow, Terrain, DEFAULT_CELL};
+use walker_snow::{Bounds, Cell, GroundBlock, GroundOp, Snow, Terrain, DEFAULT_CELL};
 
 use crate::ball::{Ball, Phase};
 use crate::maps::{FbmTerrain, FOOT_SURFACE_Y};
 use walker_terrain::HeightMapSource;
 
-/// Layer bounds in physics coordinates (y-down). Covers the QA play area and the
-/// default wall height.
+/// Layer bounds in physics coordinates (y-down). The x extent MUST match the
+/// floor the blocks replace: the level floor runs `±FLOOR_HALF_LEN` (2400), and
+/// the blocks are now the only ground colliders on snow maps — a narrower grid
+/// would shrink the walkable world (the jump scene reaches x≈1908). The wall
+/// height still fits inside y ∈ [40, 380].
 const SNOW_BOUNDS: Bounds = Bounds {
-    min: Vec2::new(-1200.0, 40.0),
-    max: Vec2::new(1200.0, 380.0),
+    min: Vec2::new(-2400.0, 40.0),
+    max: Vec2::new(2400.0, 380.0),
 };
+/// Ground block width in cells (100 px at 10 px cells): 48 blocks over the
+/// 4800 px floor, replacing today's 48 bands + 8 slabs = 56 paths with fewer,
+/// shorter ones. Chosen from the raytrace tile budget (a path's tiles scale
+/// with its bbox); `run_raytrace_check.sh` is the instrument, and if the wider
+/// grid pushes it over, the answer is NARROWER blocks — never slab/band seams.
+const GROUND_BLOCK_COLS: usize = 10;
 /// Outline sampling for the base surface, px.
 const OUTLINE_STEP: f32 = 2.0;
 /// Draw above the character root (z = 100) and terrain (z = 0).
@@ -237,8 +255,19 @@ pub struct SnowLayer {
     /// Which arm digs: `0` left, `1` right. The pickup's acting hand is the
     /// right; `SNOW_DIG_HAND=left` switches it for a mirrored clip.
     dig_hand: usize,
-    /// Static support collider entities, rebuilt with the support.
-    colliders: Vec<Entity>,
+    /// The ground bands currently in the world, by STABLE block index. A rebuild
+    /// replaces a block's entity but never its index — the id the guard anchor
+    /// points through — and only blocks overlapping the applied batch's dirty box
+    /// are respawned at all.
+    blocks: HashMap<usize, Entity>,
+}
+
+impl SnowLayer {
+    /// Is `entity` one of the current ground block colliders? (Contacts with the
+    /// base terrain or platforms must not press snow.)
+    fn is_ground(&self, entity: Entity) -> bool {
+        self.blocks.values().any(|&e| e == entity)
+    }
 }
 
 #[derive(Component)]
@@ -373,7 +402,11 @@ pub fn setup_snow(mut commands: Commands, map: Res<crate::maps::Map>) {
     snow.cap();
 
     let visible = snow.total_area();
-    let chunks = snow.support_chunks().iter().filter(|c| c.usable()).count();
+    let blocks = snow.ground_blocks(GROUND_BLOCK_COLS).len();
+    // The snow-owned ground replaces the map's slabs/blobs as COLLIDERS; this
+    // entity restores the terrain as a PICTURE (the bare outline filled down to
+    // the grid bottom, no collider). Built before `snow` moves into the layer.
+    spawn_ground_visual(&mut commands, &snow);
     commands.insert_resource(GroundOps::default());
     commands.insert_resource(SnowLayer {
         snow,
@@ -395,7 +428,7 @@ pub fn setup_snow(mut commands: Commands, map: Res<crate::maps::Map>) {
         } else {
             1
         },
-        colliders: Vec::new(),
+        blocks: HashMap::new(),
     });
     commands.spawn((
         VelloSceneBundle {
@@ -415,7 +448,7 @@ pub fn setup_snow(mut commands: Commands, map: Res<crate::maps::Map>) {
         SupportView,
     ));
     info!(
-        "snow: layer over '{}' ({} x {} px, {} soft layer, {:.0} px² visible, {} support chunks)",
+        "snow: layer over '{}' ({} x {} px, {} soft layer, {:.0} px² visible, {} ground blocks)",
         map.name(),
         SNOW_BOUNDS.width(),
         SNOW_BOUNDS.height(),
@@ -425,8 +458,43 @@ pub fn setup_snow(mut commands: Commands, map: Res<crate::maps::Map>) {
             "test mounds".to_string()
         },
         visible,
-        chunks
+        blocks
     );
+}
+
+/// One static fill under the bare terrain outline — what the map used to draw
+/// with its slabs. No collider: the block bands are the ground.
+fn spawn_ground_visual(commands: &mut Commands, snow: &Snow) {
+    let mut scene = VelloScene::default();
+    let mut drawn = false;
+    for samples in snow.terrain().outlines() {
+        if !walker_snow::ground::is_open_profile(samples) {
+            continue;
+        }
+        let bottom = SNOW_BOUNDS.max.y + 40.0;
+        let mut path = kurbo::BezPath::new();
+        path.move_to(pt(samples[0].p));
+        for s in &samples[1..] {
+            path.line_to(pt(s.p));
+        }
+        path.line_to(kurbo::Point::new(samples[samples.len() - 1].p.x as f64, bottom as f64));
+        path.line_to(kurbo::Point::new(samples[0].p.x as f64, bottom as f64));
+        path.close_path();
+        scene.fill(
+            peniko::Fill::NonZero,
+            kurbo::Affine::IDENTITY,
+            peniko::Color::rgb(0.6, 0.6, 0.6),
+            None,
+            &path,
+        );
+        drawn = true;
+    }
+    if drawn {
+        commands.spawn(VelloSceneBundle {
+            scene,
+            ..default()
+        });
+    }
 }
 
 /// Fill a uniform vertical soft layer `thickness` px thick above the top solid
@@ -543,6 +611,9 @@ fn apply_ground_changes(
     mut commands: Commands,
     mut layer: Option<ResMut<SnowLayer>>,
     queue: Option<Res<GroundOps>>,
+    // Engine-side block → entity table. `GroundRegistry` is inserted by
+    // `VelloCollisionResponsePlugin`, which is the schedule this system runs in.
+    mut registry: ResMut<GroundRegistry>,
     mut scoop: Option<ResMut<crate::game::PickScoop>>,
     mut view: Query<&mut VelloScene, (With<SnowView>, Without<SupportView>)>,
     mut support: Query<&mut VelloScene, (With<SupportView>, Without<SnowView>)>,
@@ -667,6 +738,7 @@ fn apply_ground_changes(
     rebuild_view(
         &mut commands,
         &mut layer,
+        &mut registry,
         applied.support_moved || first,
         applied.dirty,
         &mut view,
@@ -674,13 +746,17 @@ fn apply_ground_changes(
     );
 }
 
-/// Publish the field: the drawn shape always, the support colliders only when the
-/// batch moved the surface. `dirty` is the union of the cells that changed — nothing
-/// narrows the rebuild with it yet, but it is what a chunked rebuild will scope
-/// itself to, and it only exists because the ops reported it.
+/// Publish the field: the drawn shape always, the ground colliders only when the
+/// batch moved the surface. `dirty` is the union of the cells that changed, and it
+/// now DOES scope the rebuild: only blocks whose x span intersects it (plus one
+/// cell of slack for the shared boundary sample and bilinear reach) are respawned.
+/// A block keeps its index across a respawn, so `GroundRegistry` and any guard
+/// anchor pointing through it stay valid; compaction never gets here at all (the
+/// compressed depth is invariant under a press).
 fn rebuild_view(
     commands: &mut Commands,
     layer: &mut SnowLayer,
+    registry: &mut GroundRegistry,
     support_moved: bool,
     dirty: Option<Bounds>,
     view: &mut Query<&mut VelloScene, (With<SnowView>, Without<SupportView>)>,
@@ -695,15 +771,31 @@ fn rebuild_view(
     }
     // Only a landing or a dig gets here: compaction repacks in place and leaves the
     // compressed depth unchanged, so the surface a foot stands on did not move.
-    let old: Vec<Entity> = layer.colliders.drain(..).collect();
-    for entity in old {
-        commands.entity(entity).despawn();
+    let snow = &layer.snow;
+    let rect = match dirty {
+        // `first` with no batch (startup wrote the grid directly): build every block.
+        None => snow.bounds(),
+        Some(b) => Bounds::new(
+            Vec2::new(b.min.x - snow.cell(), b.min.y),
+            Vec2::new(b.max.x + snow.cell(), b.max.y),
+        ),
+    };
+    for block in snow.ground_blocks_in(rect, GROUND_BLOCK_COLS) {
+        if let Some(old) = layer.blocks.remove(&block.index) {
+            commands.entity(old).despawn();
+        }
+        let entity = spawn_block_band(commands, &block);
+        // The index is the id; the entity is who currently answers to it.
+        layer.blocks.insert(block.index, entity);
+        registry.set(block.index, entity);
     }
-    layer.colliders = spawn_support_colliders(commands, &layer.snow);
-    // Debug view: one red line on the support surface, nothing else.
+    // Debug view: one red line on the snowed part of the support surface. Bare
+    // blocks coincide with the terrain (which has its own picture), so the line
+    // keeps the old meaning — "snow support is here" — while the COLLIDERS now
+    // cover every block, bare or not.
     let mut line = VelloScene::default();
     if support_debug_enabled() {
-        let curve = support_curve(&layer.snow);
+        let curve = support_curve(snow);
         if !curve.elements().is_empty() {
             line.stroke(
                 &kurbo::Stroke::new(1.5),
@@ -717,19 +809,18 @@ fn rebuild_view(
     for mut target in support.iter_mut() {
         *target = line.clone();
     }
-    let _ = dirty;
 }
 
 /// The support surface as a world-space (physics y-down) quad curve: one open
-/// subpath per usable support chunk, matching the colliders' top edge.
+/// subpath per block that carries snow, matching the colliders' top edge.
 fn support_curve(snow: &Snow) -> kurbo::BezPath {
     let mut path = kurbo::BezPath::new();
-    for chunk in snow.support_chunks() {
-        if !chunk.usable() || chunk.points.len() < 2 {
+    for block in snow.ground_blocks(GROUND_BLOCK_COLS) {
+        if block.max_depth < walker_snow::SUPPORT_MIN_DEPTH || block.points.len() < 2 {
             continue;
         }
-        path.move_to(pt(chunk.points[0]));
-        for q in &chunk.quads {
+        path.move_to(pt(block.points[0]));
+        for q in &block.quads {
             path.quad_to(pt(q[1]), pt(q[2]));
         }
     }
@@ -782,8 +873,8 @@ fn compact_feet(
                 } else {
                     continue;
                 };
-                if !layer.colliders.contains(&other) {
-                    continue; // base terrain / platforms do not press snow
+                if !layer.is_ground(other) {
+                    continue; // platforms / the ball do not press snow
                 }
                 let p = if foot_is_a {
                     ev.collision_point_b
@@ -910,87 +1001,76 @@ fn dig_hands(
     }
 }
 
-/// One closed support band per usable chunk: the support curve on top, dropped
-/// to `BAND_BELOW` below its lowest point, closed across the base. Mimics
+/// One closed band for one ground block: the block surface on top, dropped to
+/// `BAND_BELOW` below its lowest point, closed across the base. Mimics
 /// `spawn_blob`'s local y-down frame and Bevy y-up bbox.
-fn spawn_support_colliders(commands: &mut Commands, snow: &Snow) -> Vec<Entity> {
-    let mut out = Vec::new();
-    for chunk in snow.support_chunks() {
-        if !chunk.usable() || chunk.points.len() < 2 {
-            continue;
-        }
-        let points = &chunk.points;
-        let mut min_x = f32::INFINITY;
-        let mut max_x = f32::NEG_INFINITY;
-        let mut min_y = f32::INFINITY;
-        let mut max_y = f32::NEG_INFINITY;
-        for p in points {
-            min_x = min_x.min(p.x);
-            max_x = max_x.max(p.x);
-            min_y = min_y.min(p.y);
-            max_y = max_y.max(p.y);
-        }
-        let bottom = max_y + BAND_BELOW;
-        let cx = 0.5 * (min_x + max_x);
-        let cy = 0.5 * (min_y + bottom);
-        let local = |p: Vec2| kurbo::Point::new((p.x - cx) as f64, (p.y - cy) as f64);
+///
+/// EVERY block is a collider — bare or snowed — so the map carries one ground
+/// family with no slab/band seam. The element count is fixed by the block's
+/// sample count (never by the snow), which is what keeps `(block, quad)` a
+/// stable curve id for the guard anchor across rebuilds.
+fn spawn_block_band(commands: &mut Commands, block: &GroundBlock) -> Entity {
+    let points = &block.points;
+    let min_x = block.min_x;
+    let max_x = block.max_x;
+    let (min_y, max_y) = (block.bounds.min.y, block.bounds.max.y);
+    let bottom = max_y + BAND_BELOW;
+    let cx = 0.5 * (min_x + max_x);
+    let cy = 0.5 * (min_y + bottom);
+    let local = |p: Vec2| kurbo::Point::new((p.x - cx) as f64, (p.y - cy) as f64);
 
-        let mut path = kurbo::BezPath::new();
-        path.move_to(local(points[0]));
-        for q in &chunk.quads {
-            path.quad_to(local(q[1]), local(q[2]));
-        }
-        let first = points[0];
-        let last = points[points.len() - 1];
-        path.line_to(kurbo::Point::new(
-            (last.x - cx) as f64,
-            (bottom - cy) as f64,
-        ));
-        path.line_to(kurbo::Point::new(
-            (first.x - cx) as f64,
-            (bottom - cy) as f64,
-        ));
-        path.close_path();
-
-        let shape = path_to_ccw_quad_path(&path);
-        let bbox = kurbo::Rect::new(
-            (min_x - cx) as f64,
-            (cy - bottom) as f64,
-            (max_x - cx) as f64,
-            (cy - min_y) as f64,
-        );
-        let transform = Transform::from_xyz(cx, -cy, 0.0);
-        let collider = VelloCollider::new(
-            &shape,
-            None,
-            &bbox,
-            Vec2::ZERO,
-            peniko::Brush::Solid(support_line_color()),
-            0.0,
-            false,
-            None,
-            None,
-            None,
-            0,
-            transform,
-            VELLO_COLLISION_COOL_DOWN_TIME,
-        );
-        out.push(
-            commands
-                .spawn((
-                    VelloSceneBundle {
-                        transform,
-                        ..default()
-                    },
-                    collider,
-                    // The support band is physics only; its debug mark is the
-                    // red line in `SupportView`, not a collider fill.
-                    ColliderDebugHidden,
-                ))
-                .id(),
-        );
+    let mut path = kurbo::BezPath::new();
+    path.move_to(local(points[0]));
+    for q in &block.quads {
+        path.quad_to(local(q[1]), local(q[2]));
     }
-    out
+    let first = points[0];
+    let last = points[points.len() - 1];
+    path.line_to(kurbo::Point::new(
+        (last.x - cx) as f64,
+        (bottom - cy) as f64,
+    ));
+    path.line_to(kurbo::Point::new(
+        (first.x - cx) as f64,
+        (bottom - cy) as f64,
+    ));
+    path.close_path();
+
+    let shape = path_to_ccw_quad_path(&path);
+    let bbox = kurbo::Rect::new(
+        (min_x - cx) as f64,
+        (cy - bottom) as f64,
+        (max_x - cx) as f64,
+        (cy - min_y) as f64,
+    );
+    let transform = Transform::from_xyz(cx, -cy, 0.0);
+    let collider = VelloCollider::new(
+        &shape,
+        None,
+        &bbox,
+        Vec2::ZERO,
+        peniko::Brush::Solid(support_line_color()),
+        0.0,
+        false,
+        None,
+        None,
+        None,
+        0,
+        transform,
+        VELLO_COLLISION_COOL_DOWN_TIME,
+    );
+    commands
+        .spawn((
+            VelloSceneBundle {
+                transform,
+                ..default()
+            },
+            collider,
+            // The ground band is physics only; its debug mark is the red line
+            // in `SupportView` (over the snowed part), not a collider fill.
+            ColliderDebugHidden,
+        ))
+        .id()
 }
 
 fn pt(p: Vec2) -> kurbo::Point {
