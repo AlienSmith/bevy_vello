@@ -104,7 +104,7 @@ pub mod terrain;
 
 pub use grid::{Bounds, Cell, Grid};
 pub use march::{march, March};
-pub use ops::{Collapse, Dig};
+pub use ops::{Applied, Collapse, Dig, GroundOp, Outcome};
 pub use support::SupportChunk;
 pub use terrain::{OutlineSample, Terrain};
 
@@ -113,6 +113,7 @@ pub use terrain::{OutlineSample, Terrain};
 pub struct Snow {
     pub(crate) grid: Grid,
     pub(crate) terrain: Terrain,
+    pub(crate) deposit_roughness: f32,
 }
 
 impl Snow {
@@ -120,7 +121,27 @@ impl Snow {
     /// cell size, so mask lookups and snow sampling are always aligned.
     pub fn new(terrain: Terrain) -> Self {
         let grid = Grid::new(terrain.bounds(), terrain.cell());
-        Self { grid, terrain }
+        Self {
+            grid,
+            terrain,
+            deposit_roughness: 0.0,
+        }
+    }
+
+    /// How irregularly a landing fills its cells — the `roughness` [`Snow::deposit_rough`]
+    /// will use for every [`ops::GroundOp::Deposit`] applied through
+    /// [`Snow::apply_ops`] (`0` is the smooth nearest-first dome).
+    ///
+    /// It lives on the layer rather than on the request because it is a property of
+    /// this snow, not of the thing that landed in it: a burst of twenty bits should
+    /// fill alike however they were spawned.
+    pub fn set_deposit_roughness(&mut self, roughness: f32) {
+        self.deposit_roughness = roughness.clamp(0.0, 1.0);
+    }
+
+    /// The layer's current fill irregularity.
+    pub fn deposit_roughness(&self) -> f32 {
+        self.deposit_roughness
     }
 
     pub fn grid(&self) -> &Grid {

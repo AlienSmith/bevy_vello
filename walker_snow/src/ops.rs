@@ -14,6 +14,11 @@
 //!
 //! Every operation returns the world box of the cells it changed, so the caller
 //! can rebuild only the visible/support chunks that overlap it.
+//!
+//! A host that wants its field to change at one moment rather than whenever a
+//! callback fired expresses the actions as [`GroundOp`]s and applies the batch with
+//! [`Snow::apply_ops`], which returns the union of those boxes and whether the
+//! support moved.
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
@@ -72,7 +77,158 @@ pub struct Collapse {
     pub removed: f32,
 }
 
+/// One request to change the field, in physics coordinates (y down).
+///
+/// A host gathers these as things happen and hands the whole set to
+/// [`Snow::apply_ops`] at one point of its fixed tick. Not for tidiness: a grid
+/// that can change from any callback is a grid whose drawn shape, whose colliders
+/// and whose contact reports each describe a different frame.
+#[derive(Clone, Copy, Debug)]
+pub enum GroundOp {
+    /// `area` px² arriving at `pos` from the `normal` side. Filled with the
+    /// layer's [`roughness`](Snow::set_deposit_roughness); `salt` makes two
+    /// landings at the same contact differ while a replay stays identical.
+    Deposit {
+        pos: Vec2,
+        normal: Vec2,
+        area: f32,
+        salt: u32,
+    },
+    /// Remove up to `volume` px² within `radius` of `center`, soft first.
+    Dig {
+        center: Vec2,
+        radius: f32,
+        volume: f32,
+    },
+    /// Repack the pressed columns around `contact` for `dt` seconds. Converts soft
+    /// to hard in place, so it changes what is seen without moving the support.
+    Compact {
+        contact: Vec2,
+        normal: Vec2,
+        width: f32,
+        dt: f32,
+    },
+}
+
+impl GroundOp {
+    /// Does this action move the support surface, and with it the colliders a foot
+    /// stands on? A landing adds compressed depth and a dig takes it away;
+    /// compaction repacks a column against the solid, which is exactly the
+    /// operation that leaves that depth invariant.
+    pub fn moves_support(&self) -> bool {
+        matches!(self, Self::Deposit { .. } | Self::Dig { .. })
+    }
+}
+
+/// What one [`GroundOp`] actually did.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Outcome {
+    /// The cells touched, `None` when the op changed nothing.
+    pub dirty: Option<Bounds>,
+    /// px² placed by a landing, or removed by a dig. A compaction reports `0.0`:
+    /// it converts in place, so its effect is measured by `dirty` alone.
+    pub amount: f32,
+}
+
+/// The result of [`Snow::apply_ops`] — what moved and where, so a host rebuilds in
+/// the same breath instead of raising a flag for someone else to notice later.
+#[derive(Clone, Debug, Default)]
+pub struct Applied {
+    /// One entry per op, in the order they were given.
+    pub outcomes: Vec<Outcome>,
+    /// Union of every cell the batch touched, settling included.
+    pub dirty: Option<Bounds>,
+    /// A landing or a dig changed cells, so the support surface moved.
+    pub support_moved: bool,
+}
+
+impl Applied {
+    /// Nothing changed.
+    pub fn is_clean(&self) -> bool {
+        self.dirty.is_none()
+    }
+}
+
 impl Snow {
+    /// Apply a batch of ground actions, in the order they arrived.
+    ///
+    /// Settling belongs to the landing rather than to the caller: soft snow above
+    /// [`SOFT_CAP_DEPTH`] should not survive the tick, and today every site that can
+    /// place snow has to remember that. Here a batch settles ONCE, at the end,
+    /// because `cap` repacks whole columns — doing it per landing would reorder the
+    /// same snow once for every bit of a burst. A dig needs no settling (it removes)
+    /// and a compaction neither (it already writes the ranks it wants).
+    ///
+    /// Nothing here decides *when* a batch runs; that is the host's fixed tick. This
+    /// is only what a set of actions does to the field, and what it therefore
+    /// dirtied.
+    pub fn apply_ops(&mut self, ops: &[GroundOp]) -> Applied {
+        let mut applied = Applied {
+            outcomes: Vec::with_capacity(ops.len()),
+            ..Default::default()
+        };
+        let mut landed = false;
+        for op in ops {
+            let out = match *op {
+                GroundOp::Deposit {
+                    pos,
+                    normal,
+                    area,
+                    salt,
+                } => {
+                    let dirty =
+                        self.deposit_rough(pos, normal, area, self.deposit_roughness, salt);
+                    landed |= dirty.is_some();
+                    Outcome {
+                        dirty,
+                        amount: if dirty.is_some() { area } else { 0.0 },
+                    }
+                }
+                GroundOp::Dig {
+                    center,
+                    radius,
+                    volume,
+                } => {
+                    let dig = self.dig(center, radius, volume);
+                    Outcome {
+                        dirty: dig.dirty,
+                        amount: dig.removed,
+                    }
+                }
+                GroundOp::Compact {
+                    contact,
+                    normal,
+                    width,
+                    dt,
+                } => Outcome {
+                    dirty: self.compact(contact, normal, width, dt),
+                    amount: 0.0,
+                },
+            };
+            applied.support_moved |= out.dirty.is_some() && op.moves_support();
+            let dirty = out.dirty;
+            applied.outcomes.push(out);
+            if let Some(bounds) = dirty {
+                applied.dirty = Some(match applied.dirty.take() {
+                    Some(prev) => prev.union(bounds),
+                    None => bounds,
+                });
+            }
+        }
+        if landed {
+            // Repacking tall soft snow into hard snow of the same compressed height
+            // moves the visible shape but not the support, so it must not raise
+            // `support_moved` on a batch of its own.
+            if let Some(bounds) = self.cap() {
+                applied.dirty = Some(match applied.dirty.take() {
+                    Some(prev) => prev.union(bounds),
+                    None => bounds,
+                });
+            }
+        }
+        applied
+    }
+
     /// Fill empty cells near `contact`, spreading along the surface, until
     /// `area` px² of soft snow has been placed.
     ///

@@ -533,3 +533,176 @@ fn show_a_rough_mound() {
         }
     }
 }
+
+/// Every cell of two fields the same.
+fn same_field(a: &Snow, b: &Snow) -> bool {
+    for ix in 0..a.grid().cols() as i32 {
+        for iy in 0..a.grid().rows() as i32 {
+            if a.get_cell(ix, iy) != b.get_cell(ix, iy) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[test]
+fn a_batch_leaves_the_same_field_as_the_same_calls() {
+    // The batch is one place to do the work, not different rules for doing it: the
+    // same landings, dig and press, capped once after the landings, must leave the
+    // identical grid. This is what lets the QA scene's scattered call sites fold
+    // into one without moving a single pixel.
+    let ops = [
+        GroundOp::Deposit {
+            pos: base(-40.0),
+            normal: Vec2::NEG_Y,
+            area: 400.0,
+            salt: 1,
+        },
+        GroundOp::Deposit {
+            pos: base(-30.0),
+            normal: Vec2::NEG_Y,
+            area: 400.0,
+            salt: 2,
+        },
+        GroundOp::Dig {
+            center: base(-35.0),
+            radius: 14.0,
+            volume: 120.0,
+        },
+        GroundOp::Compact {
+            contact: base(40.0),
+            normal: Vec2::NEG_Y,
+            width: 20.0,
+            dt: 1.0,
+        },
+    ];
+    let mut batched = flat();
+    batched.apply_ops(&ops);
+
+    let mut stepped = flat();
+    for op in ops {
+        match op {
+            GroundOp::Deposit {
+                pos,
+                normal,
+                area,
+                salt,
+            } => {
+                stepped.deposit_rough(pos, normal, area, 0.0, salt);
+            }
+            GroundOp::Dig {
+                center,
+                radius,
+                volume,
+            } => {
+                stepped.dig(center, radius, volume);
+            }
+            GroundOp::Compact {
+                contact,
+                normal,
+                width,
+                dt,
+            } => {
+                stepped.compact(contact, normal, width, dt);
+            }
+        }
+    }
+    stepped.cap();
+    assert!(
+        same_field(&batched, &stepped),
+        "batching changed the field, not just when it was written"
+    );
+}
+
+#[test]
+fn only_a_landing_or_a_dig_moves_the_support() {
+    // The rule the colliders hang on: converting soft to hard in place keeps the
+    // compressed depth, so a press redraws the snow and rebuilds nothing under the
+    // feet. A landing or a dig is the opposite.
+    let mut snow = flat();
+    let air_press = snow.apply_ops(&[GroundOp::Compact {
+        contact: base(0.0),
+        normal: Vec2::NEG_Y,
+        width: 20.0,
+        dt: 1.0,
+    }]);
+    assert!(
+        air_press.is_clean() && !air_press.support_moved,
+        "pressing bare ground is not a change"
+    );
+
+    let landed = snow.apply_ops(&[GroundOp::Deposit {
+        pos: base(0.0),
+        normal: Vec2::NEG_Y,
+        area: 400.0,
+        salt: 7,
+    }]);
+    assert!(landed.support_moved, "a landing raises the support");
+
+    let pressed = snow.apply_ops(&[GroundOp::Compact {
+        contact: base(0.0),
+        normal: Vec2::NEG_Y,
+        width: 20.0,
+        dt: 1.0,
+    }]);
+    assert!(
+        !pressed.support_moved,
+        "a press must not ask for the feet's colliders to be rebuilt"
+    );
+    assert!(!pressed.is_clean(), "and must still redraw what it converted");
+
+    let dug = snow.apply_ops(&[GroundOp::Dig {
+        center: base(0.0),
+        radius: 14.0,
+        volume: 200.0,
+    }]);
+    assert!(dug.support_moved, "a dig takes the support back down");
+}
+
+#[test]
+fn the_batch_reports_the_cells_it_touched() {
+    // Nothing reads the union yet; step 4 rebuilds one block at a time and this is
+    // the box it rebuilds inside. Two landings at opposite ends of the map must not
+    // report a box that could be a single landing's.
+    let mut both = flat();
+    let applied = both.apply_ops(&[
+        GroundOp::Deposit {
+            pos: base(-120.0),
+            normal: Vec2::NEG_Y,
+            area: 400.0,
+            salt: 3,
+        },
+        GroundOp::Deposit {
+            pos: base(120.0),
+            normal: Vec2::NEG_Y,
+            area: 400.0,
+            salt: 4,
+        },
+    ]);
+    assert_eq!(applied.outcomes.len(), 2);
+    assert!(
+        applied.outcomes.iter().all(|o| o.amount > 0.0),
+        "both landings placed snow"
+    );
+    let span = applied.dirty.expect("two landings touched cells");
+    assert!(
+        span.min.x <= -120.0 && span.max.x >= 120.0,
+        "the union must span both landings: {span:?}"
+    );
+
+    let mut one = flat();
+    let alone = one
+        .apply_ops(&[GroundOp::Deposit {
+            pos: base(-120.0),
+            normal: Vec2::NEG_Y,
+            area: 400.0,
+            salt: 3,
+        }])
+        .dirty
+        .expect("a landing touched cells");
+    assert!(
+        alone.max.x < 120.0,
+        "one landing must not report the whole map: {alone:?} vs {span:?}"
+    );
+}
