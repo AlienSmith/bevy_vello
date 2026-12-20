@@ -30,6 +30,10 @@
 //!   outline*, displaced along each sample's normal by the compressed-depth
 //!   integral. It is not a contour of snow cells and never scans the grid to
 //!   find a boundary. This is the collider feet stand on.
+//! - **Ground blocks** ([`Snow::ground_blocks`]): the same outline cut at
+//!   *fixed world columns*, so the block set and each block's quad count never
+//!   change — `(block, quad)` is a stable curve id even while snow moves the
+//!   points inside it. This is what a map spawns colliders from.
 //!
 //! Both are fitted to quadratic Beziers ([`Quad`]) so the engine can consume
 //! them directly.
@@ -96,12 +100,14 @@ pub type Quad = [Vec2; 3];
 pub mod contour;
 pub mod fit;
 pub mod grid;
+pub mod ground;
 pub mod march;
 pub mod ops;
 pub mod partial;
 pub mod support;
 pub mod terrain;
 
+pub use ground::GroundBlock;
 pub use grid::{Bounds, Cell, Grid};
 pub use march::{march, March};
 pub use ops::{Applied, Collapse, Dig, GroundOp, Outcome};
@@ -249,6 +255,17 @@ impl Snow {
     /// All support chunks, built from the exact terrain outline.
     pub fn support_chunks(&self) -> Vec<SupportChunk> {
         support::chunks(self)
+    }
+
+    /// The whole ground block set: fixed x columns over the open terrain
+    /// outline, floor samples lifted by compressed depth. See [`ground`].
+    pub fn ground_blocks(&self, block_cols: usize) -> Vec<GroundBlock> {
+        ground::blocks(self, block_cols)
+    }
+
+    /// Only the blocks whose x span intersects `rect`, with whole-map indices.
+    pub fn ground_blocks_in(&self, rect: Bounds, block_cols: usize) -> Vec<GroundBlock> {
+        ground::blocks_in(self, rect, block_cols)
     }
 }
 
