@@ -12,6 +12,7 @@ the dozen stand-alone analysis scripts) has been removed.
 | `run_throw_scene.sh` | one-command **snowball against the wall**: pitch + burst + snow layer, with `--visible` frame capture, `--rings` outline strip, and a deposit/roundness summary |
 | `run_game_scene.sh` | one-command **playable** snow scene: keyboard pick-up and throw, mouse aim, snowball inventory (`GAME_AUTO=1` replays it headless) |
 | `run_turn_penetration.sh` | one-command repro of the **feet-penetrate-the-floor** bug on hard direction changes — snow-free, single collider, with a penetration budget it exits non-zero against |
+| `run_kneel_lottery.sh` | runs the snowball scene N times and counts tickets where a foot ends up **stuck deep** below the surface (the knee-stuck failure), reporting the guard-miss tally per ticket |
 | `run_walker_qa.sh` | build + run the headless `walker_qa` scene, move the tagged CSV, call `plot_p3.py`, print a standing summary |
 | `plot_p3.py` | hip (`P3`) and both feet (`PLLL`/`PRLL`) x/y over time, with gait-phase shading |
 | `CSV_USAGE.md` | column reference, frame conventions, and Python examples (jump apex, airborne runs) |
@@ -405,6 +406,46 @@ the floor, and it is not latency: nothing recovers it within the run.
 
 The runner prints the guard's armed count when `GUARD_LOG=1` is set, so a suspiciously clean
 number can be checked rather than trusted.
+
+### The knee-stuck failure, and counting guard misses
+
+`run_kneel_lottery.sh` draws N tickets of the snowball scene and reports, per ticket, the
+deepest foot against the surface line, the longest run of ticks spent deeper than
+`DEPTH_FAIL` (default 20 px) — that sustained run is what "stuck on the knee" means — the hip
+maximum, and the tally of **guard misses**.
+
+A guard miss is the state the failure comes from: a guarded foot whose motion ray crossed a
+surface while the guard was enabled, and which armed nothing that frame. The engine exempts a
+guarded joint from the soft-collision transmission *only while a plane is armed for it*, so an
+unarmed frame is no ground response at all, and the depth the foot reaches in it is bounded by
+nothing. `bevy_vello` logs the first three misses and every thirtieth (`joint guard miss #N:
+<reason> at <depth> px`), so a chronic case is visible in any run's log, not only under
+`GUARD_LOG=1`.
+
+Known numbers (throw scene, seeds 1..6, `WIN_HIDDEN=1`):
+
+| | deepest foot | hip max | guard misses | kneels |
+| --- | --- | --- | --- | --- |
+| unarmed frame falls back to soft collision | 0.6–1.6 px **above** y=312 | 232–234 | 2–3 | 0/6 |
+| unarmed frame gets no ground response | +3.6 to +4.3 px | 238–249 | 30 | 0/6 |
+
+Both arms are clean at 20 px, so this scene is **not** a reproduction of the knee-stuck failure —
+what it shows is the mechanism one notch short of it: without the fallback the foot sits below the
+surface and misses acquisition ten times as often, and the limbo state feeds itself (unarmed →
+sinks → deeper than the pin band → the guard refuses by design → still unarmed). Every miss logged
+here was `plane-reject` at 0.1–2.1 px; no `far-from-plane`, which is the deep signature.
+
+Two caveats about the harness, so a green run is not over-read:
+
+- The knee-stuck failure *did* reproduce earlier, in unfixed builds, at roughly 2 tickets in 6.
+  What made it vary was that splash/burst particles advanced on the **render** clock, so which
+  tick the whole-map support rebuild landed on differed run to run. `update_particle_instances`'
+  companion `update_system` now runs in `FixedUpdate` on `Time<Fixed>`, which removes that
+  variation — and with it, this particular repro. A pacing-dependent bug needs a *constructed*
+  trigger (deposit under a loaded stance foot) rather than more tickets.
+- `PARTICLE_SEED` seeds the splash stream only; the burst's fracture and landing salt are already
+  deterministic, so tickets 1..6 currently differ in nothing measurable. Vary `BURST_SNOW_SPLAT`,
+  `BALL_TARGET` or `SNOW_LAYER` per ticket for real spread until the seed reaches the burst.
 
 ### Snow layer in the QA scene (`SNOW=1`)
 
