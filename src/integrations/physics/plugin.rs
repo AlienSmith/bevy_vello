@@ -7,7 +7,9 @@ use bevy::{
 
 use crate::{
     collision::{
-        joint_guard::{arm_particle_guards, emit_particle_guard_rays, JointGuardState},
+        joint_guard::{
+            arm_particle_guards, emit_particle_guard_rays, GroundRegistry, JointGuardState,
+        },
         raytrace::{collect_raytrace_commands, run_gpu_raytrace, RayTraceCommandQueue},
         systems::redistribute_raytrace_results,
         CollisionEventBatch, CollisionSystems, RayTraceBatch, VelloRayTraceCommand,
@@ -36,6 +38,7 @@ impl Plugin for VelloCollisionResponsePlugin {
             .insert_resource(RayTraceBatch::default())
             .insert_resource(RayTraceCommandQueue::default())
             .insert_resource(JointGuardState::default())
+            .insert_resource(GroundRegistry::default())
             .add_event::<ColliderExternalImpulseEvent>()
             .add_event::<CharacterPivotForceEvent>()
             .add_event::<CharacterPivotVelocityEvent>()

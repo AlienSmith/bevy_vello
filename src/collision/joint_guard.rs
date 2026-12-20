@@ -23,19 +23,25 @@
 //!
 //! There is no hold cycle or latch lifecycle: every frame is independent. The
 //! outside anchor is consumed by the very next emission (`emit_particle_guard_rays`
-//! runs later in the same fixed tick) and is cleared there; it is not carried into
-//! later frames. If the particle ends up outside the collider the next `prev` is
-//! already an outside origin; if it is still inside, the next frame's outside ray
-//! finds a new collision point and that hit creates a fresh anchor instead.
+//! runs later in the same fixed tick). For a RAW anchor (unregistered surface) it
+//! is cleared there and not carried into later frames. For a registered ground
+//! block the anchor is stored as a curve reference — `(block, quad, t)` through
+//! [`GroundRegistry`], the id space `walker_snow::ground` makes stable for the life
+//! of the map — and is re-resolved against the block's CURRENT shape at every
+//! emission: a collider rebuild under a loaded foot moves the anchor exactly as the
+//! ground moves, instead of leaving a stale world point inside the slab below the
+//! band. If the block has no live collider, the last resolved point is used for
+//! that one frame and the anchor is dropped, so acquisition starts fresh.
 //!
 //! The guard supersedes the contact-report-driven soft collision for a guarded
 //! joint (engine-side skip). Everything is gated behind `JOINT_GUARD=1` — default
 //! off, existing behavior bit-identical.
 
 use bevy::prelude::*;
-use vello::kurbo::{Affine, BezPath, CubicBez, PathEl, Point, QuadBez};
+use vello::kurbo::{BezPath, Point, QuadBez};
 
 use crate::collision::{
+    curve::{bevy_affine_of, quad_frame, quad_nearest_t, quads_of},
     RayTraceBatch, RayTraceKind, VelloRayTraceCommand, VELLO_COLLISION_WORLD_RATIO,
 };
 use crate::integrations::physics::{
@@ -173,6 +179,8 @@ fn flip(v: Vec2) -> Vec2 {
 pub fn emit_particle_guard_rays(
     particles: Query<(Entity, &VelloParticle)>,
     roots: Query<&VelloCharacterPhysicsRoot>,
+    colliders: Query<&VelloCollider>,
+    registry: Res<GroundRegistry>,
     mut guard_state: ResMut<JointGuardState>,
     mut commands: EventWriter<VelloRayTraceCommand>,
 ) {
@@ -189,9 +197,10 @@ pub fn emit_particle_guard_rays(
         let prev = entry.prev.unwrap_or(cur);
         if vp.guard_disabled {
             // Runtime override: behave as unguarded, keep position history for
-            // re-enable, drop the outside anchor so acquisition starts fresh.
+            // re-enable, drop both anchors so acquisition starts fresh.
             entry.prev = Some(cur);
             entry.outside = None;
+            entry.anchor = None;
             continue;
         }
         // Skip the character's own colliders on the ray (same-group rule):
@@ -217,10 +226,24 @@ pub fn emit_particle_guard_rays(
                 });
             };
         emit_segment(&mut commands, prev, RayTraceKind::JointGuardMotion);
-        // One-frame anchor: set by this tick's arm pass (from the previous
-        // tick's rays) and consumed here. Clearing it prevents a stale anchor
-        // from surviving after the foot leaves the surface.
-        if let Some(outside) = entry.outside.take() {
+        // Outside origin, preferring the curve-referenced ground anchor: it is
+        // re-resolved HERE, against the block's current collider, so a rebuild
+        // in this tick's apply point is already reflected and the anchor cannot
+        // be the stale world point that used to sit inside the slab under the
+        // band. A raw anchor (unregistered surface) is still consumed one-frame
+        // as before; a block that resolves to nothing falls back to its `last`
+        // for this frame only, dropping the anchor so acquisition starts fresh.
+        let outside = match entry.anchor.take() {
+            Some(a) => match anchor_outside(&registry, &colliders, a) {
+                Some(p) => {
+                    entry.anchor = Some(AnchorRef { last: p, ..a });
+                    Some(p)
+                }
+                None => Some(a.last),
+            },
+            None => entry.outside.take(),
+        };
+        if let Some(outside) = outside {
             emit_segment(&mut commands, outside, RayTraceKind::JointGuardOutside);
         }
         entry.prev = Some(cur);
@@ -232,10 +255,93 @@ pub fn emit_particle_guard_rays(
 pub struct GuardState {
     /// Position at the last ray emission (post-physics).
     pub prev: Option<Vec2>,
-    /// One-frame outside-of-collider anchor: the last resolved collision point
-    /// offset along its outward normal. Set by [`arm_particle_guards`] and
-    /// consumed (cleared) by the next [`emit_particle_guard_rays`].
+    /// One-frame outside-of-collider anchor for surfaces with no curve identity
+    /// (platforms, the ball, anything not in [`GroundRegistry`]): the last
+    /// resolved collision point offset along its outward normal. Set by
+    /// [`arm_particle_guards`] and consumed (cleared) by the next
+    /// [`emit_particle_guard_rays`].
     pub outside: Option<Vec2>,
+    /// The ground anchor as a CURVE reference instead of a point (registered
+    /// ground blocks only). Re-resolved every emission against the block's
+    /// current shape, so a collider rebuild under a loaded foot cannot leave
+    /// the anchor sitting in the ground under the band it came from — a raw
+    /// point just outside one band is comfortably inside the slab below it.
+    pub anchor: Option<AnchorRef>,
+}
+
+/// An outside anchor stored as `(block, quad, t)` into the ground id space
+/// created by `walker_snow::ground`: fixed-x columns whose sample and quad
+/// counts never change for the life of the map, so the same reference resolves
+/// against whatever the block's surface currently is. [`GroundRegistry`] maps
+/// the block id to the collider entity that currently implements it.
+#[derive(Clone, Copy, Debug)]
+pub struct AnchorRef {
+    /// Ground block index (registry key).
+    pub block: usize,
+    /// Quad ordinal into `curve::quads_of` of the block's collider path.
+    pub seq: usize,
+    /// Curve parameter of the resolved hit.
+    pub t: f64,
+    /// Outward-offset distance applied on every re-resolution, px.
+    pub standoff: f32,
+    /// Last resolved outside point (bevy space). Used for exactly one frame if
+    /// the block has no live collider at re-resolution time; the anchor is
+    /// dropped then and acquisition starts fresh.
+    pub last: Vec2,
+}
+
+/// Re-resolve a curve anchor to an outside emission point (bevy world space):
+/// `(block, quad, t)` on the block's CURRENT collider, offset along the outward
+/// normal by the stored standoff. `None` when the block has no live entity, the
+/// path no longer has that quad, or the quad is degenerate at `t`.
+fn anchor_outside(
+    registry: &GroundRegistry,
+    colliders: &Query<&VelloCollider>,
+    anchor: AnchorRef,
+) -> Option<Vec2> {
+    let entity = *registry.block_entities.get(&anchor.block)?;
+    let collider = colliders.get(entity).ok()?;
+    let affine = bevy_affine_of(collider);
+    let frames = quads_of(&collider.shape);
+    let (point, normal) = quad_frame(&affine, &frames, anchor.seq, anchor.t)?;
+    Some(point + normal * anchor.standoff)
+}
+
+/// The map-side table of which collider entity currently implements each
+/// ground-block id. It lives in the engine so the guard can resolve anchors
+/// without depending on the game; the host (walker_qa) fills it as it spawns
+/// and rebuilds block bands. A rebuilt block KEEPS its index — that is the
+/// whole point of the id space — so the map entry is overwritten, and anchors
+/// written before the rebuild resolve through it to the new geometry.
+#[derive(Resource, Default)]
+pub struct GroundRegistry {
+    block_entities: std::collections::HashMap<usize, Entity>,
+    entity_blocks: std::collections::HashMap<Entity, usize>,
+}
+
+impl GroundRegistry {
+    /// Point block `block` at `entity`, replacing any previous mapping.
+    pub fn set(&mut self, block: usize, entity: Entity) {
+        if let Some(prev) = self.block_entities.insert(block, entity) {
+            self.entity_blocks.remove(&prev);
+        }
+        self.entity_blocks.insert(entity, block);
+    }
+
+    /// Forget a block (its collider was despawned).
+    pub fn remove(&mut self, block: usize) {
+        if let Some(prev) = self.block_entities.remove(&block) {
+            self.entity_blocks.remove(&prev);
+        }
+    }
+
+    pub fn entity_of(&self, block: usize) -> Option<Entity> {
+        self.block_entities.get(&block).copied()
+    }
+
+    pub fn block_of(&self, entity: Entity) -> Option<usize> {
+        self.entity_blocks.get(&entity).copied()
+    }
 }
 
 /// Tracking state keyed by guarded particle entity, persisting across frames.
@@ -264,6 +370,7 @@ pub struct JointGuardState {
 /// never carried across frames.
 pub fn arm_particle_guards(
     batch: Res<RayTraceBatch>,
+    registry: Res<GroundRegistry>,
     mut guard_state: ResMut<JointGuardState>,
     mut particles: Query<&mut VelloParticle>,
     colliders: Query<&VelloCollider>,
@@ -284,6 +391,11 @@ pub fn arm_particle_guards(
     struct HitPlane {
         point: Vec2,
         normal: Vec2,
+        /// Curve reference for the anchor: quad ordinal (into `quads_of` of the
+        /// hit collider's shape), parameter, and the hit collider entity.
+        seq: usize,
+        t: f64,
+        surface: Entity,
     }
 
     // Per guarded particle: (outside-ray hit, motion-ray hit). BTreeMap keeps
@@ -357,25 +469,23 @@ pub fn arm_particle_guards(
         } else {
             Vec2::NEG_Y
         };
-        let Some((point_bevy, normal_bevy)) = resolve_hit_plane(collider, &entry.result, approach)
+        let Some((point_bevy, normal_bevy, seq, t)) =
+            resolve_hit_plane(collider, &entry.result, approach)
         else {
             reject("plane-reject", hit_len, entry.command.max_distance);
             continue; // back-face and unmappable hits stand down
         };
         let slot = chosen.entry(src).or_insert((None, None));
+        let hit = HitPlane {
+            point: point_bevy,
+            normal: normal_bevy,
+            seq,
+            t,
+            surface: hit_entity,
+        };
         match kind {
-            RayTraceKind::JointGuardOutside => {
-                slot.0 = Some(HitPlane {
-                    point: point_bevy,
-                    normal: normal_bevy,
-                })
-            }
-            RayTraceKind::JointGuardMotion => {
-                slot.1 = Some(HitPlane {
-                    point: point_bevy,
-                    normal: normal_bevy,
-                })
-            }
+            RayTraceKind::JointGuardOutside => slot.0 = Some(hit),
+            RayTraceKind::JointGuardMotion => slot.1 = Some(hit),
             RayTraceKind::Generic => unreachable!(),
         }
         if rejects {
@@ -474,12 +584,32 @@ pub fn arm_particle_guards(
         );
         vp.guard_armed = true;
         armed += 1;
-        // One-frame outside anchor for the next emission's outside→current ray.
-        // The collision point (plus the standoff) is already outside the
-        // surface; back off a little more so a ray from it does not start on
-        // the curve. emit_particle_guard_rays consumes (clears) it.
-        guard_state.entries.entry(entity).or_default().outside =
-            Some(anchor.point + anchor.normal * (guard_standoff() + ORIGIN_BACKOFF));
+        // Outside anchor for the next emission's outside→current ray. The
+        // collision point (plus the standoff) is already outside the surface;
+        // back off a little more so a ray from it does not start on the curve.
+        // For a registered ground block the anchor is stored as a CURVE
+        // reference — (block, quad, t) — so the emission re-resolves it against
+        // the block's current shape instead of carrying a raw point across a
+        // rebuild. Unregistered surfaces keep the raw one-frame point.
+        let standoff = guard_standoff() + ORIGIN_BACKOFF;
+        let raw = anchor.point + anchor.normal * standoff;
+        let entry = guard_state.entries.entry(entity).or_default();
+        match registry.block_of(anchor.surface) {
+            Some(block) => {
+                entry.anchor = Some(AnchorRef {
+                    block,
+                    seq: anchor.seq,
+                    t: anchor.t,
+                    standoff,
+                    last: raw,
+                });
+                entry.outside = None;
+            }
+            None => {
+                entry.anchor = None;
+                entry.outside = Some(raw);
+            }
+        }
     }
 
     // --- miss accounting ---
@@ -521,22 +651,22 @@ pub fn arm_particle_guards(
     }
 }
 
-/// Resolve (hit point, outward normal) in bevy world space from a GPU raytrace
-/// result.
+/// Resolve (hit point, outward normal, quad ordinal, parameter) in bevy world
+/// space from a GPU raytrace result.
 ///
-/// Collider paths are ordered CCW in the y-down collider frame (enforced by
-/// `path_to_ccw_quad_path` / the terrain packer). In y-down coordinates the
-/// outside is the LEFT side of the traversal: for a tangent `(tx, ty)`, the
-/// outward normal is `(ty, -tx)`. No approach-direction flip is needed.
+/// The point and normal come from the shared curve module ([`crate::collision::
+/// curve`]) — the SAME evaluation a stored anchor re-resolves through, so the
+/// frame recorded here and the frame emitted next tick cannot disagree.
 ///
-/// `cubic_index` counts encoded cubics: every `LineTo`/`QuadTo`/`CurveTo` path
-/// element becomes one cubic in path order (`QuadBez::raise_to_cubic` mirrors
-/// `kurbo`'s de Casteljau for quads; straight cubics mirror lines).
+/// `cubic_index` counts encoded cubics, but is UNRELIABLE (it has returned an
+/// index beyond the shape's segment count for a hit whose POINT is dead-on the
+/// surface), so it is ignored: the segment is located by nearest point on the
+/// enumerated quads, and the anchor stores THAT index.
 fn resolve_hit_plane(
     collider: &VelloCollider,
     result: &vello::RayTraceResult,
     approach: Vec2,
-) -> Option<(Vec2, Vec2)> {
+) -> Option<(Vec2, Vec2, usize, f64)> {
     let reject = |why: &str| {
         if guard_log() {
             eprintln!(
@@ -550,29 +680,14 @@ fn resolve_hit_plane(
     let scaling = 1.0 / VELLO_COLLISION_WORLD_RATIO;
     let hit = Vec2::new(result.point_x * scaling, -result.point_y * scaling);
 
-    // Shape-local (y-down) -> bevy world (y-up): flip local y into the bevy
-    // transform's basis, then translate.
-    let m = collider
-        .soft_body_global_transform
-        .compute_matrix()
-        .to_cols_array();
-    let bevy_affine = Affine::new([
-        m[0] as f64,
-        m[1] as f64,
-        -m[4] as f64,
-        -m[5] as f64,
-        m[12] as f64,
-        m[13] as f64,
-    ]);
-    let coeffs = bevy_affine.as_coeffs();
-    // Colliders are pure QUAD Bézier paths (our convention). The GPU's
-    // `cubic_index` is UNRELIABLE — it has returned an index beyond the shape's
-    // segment count for a hit whose POINT is dead-on the surface (and the same
-    // floor edge reports 0 while walking). So do NOT trust it: locate the
-    // segment nearest to the (correct) hit point and take the normal there.
+    // Shape-local (y-down) -> bevy world (y-up): shared with anchor re-resolution.
+    let bevy_affine = bevy_affine_of(collider);
+    // Colliders are pure QUAD Bézier paths (our convention). Locate the segment
+    // nearest to the (correct) hit point; the normal comes from that segment.
+    let quads = quads_of(&collider.shape);
     let hp = Point::new(hit.x as f64, hit.y as f64);
-    let mut best: Option<(f64, QuadBez, f64)> = None;
-    for local_q in quads_of(&collider.shape) {
+    let mut best: Option<(f64, usize, f64)> = None;
+    for (seq, local_q) in quads.iter().enumerate() {
         let q = QuadBez::new(
             bevy_affine * local_q.p0,
             bevy_affine * local_q.p1,
@@ -582,134 +697,24 @@ fn resolve_hit_plane(
         let bx = q.p0.x + (2.0 * (q.p1.x - q.p0.x) + (q.p0.x - 2.0 * q.p1.x + q.p2.x) * t) * t;
         let by = q.p0.y + (2.0 * (q.p1.y - q.p0.y) + (q.p0.y - 2.0 * q.p1.y + q.p2.y) * t) * t;
         let d = (bx - hp.x).hypot(by - hp.y);
-        if best.as_ref().is_none_or(|(bd, _, _)| d < *bd) {
-            best = Some((d, local_q, t));
+        if best.is_none_or(|(bd, _, _)| d < bd) {
+            best = Some((d, seq, t));
         }
     }
-    let Some((_d, local_q, t)) = best else {
+    let Some((_d, seq, t)) = best else {
         reject("no-segment");
         return None;
     };
-
-    // Local tangent at the nearest parameter (y-down path frame).
-    let u = local_q.p1 - local_q.p0;
-    let w = local_q.p2 - local_q.p1;
-    let tx = 2.0 * (1.0 - t) * u.x + 2.0 * t * w.x;
-    let ty = 2.0 * (1.0 - t) * u.y + 2.0 * t * w.y;
-    let len = (tx * tx + ty * ty).sqrt();
-    if len <= 1e-12 {
+    let Some((_point_on_curve, normal)) = quad_frame(&bevy_affine, &quads, seq, t) else {
         reject("degenerate");
         return None; // degenerate cusp: no meaningful tangent this tick
-    }
-    // Y-down CCW path: outside is left of traversal, (tx, ty) -> (ty, -tx).
-    let nx_local = ty / len;
-    let ny_local = -tx / len;
-    // Rotate the local normal into bevy world with the path affine's linear
-    // part (coeffs [a, b, c, d, e, f]).
-    let nx = coeffs[0] * nx_local + coeffs[2] * ny_local;
-    let ny = coeffs[1] * nx_local + coeffs[3] * ny_local;
-    let nlen = (nx * nx + ny * ny).sqrt();
-    if nlen <= 1e-12 {
-        reject("degenerate-normal");
-        return None;
-    }
-    let normal = Vec2::new((nx / nlen) as f32, (ny / nlen) as f32);
+    };
     let facing = normal.dot(approach);
     if facing >= 0.0 {
         reject("back-face");
         return None; // ray hit the back/underside of the collider
     }
-    Some((hit, normal))
-}
-
-/// Every segment of the collider path as a quad Bézier (collider convention:
-/// quads; `LineTo` → degenerate quad, `CurveTo` → subdivided quads). Used to
-/// locate the hit surface by nearest-distance rather than the unreliable GPU
-/// `cubic_index`.
-fn quads_of(path: &BezPath) -> Vec<QuadBez> {
-    let mut out = Vec::new();
-    let mut current = Point::ORIGIN;
-    let mut start = Point::ORIGIN;
-    for el in path.elements() {
-        match *el {
-            PathEl::MoveTo(p) => {
-                current = p;
-                start = p;
-            }
-            PathEl::LineTo(p) => {
-                out.push(QuadBez::new(current, current.lerp(p, 0.5), p));
-                current = p;
-            }
-            PathEl::QuadTo(c, p) => {
-                out.push(QuadBez::new(current, c, p));
-                current = p;
-            }
-            PathEl::CurveTo(c1, c2, p) => {
-                for (_, _, quad) in CubicBez::new(current, c1, c2, p).to_quads(0.1) {
-                    out.push(quad);
-                }
-                current = p;
-            }
-            PathEl::ClosePath => current = start,
-        }
-    }
-    out
-}
-
-/// Nearest parameter `t ∈ [0,1]` of `p` on quad `q`: solve D'(t) = 0, the
-/// cubic in `t` from |B(t) − p|², by refining a uniform seed grid with Newton.
-/// Direct (no curve-crate nearest-point solver); exact for the on-curve hits
-/// the raytrace returns.
-fn quad_nearest_t(q: QuadBez, p: Point) -> f64 {
-    // B(t) = P0 + 2u t + v t², u = P1−P0, v = P0 − 2P1 + P2
-    let a = q.p0 - p;
-    let u = q.p1 - q.p0;
-    let v = q.p0.to_vec2() - q.p1.to_vec2() * 2.0 + q.p2.to_vec2();
-    // D'(t)/2 = a·u + (a·v + 2u·u)t + 3(u·v)t² + (v·v)t³
-    let c0 = a.x * u.x + a.y * u.y;
-    let c1 = a.x * v.x + a.y * v.y + 2.0 * (u.x * u.x + u.y * u.y);
-    let c2 = 3.0 * (u.x * v.x + u.y * v.y);
-    let c3 = v.x * v.x + v.y * v.y;
-    let f = |t: f64| ((c3 * t + c2) * t + c1) * t + c0;
-    let fp = |t: f64| (3.0 * c3 * t + 2.0 * c2) * t + c1;
-    let eval = |t: f64| {
-        let bx = q.p0.x + (2.0 * u.x + v.x * t) * t;
-        let by = q.p0.y + (2.0 * u.y + v.y * t) * t;
-        let dx = bx - p.x;
-        let dy = by - p.y;
-        dx * dx + dy * dy
-    };
-    let mut best_t = 0.0f64;
-    let mut best_d = f64::MAX;
-    for k in 0..20 {
-        let mut t = k as f64 / 19.0;
-        for _ in 0..8 {
-            let d = fp(t);
-            if d.abs() < 1e-12 {
-                break;
-            }
-            let nt = t - f(t) / d;
-            if !nt.is_finite() {
-                break;
-            }
-            t = nt;
-        }
-        // Endpoints are candidates too (the closest point can sit at a corner).
-        let t = if k == 0 || k == 19 {
-            t.clamp(0.0, 1.0)
-        } else {
-            t
-        };
-        if !(0.0..=1.0).contains(&t) {
-            continue;
-        }
-        let d = eval(t);
-        if d < best_d {
-            best_d = d;
-            best_t = t;
-        }
-    }
-    best_t
+    Some((hit, normal, seq, t))
 }
 
 #[cfg(test)]
@@ -771,7 +776,7 @@ mod tests {
         let collider = test_collider();
         let hit_bevy = Vec2::new(10.0, 0.0); // on the top edge (cubic 0)
         let result = result_at_bevy(hit_bevy, 0);
-        let (point, normal) =
+        let (point, normal, seq, t) =
             resolve_hit_plane(&collider, &result, Vec2::NEG_Y).expect("non-grazing hit");
         assert!(
             (point - hit_bevy).length() < 1e-3,
@@ -781,6 +786,8 @@ mod tests {
             normal.dot(Vec2::Y) > 0.99,
             "normal points up, against the descent: {normal}"
         );
+        assert_eq!(seq, 0, "the top edge is the first quad of the loop");
+        assert!((0.0..=1.0).contains(&t), "parameter in range: {t}");
     }
 
     #[test]
@@ -818,7 +825,7 @@ mod tests {
         );
         let hit_bevy = Vec2::new(10.0, -300.0);
         let result = result_at_bevy(hit_bevy, 0);
-        let (point, normal) =
+        let (point, normal, _seq, _t) =
             resolve_hit_plane(&collider, &result, Vec2::NEG_Y).expect("top-face hit");
         assert!(
             (point - hit_bevy).length() < 1e-3,
@@ -853,40 +860,45 @@ mod tests {
         let collider = test_collider();
         let result = result_at_bevy(Vec2::new(10.0, 0.0), 0);
         let approach = Vec2::new(1.0, -0.1).normalize();
-        let (point, normal) = resolve_hit_plane(&collider, &result, approach)
+        let (point, normal, _seq, _t) = resolve_hit_plane(&collider, &result, approach)
             .expect("shallow outside-to-surface crossing must resolve");
         assert!((point - Vec2::new(10.0, 0.0)).length() < 1e-3);
         assert!(normal.dot(Vec2::Y) > 0.99, "normal stays up: {normal}");
     }
 
     #[test]
-    fn quads_of_enumerates_lines_and_quads_in_path_order() {
-        let mut p = BezPath::new();
-        p.move_to(Point::new(0.0, 0.0));
-        p.line_to(Point::new(10.0, 0.0)); // segment 0
-        p.quad_to(Point::new(15.0, 5.0), Point::new(10.0, 10.0)); // segment 1
-        let segs = quads_of(&p);
-        assert_eq!(segs.len(), 2, "line + quad = 2 segments");
-        assert!(
-            (segs[0].p2.x - 10.0).abs() < 1e-9 && segs[0].p2.y.abs() < 1e-9,
-            "line -> degenerate quad lands on the end"
-        );
-        assert!(
-            (segs[1].p2.x - 10.0).abs() < 1e-9 && (segs[1].p2.y - 10.0).abs() < 1e-9,
-            "quad endpoint matches"
-        );
+    fn resolve_hit_plane_records_a_curve_frame_that_reevaluates_to_the_hit() {
+        // The frame a guard would STORE for this hit must re-resolve, through
+        // the shared curve module, to the same point and normal — that is what
+        // makes an anchor survive a collider rebuild.
+        let collider = test_collider();
+        let hit_bevy = Vec2::new(10.0, 0.0);
+        let result = result_at_bevy(hit_bevy, 0);
+        let (point, normal, seq, t) =
+            resolve_hit_plane(&collider, &result, Vec2::NEG_Y).expect("hit");
+        let affine = bevy_affine_of(&collider);
+        let quads = quads_of(&collider.shape);
+        let (rp, rn) = quad_frame(&affine, &quads, seq, t).expect("stored frame resolves");
+        assert!((rp - point).length() < 0.1, "{rp} vs {point}");
+        assert!(rn.dot(normal) > 0.999, "{rn} vs {normal}");
     }
 
     #[test]
-    fn quad_nearest_t_is_exact_for_on_curve_point() {
-        // A straight quad along x: the nearest t to a point on the segment
-        // equals the fractional position.
-        let q = QuadBez::new(
-            Point::new(0.0, 0.0),
-            Point::new(5.0, 0.0),
-            Point::new(10.0, 0.0),
-        );
-        let t = quad_nearest_t(q, Point::new(7.0, 0.0));
-        assert!((t - 0.7).abs() < 1e-3, "fractional position: {t}");
+    fn ground_registry_maps_both_ways_and_replaces_cleanly() {
+        let mut reg = GroundRegistry::default();
+        let a = Entity::from_raw(7);
+        let b = Entity::from_raw(8);
+        reg.set(3, a);
+        reg.set(4, Entity::from_raw(11));
+        assert_eq!(reg.block_of(a), Some(3));
+        assert_eq!(reg.entity_of(3), Some(a));
+        // A rebuild: the same block id now points at a fresher entity.
+        reg.set(3, b);
+        assert_eq!(reg.entity_of(3), Some(b));
+        assert_eq!(reg.block_of(a), None, "the stale entity is unmapped");
+        assert_eq!(reg.block_of(b), Some(3));
+        reg.remove(3);
+        assert_eq!(reg.block_of(b), None);
+        assert_eq!(reg.entity_of(4), Some(Entity::from_raw(11)), "others untouched");
     }
 }

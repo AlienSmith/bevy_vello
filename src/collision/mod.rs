@@ -15,6 +15,7 @@ use vello::{
 
 mod broad_phase;
 mod extract;
+pub mod curve;
 pub mod joint_guard;
 mod plugin;
 pub mod raytrace;
