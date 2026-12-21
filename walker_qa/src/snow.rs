@@ -123,6 +123,16 @@ const FOOT_WIDTH: f32 = 20.0;
 /// tilted per landing; `SNOW_ROUGH=0` gets the old smooth mound back. See
 /// [`Snow::deposit_rough`].
 const DEPOSIT_ROUGH: f32 = 0.5;
+/// Deposited area admitted per fixed tick, px² (`DEPOSIT_BUDGET`; `0` = unlimited).
+///
+/// The support surface a foot stands on is `terrain + compressed depth`, and a deposit
+/// raises it. The guard's recovery (port a swallowed seed back out, `GUARD_PORT_REACH`)
+/// only works if the surface moves a little per tick, so the rate is bounded here, at the
+/// one place that applies ground ops: whatever the requesters ask for lands as fast as
+/// this allows and the rest waits in a backlog. 200 px² is the worst case of one 10 px
+/// column taking all of it: 20 px of soft snow, which is 2 px of support (soft counts
+/// 1/10). Spread over several columns it is less.
+const DEFAULT_DEPOSIT_BUDGET: f32 = 200.0;
 /// Radius of the brush a hand digs with, px. `SNOW_DIG_RADIUS` overrides it.
 const DIG_RADIUS: f32 = 16.0;
 /// Visible area a hand scoop removes, px². Smaller than the whole disk
@@ -264,6 +274,12 @@ pub struct SnowLayer {
     /// points through — and only blocks overlapping the applied batch's dirty box
     /// are respawned at all.
     blocks: HashMap<usize, Entity>,
+    /// Each block's support surface as last built, by block index — what the next
+    /// rebuild is measured against. `rise` below is the instrument for the deposit
+    /// budget: how far the surface under a foot actually moved in one rebuild.
+    surfaces: HashMap<usize, Vec<Vec2>>,
+    /// Largest single-rebuild upward move of any support sample so far, px.
+    max_rise: f32,
 }
 
 impl SnowLayer {
@@ -437,6 +453,8 @@ pub fn setup_snow(mut commands: Commands, map: Res<crate::maps::Map>) {
             1
         },
         blocks: HashMap::new(),
+        surfaces: HashMap::new(),
+        max_rise: 0.0,
     });
     commands.spawn((
         VelloSceneBundle {
@@ -627,11 +645,74 @@ fn apply_ground_changes(
     mut support: Query<&mut VelloScene, (With<SupportView>, Without<SnowView>)>,
     time: Res<Time<Fixed>>,
     mut reported_press: Local<bool>,
+    // Deposits asked for but not yet admitted (see `DEFAULT_DEPOSIT_BUDGET`).
+    mut backlog: Local<Vec<(GroundSource, GroundOp)>>,
+    mut backlog_logged: Local<bool>,
 ) {
     let (Some(mut layer), Some(queue)) = (layer.as_mut(), queue) else {
         return;
     };
-    let batch = queue.take();
+    let budget = crate::env::env_f32("DEPOSIT_BUDGET").unwrap_or(DEFAULT_DEPOSIT_BUDGET);
+    let mut batch: Vec<(GroundSource, GroundOp)> = Vec::new();
+    for (from, op) in queue.take() {
+        match op {
+            // A deposit is a request for area; it waits its turn.
+            GroundOp::Deposit { .. } if budget > 0.0 => backlog.push((from, op)),
+            _ => batch.push((from, op)),
+        }
+    }
+    // Admit the backlog oldest-first until this tick's area is spent; a deposit that
+    // does not fit lands in part and keeps the rest for the next tick.
+    let mut room = budget;
+    let mut kept: Vec<(GroundSource, GroundOp)> = Vec::new();
+    for (from, op) in backlog.drain(..) {
+        let GroundOp::Deposit {
+            pos,
+            normal,
+            area,
+            salt,
+        } = op
+        else {
+            continue;
+        };
+        if room <= 1e-3 {
+            kept.push((from, op));
+        } else if area <= room {
+            room -= area;
+            batch.push((from, op));
+        } else {
+            batch.push((
+                from,
+                GroundOp::Deposit {
+                    pos,
+                    normal,
+                    area: room,
+                    salt,
+                },
+            ));
+            kept.push((
+                from,
+                GroundOp::Deposit {
+                    pos,
+                    normal,
+                    area: area - room,
+                    salt,
+                },
+            ));
+            room = 0.0;
+        }
+    }
+    *backlog = kept;
+    if !backlog.is_empty() && !*backlog_logged {
+        *backlog_logged = true;
+        info!(
+            "snow: deposit backlog building (budget {budget:.0} px²/tick): {} op(s) waiting",
+            backlog.len()
+        );
+    } else if backlog.is_empty() && *backlog_logged {
+        *backlog_logged = false;
+        info!("snow: deposit backlog drained");
+    }
     let mut applied = walker_snow::Applied::default();
     if !batch.is_empty() {
         let ops: Vec<GroundOp> = batch.iter().map(|(_, op)| *op).collect();
@@ -809,7 +890,18 @@ fn rebuild_view(
             Vec2::new(b.max.x + snow.cell(), b.max.y),
         ),
     };
+    let mut rise = 0.0f32;
     for block in snow.ground_blocks_in(rect, GROUND_BLOCK_COLS) {
+        // Upward move of this block's surface since the last build (physics y is down,
+        // so a smaller y is higher).
+        if let Some(old) = layer.surfaces.get(&block.index) {
+            if old.len() == block.points.len() {
+                for (o, n) in old.iter().zip(&block.points) {
+                    rise = rise.max(o.y - n.y);
+                }
+            }
+        }
+        layer.surfaces.insert(block.index, block.points.clone());
         // A block keeps its entity across a rebuild: the collider is REPLACED in place,
         // not despawned and respawned (`GROUND_RESPAWN=1` restores the old behaviour for
         // A/B). The engine sees a changed collider on a live entity, so contacts, the
@@ -830,6 +922,10 @@ fn rebuild_view(
         // The index is the id; the entity is who currently answers to it.
         layer.blocks.insert(block.index, entity);
         registry.set(block.index, entity);
+    }
+    if rise > layer.max_rise + 0.05 {
+        layer.max_rise = rise;
+        info!("snow: support rose {rise:.2} px in one rebuild (new maximum)");
     }
     // Debug view: one red line on the snowed part of the support surface. Bare
     // blocks coincide with the terrain (which has its own picture), so the line
