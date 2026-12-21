@@ -104,12 +104,17 @@ const JUMP_SPEED: f32 = 100.0;
 const BOOST_SPEED: f32 = 120.0;
 
 /// Swing-foot clearance for the snow QA scene, px (`SWING_CLEARANCE` overrides).
-/// The soft cap draws the visible snow ~14 px above the compressed support the
-/// controller's terrain grid sees, so the flat 6 px drags the swing foot inside
-/// the drawn snow. 14 px raises the commanded apex to ~289 against a ~292
-/// surface while leaving the stance, hip height and grounded fraction unchanged;
-/// larger values (e.g. 28) make the arc read as marching.
-const SNOW_SWING_CLEARANCE: f32 = 44.0;
+/// The controller's terrain grid sees the snow's *support*, and the visible soft snow
+/// stands above it by at most `SOFT_CAP_DEPTH` (the settle turns anything deeper to
+/// hard, which is already counted in the support). So that is how far the swing foot
+/// has to rise to clear the drawn snow on a flat floor.
+///
+/// It is NOT a free knob: the lift is forced onto the body at the step rate, and the
+/// upper-body wobble grows roughly with its square (flat floor, same walk script, chest
+/// tilt rms: 6 px 0.7°, 14 px 0.8°, 16 px 1.0°, 20 px 1.9°, 28 px 4.9°, 44 px 9.0°; the
+/// foot reaches about 70% of the commanded lift at every value). The old 44 made the
+/// snow scene march and the chest swing ±15°.
+const SNOW_SWING_CLEARANCE: f32 = walker_snow::SOFT_CAP_DEPTH;
 
 /// Where the telemetry CSV lands (relative to the working directory; the
 /// repo's QA tools read e.g. `python3 tools/physics-qa/plot_p3.py
