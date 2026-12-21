@@ -172,6 +172,169 @@ pub fn quad_frame(
     Some((point, Vec2::new((nx / nlen) as f32, (ny / nlen) as f32)))
 }
 
+/// One collider's curve for point queries: its quads (collider-local, y-down
+/// path convention) and the local->bevy-world affine from [`bevy_affine_of`].
+#[derive(Clone, Debug)]
+pub struct Curve {
+    pub affine: Affine,
+    pub quads: Vec<QuadBez>,
+}
+
+impl Curve {
+    pub fn of(collider: &VelloCollider) -> Self {
+        Self {
+            affine: bevy_affine_of(collider),
+            quads: quads_of(&collider.shape),
+        }
+    }
+}
+
+/// The closest point on a set of curves to `p`, with the SIGNED side of `p`
+/// against the curve's outward normal there: `side >= 0` outside, `< 0` inside.
+#[derive(Clone, Copy, Debug)]
+pub struct Closest {
+    pub point: Vec2,
+    pub normal: Vec2,
+    pub side: f32,
+}
+
+fn quad_point(q: &QuadBez, t: f64) -> Point {
+    let mt = 1.0 - t;
+    Point::new(
+        mt * mt * q.p0.x + 2.0 * mt * t * q.p1.x + t * t * q.p2.x,
+        mt * mt * q.p0.y + 2.0 * mt * t * q.p1.y + t * t * q.p2.y,
+    )
+}
+
+/// Every quad of `c` within `radius` of `p`: (distance, quad ordinal, t). Only
+/// quads whose control-polygon box (grown by `radius`) holds `p` are solved, so
+/// a query touches a handful of quads however long the path is.
+fn quad_hits(c: &Curve, p: Vec2, radius: f32) -> Vec<(f64, usize, f64)> {
+    let pp = Point::new(p.x as f64, p.y as f64);
+    let r = radius as f64;
+    let mut hits = Vec::new();
+    for (seq, lq) in c.quads.iter().enumerate() {
+        let q = QuadBez::new(c.affine * lq.p0, c.affine * lq.p1, c.affine * lq.p2);
+        let (x0, x1) = (
+            q.p0.x.min(q.p1.x).min(q.p2.x) - r,
+            q.p0.x.max(q.p1.x).max(q.p2.x) + r,
+        );
+        let (y0, y1) = (
+            q.p0.y.min(q.p1.y).min(q.p2.y) - r,
+            q.p0.y.max(q.p1.y).max(q.p2.y) + r,
+        );
+        if pp.x < x0 || pp.x > x1 || pp.y < y0 || pp.y > y1 {
+            continue;
+        }
+        let t = quad_nearest_t(q, pp);
+        let b = quad_point(&q, t);
+        let d = (b.x - pp.x).hypot(b.y - pp.y);
+        if d <= r {
+            hits.push((d, seq, t));
+        }
+    }
+    hits
+}
+
+/// Nearest point of ONE collider's curve to `p` within `radius`, or `None` when
+/// nothing is that close.
+///
+/// Where several points of the same curve are equally near (a convex corner),
+/// the one `p` is most OUTSIDE of wins, so a point resting just beyond a corner
+/// is not read as inside one of its two faces.
+///
+/// This is per COLLIDER on purpose: each ground block is a closed band whose
+/// vertical side faces are interior to the union of blocks, so "inside" is
+/// decided band by band and never against a pool of everybody's faces.
+pub fn closest_on_curve(c: &Curve, p: Vec2, radius: f32) -> Option<Closest> {
+    const TIE: f64 = 1e-3;
+    let hits = quad_hits(c, p, radius);
+    let dmin = hits.iter().map(|h| h.0).fold(f64::INFINITY, f64::min);
+    let mut best: Option<Closest> = None;
+    for &(d, seq, t) in &hits {
+        if d > dmin + TIE {
+            continue;
+        }
+        let Some((point, normal)) = quad_frame(&c.affine, &c.quads, seq, t) else {
+            continue;
+        };
+        let side = (p - point).dot(normal);
+        if best.is_none_or(|b| side > b.side) {
+            best = Some(Closest { point, normal, side });
+        }
+    }
+    best
+}
+
+/// Is `p` inside ANY of the curves (shallow-point sign test per collider)?
+fn inside_any(curves: &[Curve], p: Vec2, radius: f32) -> bool {
+    curves
+        .iter()
+        .filter_map(|c| closest_on_curve(c, p, radius))
+        .any(|c| c.side < -1e-4)
+}
+
+/// What [`port_outside`] did with a position.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Port {
+    /// Already outside every nearby curve (or nothing is near): left as is.
+    Outside,
+    /// Was inside; this is the nearest outside position (surface + standoff).
+    Ported(Vec2),
+    /// No outside position within `reach`: inside too deep, or boxed in. The
+    /// nearest face may be the far one, so the position is not a usable seed.
+    TooDeep,
+}
+
+/// Move `p` out of the nearby curves **only if it is inside one**.
+///
+/// A seed that should be outside is already outside while the collider is
+/// static, so this is a no-op there; it fires on a tick where a collider grew
+/// over the seed. Shallow growth (<= `reach`, which the host bounds per tick)
+/// makes the nearest usable face the one the seed came from.
+///
+/// The exit is the NEAREST FACE WHOSE OUTSIDE IS ACTUALLY FREE: each face of a
+/// collider that `p` is inside offers `point + normal * standoff`, and an offer
+/// is taken only if it is outside every nearby collider. That is the boundary of
+/// the UNION, so the vertical side faces two neighbouring ground blocks share
+/// (interior to the union) are never an exit, and the seed leaves through the
+/// top instead of ping-ponging between the two bands.
+pub fn port_outside(curves: &[Curve], p: Vec2, standoff: f32, reach: f32) -> Port {
+    let search = 2.0 * reach;
+    if !inside_any(curves, p, search) {
+        return Port::Outside;
+    }
+    // (distance, exit position)
+    let mut best: Option<(f64, Vec2)> = None;
+    for c in curves {
+        // Only the colliders `p` is inside offer an exit.
+        match closest_on_curve(c, p, search) {
+            Some(cl) if cl.side < -1e-4 => {}
+            _ => continue,
+        }
+        for (d, seq, t) in quad_hits(c, p, search) {
+            let Some((point, normal)) = quad_frame(&c.affine, &c.quads, seq, t) else {
+                continue;
+            };
+            let exit = point + normal * standoff;
+            if best.is_some_and(|(bd, _)| d >= bd) {
+                continue;
+            }
+            if (exit - p).length() > reach + standoff {
+                continue;
+            }
+            if inside_any(curves, exit, search) {
+                continue; // the far side of this face is solid ground too
+            }
+            best = Some((d, exit));
+        }
+    }
+    match best {
+        Some((_, exit)) => Port::Ported(exit),
+        None => Port::TooDeep,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,5 +418,71 @@ mod tests {
     fn quad_frame_stands_down_on_out_of_range_seq() {
         let quads = quads_of(&flat_ground_path());
         assert!(quad_frame(&Affine::IDENTITY, &quads, quads.len(), 0.5).is_none());
+    }
+
+    /// A closed ground band over world x in [x0, x1]: surface at world y = `top`,
+    /// 40 px thick, built like the QA blocks (line edges as degenerate quads) and
+    /// returned with the y-flipping affine the engine uses for bevy space.
+    fn band(x0: f64, x1: f64, top: f64) -> Curve {
+        let mut p = BezPath::new();
+        // local y-down: world y = -local y
+        let corners = [
+            Point::new(x0, -top),
+            Point::new(x1, -top),
+            Point::new(x1, -top + 40.0),
+            Point::new(x0, -top + 40.0),
+        ];
+        p.move_to(corners[0]);
+        for i in 0..4 {
+            let a = corners[i];
+            let b = corners[(i + 1) % 4];
+            p.quad_to(a.lerp(b, 0.5), b);
+        }
+        p.close_path();
+        Curve {
+            affine: Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]),
+            quads: quads_of(&p),
+        }
+    }
+
+    #[test]
+    fn a_position_outside_a_static_surface_is_left_alone() {
+        let c = [band(-50.0, 50.0, 0.0)];
+        for y in [0.0f32, 0.3, 1.5, 6.0, 30.0] {
+            assert_eq!(port_outside(&c, Vec2::new(10.0, y), 0.5, 8.0), Port::Outside, "y={y}");
+        }
+    }
+
+    #[test]
+    fn a_position_the_surface_grew_over_is_ported_to_the_new_surface() {
+        // The surface rose from y=0 to y=4 under a seed that rested at y=2.
+        let c = [band(-50.0, 50.0, 4.0)];
+        let Port::Ported(q) = port_outside(&c, Vec2::new(10.0, 2.0), 0.5, 8.0) else {
+            panic!("a seed inside the grown surface must be ported");
+        };
+        assert!((q.y - 4.5).abs() < 1e-3, "surface + standoff: {q}");
+        assert!((q.x - 10.0).abs() < 1e-3, "straight out along the normal: {q}");
+        assert_eq!(port_outside(&c, q, 0.5, 8.0), Port::Outside, "idempotent");
+    }
+
+    #[test]
+    fn a_position_deeper_than_reach_is_too_deep_not_ported_through() {
+        let c = [band(-50.0, 50.0, 0.0)];
+        // 12 px inside a 40 px slab: the top is 12 away, the bottom 28. Past reach 8.
+        assert_eq!(port_outside(&c, Vec2::new(0.0, -12.0), 0.5, 8.0), Port::TooDeep);
+    }
+
+    #[test]
+    fn a_seam_between_blocks_is_not_a_wall() {
+        // Two closed bands share the edge x = 0, and its vertical faces are interior to
+        // the union. A point above the seam must stay outside; a point just inside
+        // block B, 0.3 px from the seam, must come out ON TOP, not out of A's side.
+        let c = [band(-50.0, 0.0, 0.0), band(0.0, 50.0, 0.0)];
+        assert_eq!(port_outside(&c, Vec2::new(0.0, 1.0), 0.5, 8.0), Port::Outside);
+        let Port::Ported(q) = port_outside(&c, Vec2::new(0.3, -1.0), 0.5, 8.0) else {
+            panic!("a point 1 px under the surface is inside");
+        };
+        assert!(q.y >= -1e-3, "ends up above the ground, not inside A: {q}");
+        assert_eq!(port_outside(&c, q, 0.5, 8.0), Port::Outside);
     }
 }
