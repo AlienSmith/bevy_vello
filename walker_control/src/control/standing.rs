@@ -56,11 +56,46 @@ pub struct StandingCtrl {
     entry: Option<[Vec2; 2]>,
     /// Seconds spent easing [`Self::entry`] into the rest stance.
     settle_t: f32,
+    /// Whether the spawn entry was captured. The quiet rest ([`rest_offsets`]
+    /// at the gait's walk depth) is shorter than the fully-extended spawn
+    /// stance, so `new()` must ease into it from the measured feet rather than
+    /// command a 14 px fold on the first tick (which unloads the feet: measured
+    /// grounded 0.95 → 0.79 while the body drops). With the hardcoded rest this
+    /// stays `true` from construction and the pose is bit-identical.
+    seeded: bool,
 }
 
 /// v10 rest offsets under `P3`, px at spawn scale 0.5 (y-down: +y is below).
 pub(super) const REST_LEFT_FOOT: Vec2 = Vec2::new(-33.0, 106.0);
 pub(super) const REST_RIGHT_FOOT: Vec2 = Vec2::new(39.5, 103.0);
+
+/// The rest stance this controller should hold, given the config.
+///
+/// Quiet standing holds the **same squat the gait walks at**
+/// (`ControlConfig::walk_hip_height`), keeping the blueprint's x spread. The
+/// hardcoded v10 offsets ([`REST_LEFT_FOOT`] / `REST_RIGHT_FOOT`) stood at full
+/// leg extension (hip ≈ 103 px over the feet, chord ≈ reach); the walk and every
+/// mocap clip's ready pose (`mocap_ready_height`, 88) are squashed, so standing
+/// at extension made the body fold down on the first step and unfold on a
+/// stop/clip hand-back — a height pop at every transition, and the unstable
+/// entry a re-pressed clip inherited. Asking for the walk depth instead makes
+/// standing the squashed neutral: legs slightly bent, a real fold the strut
+/// pushes against, and no height change entering or leaving a clip.
+///
+/// `walk_hip_height <= 0` falls back to the hardcoded v10 rest (a safety net for
+/// a host that zeroes the gait depth). Shortening the chord is done by raising
+/// the commanded foot y toward the hip along its own axis, so the x spread is
+/// untouched.
+pub(super) fn rest_offsets(cfg: &ControlConfig) -> [Vec2; 2] {
+    if cfg.walk_hip_height > 0.0 {
+        [
+            Vec2::new(REST_LEFT_FOOT.x, cfg.walk_hip_height),
+            Vec2::new(REST_RIGHT_FOOT.x, cfg.walk_hip_height),
+        ]
+    } else {
+        [REST_LEFT_FOOT, REST_RIGHT_FOOT]
+    }
+}
 
 /// Seconds a walk→stand handoff takes to ease the commanded leg pose into the
 /// rest stance.
@@ -79,6 +114,7 @@ impl StandingCtrl {
             since: 0.0,
             entry: None,
             settle_t: 0.0,
+            seeded: false,
         }
     }
 
@@ -94,6 +130,7 @@ impl StandingCtrl {
             since: 0.0,
             entry: Some(entry),
             settle_t: 0.0,
+            seeded: true,
         }
     }
 }
@@ -103,12 +140,37 @@ impl Step for StandingCtrl {
         &mut self,
         _cmd: &Command,
         fiction: &Fiction,
-        _cfg: &ControlConfig,
+        cfg: &ControlConfig,
         dt: f32,
         facing: f32,
     ) -> ControlOut {
         if dt > 0.0 {
             self.since += dt;
+        }
+        // The rest stance is the hardcoded v10 pose, or the squashed neutral the
+        // config asks for (see `rest_offsets`). Resolved every tick so an env
+        // override takes effect without rebuilding the controller.
+        let [rest_left, rest_right] = rest_offsets(cfg);
+        // On the first tick of a squashed rest, start from the measured feet so
+        // the spawn eases into the shorter stance instead of commanding the fold
+        // in one step (`StandingCtrl::new` is also reached on a mode fallback, so
+        // a `settling_from` entry is not the only continuous start).
+        if !self.seeded {
+            self.seeded = true;
+            let eps = 1e-3;
+            let squashed = (rest_left != REST_LEFT_FOOT) || (rest_right != REST_RIGHT_FOOT);
+            if squashed && self.entry.is_none() {
+                let entry = [
+                    fiction.feet[0].pos - fiction.hip,
+                    fiction.feet[1].pos - fiction.hip,
+                ];
+                // Only if the measured stance actually differs from the target;
+                // an already-squashed body (a second clip falling back to Standing
+                // through `new`) should not schedule a no-op settle.
+                if (entry[0] - rest_left).length() > eps || (entry[1] - rest_right).length() > eps {
+                    self.entry = Some(entry);
+                }
+            }
         }
         // Anchor the frame at the measured hip so the *world* pose is right, but
         // emit only offsets: the shape is the v10 rest pose (or eases into it
@@ -120,18 +182,22 @@ impl Step for StandingCtrl {
         // eases to the rest shape over `STAND_SETTLE_TS`. The entry is captured
         // ONCE, so this is a scheduled stand-up, not a feedback loop: after the
         // settle the controller is the constant rest pose again.
+        // The settle window: the config's `stand_settle_ts` when set, else the
+        // measured `STAND_SETTLE_TS`. `<= 0` steps instantly (the old pop).
+        let settle_ts = if cfg.stand_settle_ts > 0.0 {
+            cfg.stand_settle_ts
+        } else {
+            STAND_SETTLE_TS
+        };
         let (left_off, right_off) = match self.entry {
-            None => (REST_LEFT_FOOT, REST_RIGHT_FOOT),
+            None => (rest_left, rest_right),
             Some(entry) => {
-                let e = smoothstep01(self.settle_t / STAND_SETTLE_TS);
+                let e = smoothstep01(self.settle_t / settle_ts);
                 self.settle_t += dt.max(0.0);
                 if e >= 1.0 {
                     self.entry = None;
                 }
-                (
-                    entry[0].lerp(REST_LEFT_FOOT, e),
-                    entry[1].lerp(REST_RIGHT_FOOT, e),
-                )
+                (entry[0].lerp(rest_left, e), entry[1].lerp(rest_right, e))
             }
         };
         let hip = fiction.hip;
@@ -180,8 +246,12 @@ mod tests {
         // The frame is the v10 rest pose: constant offsets under the measured
         // `P3`, identical whatever the measured feet do and whether grounded.
         // This is what makes the emitted joint rests land in actuate's dead
-        // zone — no feedback, no sag walk-away.
-        let cfg = ControlConfig::default();
+        // zone — no feedback, no sag walk-away. Exercised with the v10 rest
+        // (zero gait depth), which `rest_offsets` falls back to.
+        let cfg = ControlConfig {
+            walk_hip_height: 0.0,
+            ..ControlConfig::default()
+        };
         let dt = 1.0 / 90.0;
         for touching in [[true, true], [false, false]] {
             let f = fiction(
@@ -219,12 +289,13 @@ mod tests {
     #[test]
     fn a_handoff_settles_into_the_rest_pose_instead_of_snapping() {
         // QA: the walk hands off a squat (feet ~26 px apart at an 88 px depth)
-        // and the rest stance is ~72 px apart at ~104 px. Emitting that in one
-        // tick spikes the body (P3vy −859 px/s). The settle must be gradual.
+        // and the rest stance keeps the gait depth but the wide x spread.
+        // Emitting the splay in one tick spikes the body (P3vy -859 px/s). The
+        // settle must be gradual.
         let cfg = ControlConfig::default();
         let dt = 1.0 / 90.0;
         let entry = [Vec2::new(10.0, 88.0), Vec2::new(-10.0, 88.0)];
-        let rest = [REST_LEFT_FOOT, REST_RIGHT_FOOT];
+        let rest = rest_offsets(&cfg);
         let mut c = StandingCtrl::settling_from(entry);
         let f = fiction(
             Vec2::new(0.0, -140.0),
@@ -269,6 +340,60 @@ mod tests {
         // scaled by the 0.5 spawn factor.
         assert_eq!(REST_LEFT_FOOT, Vec2::new(-33.0, 106.0));
         assert_eq!(REST_RIGHT_FOOT, Vec2::new(39.5, 103.0));
+        // The rest stance holds the gait's walk depth and keeps the x spread.
+        let off = rest_offsets(&ControlConfig::default());
+        let depth = ControlConfig::default().walk_hip_height;
+        assert_eq!(
+            off,
+            [Vec2::new(-33.0, depth), Vec2::new(39.5, depth)],
+            "the quiet stance holds the walk depth"
+        );
+        // A zero gait depth falls back to the hardcoded v10 rest.
+        let zeroed = ControlConfig {
+            walk_hip_height: 0.0,
+            ..ControlConfig::default()
+        };
+        assert_eq!(rest_offsets(&zeroed), [REST_LEFT_FOOT, REST_RIGHT_FOOT]);
+    }
+
+    #[test]
+    fn a_squashed_stand_eases_in_from_the_measured_feet() {
+        // `new()` with a squashed rest must not command the shorter stance in
+        // one tick: it seeds from the measured feet and settles like a handoff.
+        let cfg = ControlConfig::default();
+        let rest = rest_offsets(&cfg);
+        let f = fiction(
+            Vec2::new(0.0, -140.0),
+            [Vec2::new(-33.0, -34.0), Vec2::new(39.5, -37.0)],
+            [true, true],
+            0.0,
+            Vec2::ZERO,
+        );
+        let mut c = StandingCtrl::new(&walker_math::LowerBodyConfig::default());
+        let first = c.step(&Command::default(), &f, &cfg, 1.0 / 90.0, 1.0);
+        let off = |o: &ControlOut| {
+            [
+                o.pose.left_foot.pos - o.pose.hip,
+                o.pose.right_foot.pos - o.pose.hip,
+            ]
+        };
+        // The measured feet are the fully-extended stance (≈106/103 below the hip),
+        // so the first tick continues from there instead of jumping to 88.
+        let o0 = off(&first);
+        assert!(
+            o0[0].y > 100.0 && o0[1].y > 97.0,
+            "the first tick starts at the measured stance, not the squashed rest: {o0:?}"
+        );
+        // Over the settle it reaches the squashed rest and stays.
+        let mut last = o0;
+        for _ in 0..((STAND_SETTLE_TS / (1.0 / 90.0)).ceil() as usize + 2) {
+            last = off(&c.step(&Command::default(), &f, &cfg, 1.0 / 90.0, 1.0));
+        }
+        assert!(
+            (last[0] - rest[0]).length() < 1e-3,
+            "settles to the squashed rest: {last:?} vs {rest:?}"
+        );
+        assert!((last[1] - rest[1]).length() < 1e-3);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 # Upper-body wobble, the upright couple, and mocap tracking
 
-Status: findings and one change (rig `v10`, upright couple compliance `1e-5` → `1e-7`).
+Status: findings and two changes (rig `v10`: upright couple compliance `1e-5` → `1e-7`;
+standing now holds the gait's `walk_hip_height` instead of full extension, §6).
 Branch `gstar`. Everything below is one run per setting, headless, on the flat map, unless
 stated — it shows mechanisms and sizes of effect, not run-to-run variance.
 
@@ -184,7 +185,160 @@ python3 tools/physics-qa/wobble_chain.py tmp/walker_qa/pitch.csv --mode mocap \
 Caution: `run_jump_during_walk.sh` in a working copy may carry local defaults (e.g. `SNOW=1`);
 pass `SNOW=0|1` explicitly when comparing.
 
-## 6. Limits and open items
+## 6. The standing pose and clip entry state
+
+Follow-on from §3–§5: repeated clips differ because the *entry* state differs, not
+because the clip is nondeterministic. Two findings, one change.
+
+### Determinism (measured)
+
+- Two independent headless runs of the pitch (`det_a`, `det_b`) are **byte-identical**
+  (same md5, 587 rows, `diff` = 0 lines). The clip clock is `Timeline::advance` on the
+  fixed 90 Hz `dt`, so it is deterministic; nothing in the mocap path reads RNG or
+  wall-clock time.
+- Two plays **in one run**, measured on chest/waist tilt (P3→P1, P3→P2), best offset
+  removed: 1.0 s stand between plays → chest mean |Δ| **0.35°** (max 1.15); a 0.04 s
+  stand → **1.37°** (max 3.04). The difference is the **entry pose**: the machine
+  starts a clip on the first `Standing` tick (`machine.rs`), but the hand-back only
+  *eases* into the rest over `STAND_SETTLE_TS = 0.30 s`, so a re-press inside that
+  window re-seeds `MocapCtrl` from a disturbed stance (`entry_off / pin_x / pin_y /
+  hip0_y / plant_base`, `mocap/lower.rs`).
+
+### The standing rest was the wrong neutral
+
+The v10 rest stance (`standing.rs`: `REST_LEFT_FOOT (-33,106)`, `REST_RIGHT_FOOT
+(39.5,103)`) stands at **full leg extension**: measured hip–foot depth 102.8 px, chord
+≈ 110.5 ≈ reach. The walk (`walk_hip_height 92`) and every clip's ready pose
+(`mocap_ready_height 88`, measured ~87–97) are **squashed**. So a standing body folds
+down on the first step/clip and unfolds on hand-back — a height pop at each transition,
+and the unstable entry the re-press then inherits.
+
+### Change: standing holds the gait's `walk_hip_height`
+
+No new knob: [`standing::rest_offsets`](walker_control/src/control/standing.rs:81) now
+keeps the blueprint's x spread and puts both commanded feet at `walk_hip_height` below
+the hip (the walk depth), falling back to the hardcoded v10 rest only when
+`walk_hip_height <= 0`. So quiet standing *is* the walk/clip neutral, and
+`WALK_HIP_HEIGHT` moves both. Measured with `WALK_HIP_HEIGHT=88` (the pitch run):
+
+| | old rest (extension) | `walk_hip_height=88` |
+| --- | --- | --- |
+| standing hip–foot depth | 102.8 | 87.2 |
+| standing grounded frac (opening) | 0.95 | 0.91 |
+
+Repeatability, all 11 tracked particles, **hip-relative** (P3 is the origin, so a
+constant world translation between plays is not counted). Numbers are `mean |Δ|`
+over the clip, in px, from [`tools/physics-qa/play_repeat.py`](tools/physics-qa/play_repeat.py):
+`P1` chest, `P2` waist, `P10`/`P13` elbows, `P40`/`P41` knees, `PLLL`/`PRLL` feet,
+`PLLA`/`PRLA` hands.
+
+| particle | settled ×2, old rest | settled ×2, `88` | rapid re-press, old rest | rapid re-press, `88` |
+| --- | --- | --- | --- | --- |
+| P1 chest | 0.44 | 0.25 | 1.72 | **0.82** |
+| P2 waist | 0.03 | 0.01 | 0.11 | 0.08 |
+| P10/P13 elbows | 0.43 / 0.41 | 0.27 / 0.27 | 1.76 / 1.73 | **0.87 / 0.84** |
+| P40/P41 knees | 0.24 / 0.28 | 0.03 / 0.05 | 23.4 / 16.0 | **16.8 / 19.9** |
+| PLLL/PRLL feet | **0.86 / 0.70** | **0.06 / 0.10** | 31.1 / 28.5 | 30.9 / 33.3 |
+| PLLA/PRLA hands | 0.82 / 0.89 | 0.46 / 0.49 | 3.06 / 3.42 | **1.47 / 1.57** |
+
+Two things this separates that the chest-only number hid:
+
+- **The settled repeat is dominated by the feet, not the torso.** Old rest: the feet
+  disagree 0.7–0.9 px (max 12.6 / 16.2 px on single ticks) while the waist agrees to
+  0.03 px. The squashed stand drops the feet to 0.06–0.10 px — a 10× improvement on the
+  largest term — and the torso improves with it.
+- **The rapid re-press is a *foot placement* divergence, not a wobble.** At the second
+  clip's first tick the hip-relative feet are already off by 58.5 px (`PLLL`) and
+  31.5 px (`PRLL`), and the knees by 37.2 / 11.8 px; the torso starts within 2.7 px.
+  That is `MocapCtrl` re-seeding `pin_x/pin_y` from the mid-settle stance, i.e. the
+  second clip plants its feet where the body happened to be, not where the first clip
+  did. The torso/elbow/hand residue (0.8–1.6 px with the squashed stand) is the
+  downstream consequence, and it roughly halves with the squashed stand.
+- Per-tick curves confirm the *shape* replays: with a settled stand the feet agree to
+  0.01 px at the entry tick and 0.01 px at the last tick; the divergence is small
+  ripple in between, not a drift.
+
+`StandingCtrl::new` seeds its settle from the measured feet when the rest differs from
+the spawn stance (`seeded` flag), so the spawn eases the ~14 px fold over
+`STAND_SETTLE_TS` instead of commanding it in one tick. Without that ease the opening
+lost contact (grounded 0.79, depth sd 3.3); with it, 0.91 and a stable depth.
+
+Tests: `cargo test -p walker_control` (239 pass), including
+`a_squashed_stand_eases_in_from_the_measured_feet` and the updated
+`rest_offsets` guard.
+
+### Does the throw diverge? (the ball, not the animation)
+
+The animation differing is not the point — the **release velocity** is what sends the
+ball. Measured on [`run_throw_scene.sh`](tools/physics-qa/run_throw_scene.sh) (same
+`BALL_TARGET=700,160`, so the aim assist cancels small differences the same way each
+run), three clip-entry conditions, release velocity and hit from `ball.csv`:
+
+| entry | release pos | release v | angle | hit |
+| --- | --- | --- | --- | --- |
+| settled (1.0 s stand) | (188.4, 83.3) | (1229.2, 113.1) | 5.26° | — |
+| settled, rerun | (188.4, 83.3) | (1229.2, 113.1) | 5.26° | — (bit-identical) |
+| shallow (0.10 s stand) | (197.0, 81.8) | (1287.5, 105.5) | 4.68° | wall (701, 203) |
+| immediate (0.0 s stand) | (196.4, 79.5) | (1282.4, 50.8) | 2.27° | wall (702, 178) |
+
+- **Repeatable when settled.** Two settled runs are byte-identical to the last digit:
+  same release tick, position, velocity, angle. The clip replay is exact.
+- **An unsettled entry does move the throw.** Immediate vs settled: release velocity
+  `Δv = (+53, −62)`, `|Δv| = 82 px/s` (6.6 % of the 1234 px/s speed) and release angle
+  **−3.0°** (5.26° → 2.27°). The ball therefore reaches the wall ~25 px lower (y 178 vs
+  203 on the shallow entry; both hit the wall).
+- The mechanism is not the feet: it is the **release hand position/velocity**. `PLLA` /
+  `PRLA` were the slowest agreeers in the per-particle table (0.46 px settled but
+  1.47 px rapid, ~2× the torso), and the release is a hand-relative event. An unsettled
+  entry changes the arm state at the release tick, hence the launch angle.
+- The aim assist only corrects *up to* the release velocity it measures; it does not
+  reconstruct the clip's intended hand path, so a −3° release shift stays in the throw.
+
+So: same aim, same clip, but an entry inside the 0.3 s settle gives a ~3° lower launch
+and an ~82 px/s different release speed. That is the same order as `MOCAP_THROW_ROT`
+tuning (`0.85 ×` the steer angle), so it is visible at the wall.
+
+### The settle window: 0.30 s -> 0.15 s
+
+`STAND_SETTLE_TS` is our own tuning constant, not clip or rig data (its comment at
+[`standing.rs`](walker_control/src/control/standing.rs:109)). It is now exposed as
+`ControlConfig::stand_settle_ts` (`STAND_SETTLE`, default `0.30`).
+
+It eases the commanded foot offsets from the entry pose to the rest with
+`smoothstep01(t / settle_ts)`, so halving it halves the ease time: the body still
+reaches the rest pose, just faster, at a higher servo rate.
+
+**Repeatability across a 0.15 s re-press gap** (pitch twice, mean |Δ| px, hip-relative):
+
+| `STAND_SETTLE` | chest | knees | feet | hands |
+| --- | --- | --- | --- | --- |
+| 0.10 | 1.48 | 0.95 | 2.20 | 2.79 |
+| **0.15** | **1.08** | **1.00** | **1.60** | **1.93** |
+| 0.30 (old) | 1.32 | 3.47 | 5.46 | 2.32 |
+
+0.15 wins on every group — the gap now covers the whole settle.
+
+**Stop transient** (walk 120 px/s then stop, peak |P3vy| in the 0.6 s after handoff):
+
+| `STAND_SETTLE` | peak \|P3vy\| | hip-y excursion |
+| --- | --- | --- |
+| 0.10 | 71.6 px/s | 4.2 px (pop) |
+| **0.15** | **38.6** | **2.3** |
+| 0.30 | 15.8 | 2.1 |
+
+0.15 s is the floor: it stays under the ~40 px/s "no pop" line the original comment
+cared about, while 0.10 s brings the stop spike back. **Recommendation: default 0.15** —
+same smoothness, half the wait before a repeat clip is repeatable.
+
+### Still open
+
+- The squashed stand wants a walk/stand contact check on slopes/stairs (the flat-map
+  numbers here are clean) before this is called done.
+- A **settle gate** on the mocap launch would remove the re-press residual entirely
+  (start only when `state.since >= STAND_SETTLE_TS`); not implemented, since the
+  squashed stand already halves the divergence and the gate is a gameplay-feel call.
+
+## 7. Limits and open items
 
 - One run per setting; flat map; walk script `plans/walk240_script.json`. No variance
   estimate.

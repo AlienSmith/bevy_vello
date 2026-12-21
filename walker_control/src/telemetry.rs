@@ -609,13 +609,16 @@ mod tests {
     }
 
     fn standing_out() -> ControlOut {
-        StandingCtrl::new(&walker_math::LowerBodyConfig::default()).step(
-            &Command::default(),
-            &fiction(0.0, 0.0, true, [true, true]),
-            &ControlConfig::default(),
-            1.0 / 90.0,
-            1.0,
-        )
+        // A squashed quiet rest seeds from the measured feet on the first tick,
+        // so run the settle out to record the resting stance the actor holds.
+        let cfg = ControlConfig::default();
+        let f = fiction(0.0, 0.0, true, [true, true]);
+        let mut c = StandingCtrl::new(&walker_math::LowerBodyConfig::default());
+        let mut out = c.step(&Command::default(), &f, &cfg, 1.0 / 90.0, 1.0);
+        for _ in 0..40 {
+            out = c.step(&Command::default(), &f, &cfg, 1.0 / 90.0, 1.0);
+        }
+        out
     }
 
     #[test]
@@ -635,14 +638,17 @@ mod tests {
     #[test]
     fn the_upper_body_particles_export_in_their_own_columns_and_only_the_hands_carry_velocity() {
         let mut rec = TickRecord::default();
-        rec.write_live_upper([
-            Vec2::new(1.0, 2.0),
-            Vec2::new(3.0, 4.0),
-            Vec2::new(5.0, 6.0),
-            Vec2::new(7.0, 8.0),
-            Vec2::new(9.0, 10.0),
-            Vec2::new(11.0, 12.0),
-        ], [Vec2::new(100.0, -200.0), Vec2::new(300.0, -400.0)]);
+        rec.write_live_upper(
+            [
+                Vec2::new(1.0, 2.0),
+                Vec2::new(3.0, 4.0),
+                Vec2::new(5.0, 6.0),
+                Vec2::new(7.0, 8.0),
+                Vec2::new(9.0, 10.0),
+                Vec2::new(11.0, 12.0),
+            ],
+            [Vec2::new(100.0, -200.0), Vec2::new(300.0, -400.0)],
+        );
         let rows = rec.format(1.0 / 90.0);
         for (name, x, y) in [
             ("P1", "1.00", "2.00"),
@@ -655,7 +661,11 @@ mod tests {
             assert_eq!(value(&rows, &format!("{name}x")), x);
             assert_eq!(value(&rows, &format!("{name}y")), y);
             let has_vel = name.ends_with('A');
-            assert_eq!(rows.iter().any(|(k, _)| *k == format!("{name}vx")), has_vel, "{name} velocity column");
+            assert_eq!(
+                rows.iter().any(|(k, _)| *k == format!("{name}vx")),
+                has_vel,
+                "{name} velocity column"
+            );
         }
         // Only the hands carry velocity: it is the throw's release speed.
         assert_eq!(value(&rows, "PLLAvx"), "100.00");
@@ -671,7 +681,11 @@ mod tests {
         rec.write_event(walker_mocap::EventKind::Release, Some(1));
         assert_eq!(value(&rec.format(1.0 / 90.0), "event"), "release_r");
         rec.begin_tick();
-        assert_eq!(value(&rec.format(1.0 / 90.0), "event"), "", "cleared with the tick");
+        assert_eq!(
+            value(&rec.format(1.0 / 90.0), "event"),
+            "",
+            "cleared with the tick"
+        );
     }
 
     #[test]
@@ -690,7 +704,11 @@ mod tests {
         // Unwritten reality channels are zero-filled too.
         assert_eq!(value(&rows, "P3x"), "0.00");
         assert_eq!(value(&rows, "PLLLvx"), "0.00");
-        assert_eq!(value(&rows, "PRLAx"), "0.00", "upper body reads zero until written");
+        assert_eq!(
+            value(&rows, "PRLAx"),
+            "0.00",
+            "upper body reads zero until written"
+        );
         // The removed placeholder columns are gone, not zero-exported.
         for gone in ["body_theta", "vphase", "ext_pin", "PHx", "P0x"] {
             assert!(

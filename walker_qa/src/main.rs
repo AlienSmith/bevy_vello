@@ -510,10 +510,18 @@ fn apply_control_env(cfg: &mut walker_control::control::ControlConfig) {
         cfg.stance_pin = v != 0.0;
     }
     // ---- Simple force-driven gait (the current WalkingCtrl) ----
-    // Commanded hip→foot depth, px: below the standing ~104 px this squats the
-    // body and gives the stance leg horizontal reach (110 px leg).
+    // Commanded hip→foot depth, px: below the old v10 standing ~104 px this
+    // squats the body and gives the stance leg horizontal reach (110 px leg).
+    // Standing now holds this same depth (see `standing::rest_offsets`), so a
+    // sweep of WALK_HIP_HEIGHT also moves the quiet stance.
     if let Some(v) = env_f32("WALK_HIP_HEIGHT") {
         cfg.walk_hip_height = v;
+    }
+    // Stand-up handoff window, seconds. The walk/clip hands off a narrow stance;
+    // this is how long it eases into the quiet rest. It is also how long a mocap
+    // re-press must wait for the entry stance to repeat. Sweep on the throw scene.
+    if let Some(v) = env_f32("STAND_SETTLE") {
+        cfg.stand_settle_ts = v;
     }
     if let Some(v) = env_f32("WALK_CROUCH_TS") {
         cfg.walk_crouch_ts = v;

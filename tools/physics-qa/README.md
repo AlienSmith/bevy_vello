@@ -666,6 +666,33 @@ limits), `MOCAP_BLEND_IN` / `MOCAP_BLEND_OUT`, `MOCAP_MAX_LIFT` (swing-foot lift
 `MOCAP_FOOT_RAMP` (foot-target ramp on a planted/swing switch), `IDLE_ARMS=0` (leave
 un-commanded arms alone) and `MOCAP_HANDS=0` / `MOCAP_PIN=0` (A/B ablations).
 
+### `STAND_SETTLE` — the stand-up window (0.30 s default)
+
+After a walk or clip hands off, `StandingCtrl` eases the commanded feet into the
+quiet rest over `STAND_SETTLE` seconds (`smoothstep01(t / settle)`, so it is purely a
+time base — same target, faster or slower). It is also how long you must wait before a
+**re-pressed mocap clip** starts from the same stance; a press inside it begins
+part-way up, which shifts the release hand and therefore the throw.
+
+Measured (`STAND_SETTLE` vs default; pitch twice, hip-relative |Δ| px; then a walk
+stop, peak hip vertical speed):
+
+| `STAND_SETTLE` | repeat | feet | stop peak \|P3vy\| |
+| --- | --- | --- | --- |
+| 0.10 | chest 1.48 | 2.20 | 71.6 px/s (pop) |
+| **0.15** | **1.08** | **1.60** | **38.6** |
+| 0.30 | 1.32 | 5.46 | 15.8 |
+
+0.15 s is the floor: it halves the wait for a repeatable clip while staying under the
+~40 px/s line the original window was tuned to. Try it:
+
+```bash
+tools/physics-qa/run_throw_scene.sh my_test WIN_HIDDEN=1 STAND_SETTLE=0.15
+```
+
+The per-particle repeat comparison is [`play_repeat.py`](play_repeat.py):
+`python3 tools/physics-qa/play_repeat.py tmp/walker_qa/<run>.csv`.
+
 ## Telemetry columns
 
 `walker_control/src/telemetry.rs` is the single owner of the header. It exports

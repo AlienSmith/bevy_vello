@@ -362,7 +362,9 @@ pub fn control_stage(w: &mut Walker) {
         // jump residual when one is injected and the machine enters `Jumping`.
         w.controller = if mode == LocoMode::Mocap {
             match w.config.mocap.clone() {
-                Some(clip) => Controller::Mocap(crate::control::MocapCtrl::new(clip, &w.config.lower)),
+                Some(clip) => {
+                    Controller::Mocap(crate::control::MocapCtrl::new(clip, &w.config.lower))
+                }
                 None => Controller::for_mode(mode, &w.config.lower, None),
             }
         } else if mode == LocoMode::Jumping {
@@ -462,10 +464,8 @@ pub fn actuate_stage(
                 la.hand_velocity(p_q).unwrap_or_default(),
                 ra.hand_velocity(p_q).unwrap_or_default(),
             ];
-            w.telemetry.write_live_upper(
-                [l.shoulder, l.waist, l.elbow, r.elbow, l.hand, r.hand],
-                vel,
-            );
+            w.telemetry
+                .write_live_upper([l.shoulder, l.waist, l.elbow, r.elbow, l.hand, r.hand], vel);
         }
     }
     // Clip events fired by this tick's control step: record them with the hand's
@@ -480,7 +480,13 @@ pub fn actuate_stage(
             }
         }
         w.telemetry.write_event(ev.kind, ev.limb);
-        let fired = FiredEvent { kind: ev.kind, limb: ev.limb, clip_t: ev.t, hand_pos, hand_vel };
+        let fired = FiredEvent {
+            kind: ev.kind,
+            limb: ev.limb,
+            clip_t: ev.t,
+            hand_pos,
+            hand_vel,
+        };
         bevy::log::info!(
             "walker event {:?} limb {:?} (clip t {:.2} s): hand at ({:.0}, {:.0}) px, velocity ({:.0}, {:.0}) px/s, speed {:.0} px/s",
             fired.kind, fired.limb, fired.clip_t, hand_pos.x, hand_pos.y, hand_vel.x, hand_vel.y, fired.hand_speed()
@@ -687,22 +693,26 @@ mod tests {
     fn control_stage_produces_one_rigid_frame_output_per_tick() {
         let mut w = Walker::new(WalkerConfig::default(), 1.0);
         w.observer.fiction = standing_fiction();
-        control_stage(&mut w);
+        // Settle the spawn ease first so the emitted offsets are the quiet rest.
+        for _ in 0..40 {
+            control_stage(&mut w);
+        }
         let out = w.out().expect("control must produce an output");
         assert_eq!(out.mode, LocoMode::Standing);
-        // The stand frame is anchored at the measured hip and emits the
-        // hardcoded v10 rest offsets under it, every tick.
+        // The stand frame is anchored at the measured hip and emits the quiet
+        // rest offsets under it (the gait's walk depth, blueprint x spread).
         let hip = w.observer.fiction.hip;
         assert_eq!(out.pose.hip, hip);
+        let depth = w.config.control.walk_hip_height;
         assert_eq!(
             out.pose.left_foot.pos,
-            hip + Vec2::new(-33.0, 106.0),
-            "left foot: the v10 P3→PLLL rest offset"
+            hip + Vec2::new(-33.0, depth),
+            "left foot: the quiet rest offset (gait depth, blueprint x spread)"
         );
         assert_eq!(
             out.pose.right_foot.pos,
-            hip + Vec2::new(39.5, 103.0),
-            "right foot: the v10 P3→PRLL rest offset"
+            hip + Vec2::new(39.5, depth),
+            "right foot: the quiet rest offset (gait depth, blueprint x spread)"
         );
         assert_eq!(out.pose.facing, w.facing);
         // A plain (non-boost) move command goes straight to the gait
@@ -798,20 +808,22 @@ mod tests {
         );
         assert_eq!(first.pose.right_foot.pos - first.pose.hip, walk_off[1]);
 
-        // The settle window later the controller emits the v10 rest stance.
+        // The settle window later the controller emits the quiet rest stance:
+        // the gait's walk depth with the blueprint's wide x spread.
         for _ in 0..40 {
             control_stage(&mut w);
         }
         let settled = *w.out().unwrap();
+        let depth = w.config.control.walk_hip_height;
         assert_eq!(
             settled.pose.left_foot.pos - settled.pose.hip,
-            Vec2::new(-33.0, 106.0),
-            "the settle lands on the v10 left rest offset"
+            Vec2::new(-33.0, depth),
+            "the settle lands on the quiet left rest offset"
         );
         assert_eq!(
             settled.pose.right_foot.pos - settled.pose.hip,
-            Vec2::new(39.5, 103.0),
-            "the settle lands on the v10 right rest offset"
+            Vec2::new(39.5, depth),
+            "the settle lands on the quiet right rest offset"
         );
     }
 

@@ -207,7 +207,27 @@ pub struct ControlConfig {
     /// `sqrt(110² − 92²) ≈ 60 px` over a pinned foot before full extension.
     /// **Must** stay below `thigh_len + calf_len − margin` or the hip cannot
     /// translate at all (a fully extended leg is a vertical strut).
+    ///
+    /// This is also the **standing rest depth**: [`super::standing`] holds the
+    /// same squat when quiet, so the body does not fold down on the first step
+    /// or unfold on a stop/clip hand-back. The old v10 rest stood at full
+    /// extension (hip ≈ 103 px over the feet, chord ≈ reach) while this gait and
+    /// every mocap clip's ready pose (`mocap_ready_height`, 88) are squashed —
+    /// that height change was a visible pop at every transition and left a
+    /// re-pressed clip starting from an unstable entry.
     pub walk_hip_height: f32,
+    /// Seconds the **stand-up handoff** eases the commanded leg pose into the
+    /// rest stance (`STAND_SETTLE`; default `0.30`).
+    ///
+    /// The walk/clip hands off a narrower stance than the quiet rest, and
+    /// applying the splay in one tick is a velocity spike on the body (measured
+    /// `P3vy −859 px/s`, a ~50 px pop). Easing over this window keeps the strut
+    /// servo inside its rate envelope. It was 0.30 s when the rest also had to
+    /// **extend 14 px** from the walk's squat; now the rest sits at
+    /// `walk_hip_height`, so only the x-splay remains and a shorter window may
+    /// be enough. `0` steps instantly (the old pop). Also the window a mocap
+    /// re-press must wait before its entry stance is repeatable.
+    pub stand_settle_ts: f32,
     /// Terrain-climb deadband, px. When the lowest planted foot's surface is
     /// within this of the expected stance line (`hip.y + depth`), the gait is
     /// treated as flat: the hip target equals the measured hip, the swing foot
@@ -477,6 +497,9 @@ impl Default for ControlConfig {
             // stance leg has real horizontal reach instead of standing at full
             // extension. Sweepable with WALK_HIP_HEIGHT.
             walk_hip_height: 92.0,
+            // The measured handoff window (see the field docs); the rest no
+            // longer moves vertically, so this is a splay-only ease now.
+            stand_settle_ts: 0.30,
             // Half a grid cell: below this the surface is indistinguishable
             // from the expected stance line, so the climb path stays inert and
             // flat is bit-identical.
