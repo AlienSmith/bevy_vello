@@ -895,7 +895,10 @@ fn trigger_landing(
         return;
     };
     let t = time.elapsed_secs();
-    if t < at || t > at + 0.4 {
+    // `SNOW_TRIGGER_SECS` stretches the window (default 0.4 s): a long window is the
+    // continuous-deposit run — the support keeps rising under the walker.
+    let secs = crate::env::env_f32("SNOW_TRIGGER_SECS").unwrap_or(0.4);
+    if t < at || t > at + secs {
         return;
     }
     let dig = std::env::var("SNOW_TRIGGER_MODE")
@@ -912,7 +915,7 @@ fn trigger_landing(
         let tick = (t / time.delta_secs().max(1e-6)).round() as u64;
         info!(
             "snow: trigger window t={at:.2}..{:.2} (from tick {tick}): {} {amount:.0} px²/tick at each foot",
-            at + 0.4,
+            at + secs,
             if dig { "dig" } else { "deposit" }
         );
     }
