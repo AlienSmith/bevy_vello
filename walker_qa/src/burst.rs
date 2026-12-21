@@ -84,9 +84,16 @@ struct Watch {
 
 impl Burst {
     /// Forget the shot, so the next ball can burst too. Every field here is a
-    /// once-per-ball latch: `done` gates `on_ball_hit`, `pieces`/`piece_area`/`watch`
-    /// name entities that no longer exist, and `started` suppresses the second
-    /// "burst:" log line.
+    /// once-per-ball latch: `done` gates `on_ball_hit`, `pieces`/`watch` name
+    /// entities of the last shot, and `started` suppresses the second "burst:"
+    /// log line.
+    ///
+    /// `piece_area` is deliberately NOT cleared: the game reaps the ball the tick
+    /// after the burst despawns it, while the pieces are still falling. Each entry
+    /// is the snow a live piece still owes the layer and is removed by that piece's
+    /// own first static contact (`on_piece_hit`), so it outlives the shot.
+    /// Clearing it stranded every piece that landed after the reap: the observer
+    /// found no area, returned, and the piece lay on the floor forever.
     pub(crate) fn reset_shot(&mut self) {
         self.pending = None;
         self.done = false;
@@ -94,7 +101,6 @@ impl Burst {
         self.watch.clear();
         self.watch_ticks = 0;
         self.pieces.clear();
-        self.piece_area.clear();
         self.started = false;
     }
 }
