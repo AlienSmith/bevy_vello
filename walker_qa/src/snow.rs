@@ -810,10 +810,23 @@ fn rebuild_view(
         ),
     };
     for block in snow.ground_blocks_in(rect, GROUND_BLOCK_COLS) {
-        if let Some(old) = layer.blocks.remove(&block.index) {
-            commands.entity(old).despawn();
-        }
-        let entity = spawn_block_band(commands, &block);
+        // A block keeps its entity across a rebuild: the collider is REPLACED in place,
+        // not despawned and respawned (`GROUND_RESPAWN=1` restores the old behaviour for
+        // A/B). The engine sees a changed collider on a live entity, so contacts, the
+        // raytrace and the guard keep one identity for the block's whole life.
+        let respawn = crate::env::env_flag("GROUND_RESPAWN");
+        let entity = match layer.blocks.get(&block.index).copied() {
+            Some(old) if !respawn => {
+                let (collider, transform) = block_band_collider(&block);
+                commands.entity(old).insert((collider, transform));
+                old
+            }
+            Some(old) => {
+                commands.entity(old).despawn();
+                spawn_block_band(commands, &block)
+            }
+            None => spawn_block_band(commands, &block),
+        };
         // The index is the id; the entity is who currently answers to it.
         layer.blocks.insert(block.index, entity);
         registry.set(block.index, entity);
@@ -1126,7 +1139,9 @@ fn dig_hands(
 /// family with no slab/band seam. The element count is fixed by the block's
 /// sample count (never by the snow), which is what keeps `(block, quad)` a
 /// stable curve id for the guard anchor across rebuilds.
-fn spawn_block_band(commands: &mut Commands, block: &GroundBlock) -> Entity {
+/// The collider and transform for one ground block: the closed band (surface profile,
+/// a skirt below, closed across the bottom), positioned at its own centre.
+fn block_band_collider(block: &GroundBlock) -> (VelloCollider, Transform) {
     let points = &block.points;
     let min_x = block.min_x;
     let max_x = block.max_x;
@@ -1176,6 +1191,11 @@ fn spawn_block_band(commands: &mut Commands, block: &GroundBlock) -> Entity {
         transform,
         VELLO_COLLISION_COOL_DOWN_TIME,
     );
+    (collider, transform)
+}
+
+fn spawn_block_band(commands: &mut Commands, block: &GroundBlock) -> Entity {
+    let (collider, transform) = block_band_collider(block);
     commands
         .spawn((
             VelloSceneBundle {
