@@ -1029,7 +1029,7 @@ fn trigger_landing(
         );
     }
     // `SNOW_TRIGGER_MODE=fall`: snowfall. `SNOW_TRIGGER_AREA` px² per tick in TOTAL,
-    // spread evenly over a strip around the walker (-100..+200 px of the lower foot),
+    // spread evenly over a strip around the walker (`SNOW_FALL_BEHIND`/`AHEAD`),
     // so the floor rises everywhere the walker is about to step instead of in a mound
     // that a moving foot leaves behind.
     let fall = std::env::var("SNOW_TRIGGER_MODE")
@@ -1044,9 +1044,13 @@ fn trigger_landing(
             let Some(base) = low else {
                 continue;
             };
-            let n = 16;
+            // `SNOW_FALL_BEHIND` / `SNOW_FALL_AHEAD` (px, default 100 / 200) size the strip;
+            // a point every ~20 px.
+            let behind = crate::env::env_f32("SNOW_FALL_BEHIND").unwrap_or(100.0);
+            let ahead = crate::env::env_f32("SNOW_FALL_AHEAD").unwrap_or(200.0);
+            let n = (((behind + ahead) / 20.0).round() as usize).max(2) + 1;
             for i in 0..n {
-                let dx = -100.0 + 300.0 * i as f32 / (n - 1) as f32;
+                let dx = -behind + (behind + ahead) * i as f32 / (n - 1) as f32;
                 ops.push(
                     GroundSource::Trigger,
                     GroundOp::Deposit {
