@@ -1028,6 +1028,38 @@ fn trigger_landing(
             if dig { "dig" } else { "deposit" }
         );
     }
+    // `SNOW_TRIGGER_MODE=fall`: snowfall. `SNOW_TRIGGER_AREA` px² per tick in TOTAL,
+    // spread evenly over a strip around the walker (-100..+200 px of the lower foot),
+    // so the floor rises everywhere the walker is about to step instead of in a mound
+    // that a moving foot leaves behind.
+    let fall = std::env::var("SNOW_TRIGGER_MODE")
+        .map(|v| v.trim().eq_ignore_ascii_case("fall"))
+        .unwrap_or(false);
+    if fall {
+        for rig in &rigs {
+            let low = (0..2)
+                .filter_map(|slot| particles.get(rig.handles.feet[slot]).ok())
+                .map(|p| p.particle.pos)
+                .max_by(|a, b| a.y.total_cmp(&b.y));
+            let Some(base) = low else {
+                continue;
+            };
+            let n = 16;
+            for i in 0..n {
+                let dx = -100.0 + 300.0 * i as f32 / (n - 1) as f32;
+                ops.push(
+                    GroundSource::Trigger,
+                    GroundOp::Deposit {
+                        pos: Vec2::new(base.x + dx, base.y),
+                        normal: Vec2::NEG_Y,
+                        area: amount / n as f32,
+                        salt: 0x7113 + i as u32,
+                    },
+                );
+            }
+        }
+        return;
+    }
     for rig in &rigs {
         for slot in 0..2 {
             let Ok(fp) = particles.get(rig.handles.feet[slot]) else {
