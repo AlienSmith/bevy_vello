@@ -1,47 +1,50 @@
 //! Joint-particle collision guards: raycast-predicted contact planes armed as
 //! engine-side joint contact constraints on flagged skeleton particles.
 //!
-//! Two systems, mirroring the collider-against-collider flow exactly
+//! Three systems, mirroring the collider-against-collider flow exactly
 //! (detect late in tick N, respond early in tick N+1):
 //!
 //! - [`emit_particle_guard_rays`] (FixedUpdate, before `collect_raytrace_commands`):
 //!   for every skeleton particle flagged `contact_guarded`, trace two segments
 //!   ending at the particle's current post-physics position:
 //!   1. the maintained previous position → current position, and
-//!   2. a one-frame outside-of-collider position → current position.
+//!   2. an outside-of-collider anchor position → current position (see below).
 //!   The outside segment gives an entry intersection for the case where the
 //!   collision and the slide happen in the same frame (both endpoints end up
 //!   inside the collider); the motion segment covers ordinary motion / fast-fall
 //!   crossings. Positions are tracked by this module because the engine's
 //!   `previous_pos` is a velocity carrier, not history.
-//! - [`arm_particle_guards`] (FixedUpdate, before `update_constraint_world`): read
-//!   the raytrace batch, resolve the hit plane (point + outward normal — CPU-side
-//!   cubic projection, since the GPU result carries no normal), and arm the engine
-//!   `arm_joint_contact` guard for that frame. A resolved hit also creates the
-//!   particle's outside anchor for the next emission: the hit point offset along
-//!   the outward normal (preferring the motion-ray crossing when both rays hit).
+//! - [`resolve_guard_hits`] (FixedUpdate, right after the raytrace): resolve each hit
+//!   to a world plane (point + outward normal — CPU-side cubic projection, since the
+//!   GPU result carries no normal) while the traced collider still exists. The next
+//!   tick's apply point may respawn a ground block, so the plane is handed over as
+//!   numbers, not as an entity to look up.
+//! - [`arm_particle_guards`] (FixedUpdate, before `update_constraint_world`): arm the
+//!   engine `arm_joint_contact` guard for that frame from the resolved planes. A
+//!   resolved hit also creates the particle's one-emission outside anchor: the hit
+//!   point offset along the outward normal (preferring the motion-ray crossing when
+//!   both rays hit) — where the guard corrects the particle to.
 //!
-//! There is no hold cycle or latch lifecycle: every frame is independent. The
-//! outside anchor is consumed by the very next emission (`emit_particle_guard_rays`
-//! runs later in the same fixed tick). For a RAW anchor (unregistered surface) it
-//! is cleared there and not carried into later frames. For a registered ground
-//! block the anchor is stored as a curve reference — `(block, quad, t)` through
-//! [`GroundRegistry`], the id space `walker_snow::ground` makes stable for the life
-//! of the map — and is re-resolved against the block's CURRENT shape at every
-//! emission: a collider rebuild under a loaded foot moves the anchor exactly as the
-//! ground moves, instead of leaving a stale world point inside the slab below the
-//! band. If the block has no live collider, the last resolved point is used for
-//! that one frame and the anchor is dropped, so acquisition starts fresh.
+//! There is no hold cycle or latch lifecycle: every frame is independent, and the
+//! anchor lives one emission. The second ray's origin is that anchor if there is one
+//! (the previous position is then expected to be inside, the correction being a frame
+//! late), else the previous position (expected outside). Only that seed is ever moved,
+//! and only if it IS inside the current colliders ([`curve::port_outside`]): a static
+//! collider leaves it alone, a collider that grew over it (a snow deposit) moves it to
+//! the new surface. Emission and trace share a tick and a geometry, so the origin is
+//! outside what the ray is traced against by construction. [`JointGuardState::ports`]
+//! counts the moves: zero on static ground, so a non-zero count on a tick where
+//! nothing rebuilt is a violated invariant.
 //!
 //! The guard supersedes the contact-report-driven soft collision for a guarded
 //! joint (engine-side skip). Everything is gated behind `JOINT_GUARD=1` — default
 //! off, existing behavior bit-identical.
 
 use bevy::prelude::*;
-use vello::kurbo::{BezPath, Point, QuadBez};
+use vello::kurbo::{Point, QuadBez};
 
 use crate::collision::{
-    curve::{bevy_affine_of, quad_frame, quad_nearest_t, quads_of},
+    curve::{bevy_affine_of, port_outside, quad_frame, quad_nearest_t, quads_of, Curve, Port},
     RayTraceBatch, RayTraceKind, VelloRayTraceCommand, VELLO_COLLISION_WORLD_RATIO,
 };
 use crate::integrations::physics::{
@@ -160,27 +163,68 @@ fn flip(v: Vec2) -> Vec2 {
     Vec2::new(v.x, -v.y)
 }
 
-/// Emit two segments per guarded particle, both ending at the particle's
+/// How deep a seed may sit inside a collider and still be ported out, px
+/// (`GUARD_PORT_REACH`). Defaults to the pin band: past what the guard could catch
+/// anyway, and far beyond what the host lets one tick's deposit raise the surface.
+fn guard_port_reach() -> f32 {
+    use std::sync::OnceLock;
+    static R: OnceLock<f32> = OnceLock::new();
+    *R.get_or_init(|| env_f32("GUARD_PORT_REACH", guard_pin_band()))
+}
+
+/// The colliders within `radius` of `p`, as curves for the port query. The box
+/// test is the broad phase's own convention (local aabb + translation, bevy
+/// y-up). A non-zero `ignore_group` is skipped exactly as the rays skip it: the
+/// character's own boot and leg colliders are not ground.
+fn curves_near(
+    colliders: &Query<&VelloCollider>,
+    p: Vec2,
+    radius: f32,
+    ignore_group: Option<u32>,
+) -> Vec<Curve> {
+    let mut out = Vec::new();
+    for c in colliders.iter() {
+        if ignore_group.is_some_and(|g| c.collision_group == g) {
+            continue;
+        }
+        let pos = c.soft_body_global_transform.translation;
+        let (x0, y0) = (c.aabb.x0 as f32 + pos.x, c.aabb.y0 as f32 + pos.y);
+        let (x1, y1) = (c.aabb.x1 as f32 + pos.x, c.aabb.y1 as f32 + pos.y);
+        if p.x < x0 - radius || p.x > x1 + radius || p.y < y0 - radius || p.y > y1 + radius {
+            continue;
+        }
+        out.push(Curve::of(c));
+    }
+    out
+}
+
+/// Emit up to two segments per guarded particle, both ending at the particle's
 /// current post-physics position (bevy world space):
 ///
 /// - [`RayTraceKind::JointGuardMotion`]: the maintained previous position →
 ///   current position. Covers ordinary per-frame motion and fast-fall crossings.
-/// - [`RayTraceKind::JointGuardOutside`]: the one-frame outside-of-collider
-///   position → current position. Used only when the collision and the slide
-///   happened in the same frame, so `prev → current` has both endpoints inside;
-///   the segment from the outside anchor still enters through the boundary and
-///   yields a plane to resolve the particle out of it.
+/// - [`RayTraceKind::JointGuardOutside`]: a position that SHOULD be outside the
+///   collider → current position. It exists for the case where the collision
+///   and the slide happen in one frame, so `prev → current` has no entry
+///   crossing; this segment still enters through the boundary and yields a
+///   plane to resolve the particle out of it.
 ///
-/// A small [`CCD_MARGIN`] is added to both lengths so a particle resting on the
-/// guard's standoff plane still reaches the surface underneath. The previous
-/// position is updated every tick. The outside anchor is set by a resolved hit
-/// in [`arm_particle_guards`] earlier in the same fixed tick and is consumed
-/// (cleared) by this emission, so it never survives into another frame.
+/// The outside origin is the one-emission anchor (where the last resolved hit
+/// corrected the particle to) if there is one, else the previous position. With
+/// an anchor the previous position is expected to be inside (the correction is a
+/// frame late); without one, it is expected to be outside. Only that seed is
+/// ever ported, and only if it IS inside the current colliders
+/// ([`port_outside`]): a static collider leaves it untouched, a collider that
+/// grew over it moves it to the new surface. The ray is traced in this same
+/// tick against the same geometry, so its origin is outside what it is traced
+/// against by construction.
+///
+/// The second segment is skipped when it would only duplicate the motion segment
+/// (no anchor, and `prev` needed no port).
 pub fn emit_particle_guard_rays(
     particles: Query<(Entity, &VelloParticle)>,
     roots: Query<&VelloCharacterPhysicsRoot>,
     colliders: Query<&VelloCollider>,
-    registry: Res<GroundRegistry>,
     mut guard_state: ResMut<JointGuardState>,
     mut commands: EventWriter<VelloRayTraceCommand>,
 ) {
@@ -188,6 +232,9 @@ pub fn emit_particle_guard_rays(
         return;
     }
     guard_state.entries.retain(|e, _| particles.get(*e).is_ok());
+    let standoff = guard_standoff();
+    let reach = guard_port_reach();
+    let (mut ported, mut too_deep) = (0u32, 0u32);
     for (entity, vp) in particles.iter() {
         if !vp.particle.contact_guarded {
             continue;
@@ -197,10 +244,9 @@ pub fn emit_particle_guard_rays(
         let prev = entry.prev.unwrap_or(cur);
         if vp.guard_disabled {
             // Runtime override: behave as unguarded, keep position history for
-            // re-enable, drop both anchors so acquisition starts fresh.
+            // re-enable, drop the anchor so acquisition starts fresh.
             entry.prev = Some(cur);
             entry.outside = None;
-            entry.anchor = None;
             continue;
         }
         // Skip the character's own colliders on the ray (same-group rule):
@@ -226,33 +272,56 @@ pub fn emit_particle_guard_rays(
                 });
             };
         emit_segment(&mut commands, prev, RayTraceKind::JointGuardMotion);
-        // Outside origin, preferring the curve-referenced ground anchor: it is
-        // re-resolved HERE, against the block's current collider, so a rebuild
-        // in this tick's apply point is already reflected and the anchor cannot
-        // be the stale world point that used to sit inside the slab under the
-        // band. A raw anchor (unregistered surface) is still consumed one-frame
-        // as before; a block that resolves to nothing falls back to its `last`
-        // for this frame only, dropping the anchor so acquisition starts fresh.
-        let outside = match entry.anchor.take() {
-            Some(a) => match anchor_outside(&registry, |e| colliders.get(e).ok(), a) {
-                Some(p) => {
-                    entry.anchor = Some(AnchorRef { last: p, ..a });
-                    Some(p)
-                }
-                None => {
-                    if guard_log() {
-                        eprintln!("[anchor] stale-fallback block={} on {entity:?}", a.block);
-                    }
-                    Some(a.last)
-                }
-            },
-            None => entry.outside.take(),
-        };
-        if let Some(outside) = outside {
-            emit_segment(&mut commands, outside, RayTraceKind::JointGuardOutside);
-        }
+
+        // The anchor lives one emission: consumed here, replaced only by a new hit.
+        let anchor = entry.outside.take();
         entry.prev = Some(cur);
+        // (origin, worth a ray of its own)
+        let mut origin: Option<(Vec2, bool)> = None;
+        for (seed, is_anchor) in [(anchor, true), (Some(prev), false)] {
+            let Some(seed) = seed else { continue };
+            let curves = curves_near(&colliders, seed, 2.0 * reach, ignore_group);
+            match port_outside(&curves, seed, standoff, reach) {
+                Port::Outside => {
+                    // An anchor is worth its ray; an outside `prev` only repeats
+                    // the motion segment.
+                    origin = Some((seed, is_anchor));
+                    break;
+                }
+                Port::Ported(q) => {
+                    ported += 1;
+                    if guard_log() {
+                        eprintln!(
+                            "[port] {} ({:.1},{:.1}) -> ({:.1},{:.1}) on {entity:?}",
+                            if is_anchor { "anchor" } else { "prev" },
+                            seed.x,
+                            seed.y,
+                            q.x,
+                            q.y
+                        );
+                    }
+                    origin = Some((q, true));
+                    break;
+                }
+                Port::TooDeep => {
+                    too_deep += 1;
+                    if guard_log() {
+                        eprintln!(
+                            "[port] {} ({:.1},{:.1}) too deep on {entity:?}",
+                            if is_anchor { "anchor" } else { "prev" },
+                            seed.x,
+                            seed.y
+                        );
+                    }
+                }
+            }
+        }
+        if let Some((origin, true)) = origin {
+            emit_segment(&mut commands, origin, RayTraceKind::JointGuardOutside);
+        }
     }
+    guard_state.ports += ported;
+    guard_state.ports_too_deep += too_deep;
 }
 
 /// Per-guarded-particle tracking state (bevy world space, y-up).
@@ -260,59 +329,11 @@ pub fn emit_particle_guard_rays(
 pub struct GuardState {
     /// Position at the last ray emission (post-physics).
     pub prev: Option<Vec2>,
-    /// One-frame outside-of-collider anchor for surfaces with no curve identity
-    /// (platforms, the ball, anything not in [`GroundRegistry`]): the last
-    /// resolved collision point offset along its outward normal. Set by
-    /// [`arm_particle_guards`] and consumed (cleared) by the next
-    /// [`emit_particle_guard_rays`].
+    /// The one-emission outside anchor: the last resolved hit's plane point offset
+    /// along its outward normal — where the guard corrects the particle to. Set by
+    /// [`arm_particle_guards`], consumed (cleared) by the next
+    /// [`emit_particle_guard_rays`], never carried further.
     pub outside: Option<Vec2>,
-    /// The ground anchor as a CURVE reference instead of a point (registered
-    /// ground blocks only). Re-resolved every emission against the block's
-    /// current shape, so a collider rebuild under a loaded foot cannot leave
-    /// the anchor sitting in the ground under the band it came from — a raw
-    /// point just outside one band is comfortably inside the slab below it.
-    pub anchor: Option<AnchorRef>,
-}
-
-/// An outside anchor stored as `(block, quad, t)` into the ground id space
-/// created by `walker_snow::ground`: fixed-x columns whose sample and quad
-/// counts never change for the life of the map, so the same reference resolves
-/// against whatever the block's surface currently is. [`GroundRegistry`] maps
-/// the block id to the collider entity that currently implements it.
-#[derive(Clone, Copy, Debug)]
-pub struct AnchorRef {
-    /// Ground block index (registry key).
-    pub block: usize,
-    /// Quad ordinal into `curve::quads_of` of the block's collider path.
-    pub seq: usize,
-    /// Curve parameter of the resolved hit.
-    pub t: f64,
-    /// Outward-offset distance applied on every re-resolution, px.
-    pub standoff: f32,
-    /// Last resolved outside point (bevy space). Used for exactly one frame if
-    /// the block has no live collider at re-resolution time; the anchor is
-    /// dropped then and acquisition starts fresh.
-    pub last: Vec2,
-}
-
-/// Re-resolve a curve anchor to an outside emission point (bevy world space):
-/// `(block, quad, t)` on the block's CURRENT collider, offset along the outward
-/// normal by the stored standoff. `None` when the block has no live entity, the
-/// path no longer has that quad, or the quad is degenerate at `t`.
-///
-/// `collider_of` looks a registry entity up in the world; the system passes
-/// `|e| colliders.get(e).ok()`, tests pass a direct table.
-fn anchor_outside<'c>(
-    registry: &GroundRegistry,
-    mut collider_of: impl FnMut(Entity) -> Option<&'c VelloCollider>,
-    anchor: AnchorRef,
-) -> Option<Vec2> {
-    let entity = *registry.block_entities.get(&anchor.block)?;
-    let collider = collider_of(entity)?;
-    let affine = bevy_affine_of(collider);
-    let frames = quads_of(&collider.shape);
-    let (point, normal) = quad_frame(&affine, &frames, anchor.seq, anchor.t)?;
-    Some(point + normal * anchor.standoff)
 }
 
 /// The map-side table of which collider entity currently implements each
@@ -366,22 +387,157 @@ pub struct JointGuardState {
     /// Last miss: why the acquisition stood down, and the depth it saw (px below the
     /// plane for `far-from-plane`, the ray length otherwise).
     pub miss_reason: Option<(&'static str, f32)>,
+    /// Seeds [`emit_particle_guard_rays`] had to move out of a collider. On static
+    /// ground this stays at zero: a seed that should be outside already is. It
+    /// counts only ticks where a collider grew over the seed (or a particle was left
+    /// inside by an unresolved frame), so it is the guard's own invariant check.
+    pub ports: u32,
+    /// Seeds inside by more than the port reach; not trusted, not used.
+    pub ports_too_deep: u32,
+    /// Hit planes resolved right after the raytrace, while the hit collider still
+    /// exists, for [`arm_particle_guards`] to consume next tick.
+    resolved: Vec<ResolvedHit>,
+    /// Motion-ray crossings that resolved no plane, for the miss accounting.
+    crossed: Vec<(Entity, &'static str, f32)>,
 }
 
-/// Arm the engine guards from the previous tick's raytrace batch. For each
-/// guarded particle, use the closest resolved hit plane among its outside-ray
-/// and motion-ray results, project that plane by the standoff, arm the
-/// one-frame engine contact, and record a one-frame outside anchor at that
-/// collision point (preferring the motion-ray crossing when both rays hit).
-/// No latches or hold frames: a hit arms this frame only; a miss arms nothing.
-/// The anchor is cleared by the next emission in the same fixed tick; it is
-/// never carried across frames.
-pub fn arm_particle_guards(
+/// A raytrace hit resolved to a world plane (bevy space): a point on the surface
+/// and its outward normal. Resolved when the trace finishes, against the collider
+/// that was traced, so a rebuild between the trace and the arming cannot lose it.
+#[derive(Clone, Copy, Debug)]
+struct ResolvedHit {
+    src: Entity,
+    kind: RayTraceKind,
+    point: Vec2,
+    normal: Vec2,
+}
+
+/// Resolve every guard ray hit of this tick's batch to a world plane, right after
+/// the trace and BEFORE the next tick's apply point can rebuild the hit collider.
+///
+/// The arming happens at the start of the next tick, after `apply_ground_changes`
+/// has respawned any block a landing touched. Looking the hit entity up THEN
+/// finds it gone (`no-collider`) on exactly the ticks that matter, so the plane is
+/// resolved here, from the collider that was traced, and handed over as numbers.
+/// The plane can be one tick behind a surface that moves again in between; the
+/// next emission's ported anchor re-resolves it against the new geometry.
+pub fn resolve_guard_hits(
     batch: Res<RayTraceBatch>,
-    registry: Res<GroundRegistry>,
+    particles: Query<&VelloParticle>,
+    colliders: Query<&VelloCollider>,
+    mut guard_state: ResMut<JointGuardState>,
+) {
+    let mut resolved: Vec<ResolvedHit> = Vec::new();
+    // (particle, why it stood down, depth seen) for every motion-ray crossing that
+    // produced no plane. `hit_entity` empty means the ray found nothing, so the foot
+    // did not cross a surface and it is not a miss; `len` means the surface sits past
+    // the motion segment for the same reason.
+    let mut crossed: Vec<(Entity, &'static str, f32)> = Vec::new();
+    if joint_guard_enabled() {
+        for entry in &batch.entries {
+            let kind = entry.command.kind;
+            if kind == RayTraceKind::Generic {
+                continue;
+            }
+            let src = entry.command.source_entity;
+            let rejects = guard_log();
+            let mut reject = |reason: &'static str, len: f32, maxd: f32| {
+                if kind == RayTraceKind::JointGuardMotion
+                    && entry.hit_entity.is_some()
+                    && reason != "len"
+                {
+                    crossed.push((src, reason, len));
+                }
+                if rejects {
+                    eprintln!(
+                        "[acq] src={:?} kind={:?} len={:.1}/{:.1} t={:.3} origin=({:.1},{:.1}) dir=({:.2},{:.2}) -> {reason}",
+                        src,
+                        kind,
+                        len,
+                        maxd,
+                        entry.result.t,
+                        entry.command.origin.x,
+                        entry.command.origin.y,
+                        entry.command.direction.x,
+                        entry.command.direction.y,
+                    );
+                }
+            };
+            let Some(hit_entity) = entry.hit_entity else {
+                reject("miss", 0.0, entry.command.max_distance);
+                continue;
+            };
+            let hit_len = entry.result.t as f32 / VELLO_COLLISION_WORLD_RATIO;
+            if hit_len > entry.command.max_distance + 1e-3 {
+                reject("len", hit_len, entry.command.max_distance);
+                continue;
+            }
+            let Ok(vp) = particles.get(src) else {
+                reject("no-particle", hit_len, entry.command.max_distance);
+                continue;
+            };
+            if !vp.particle.contact_guarded {
+                reject("unmarked", hit_len, entry.command.max_distance);
+                continue;
+            }
+            if vp.guard_disabled {
+                reject("disabled", hit_len, entry.command.max_distance);
+                continue;
+            }
+            let Ok(collider) = colliders.get(hit_entity) else {
+                reject("no-collider", hit_len, entry.command.max_distance);
+                continue;
+            };
+            // The ray's approach direction resolves which side of the hit is
+            // outside: the guard must keep the particle on the side it came from.
+            let approach = if entry.command.direction.length_squared() > 1e-6 {
+                entry.command.direction
+            } else {
+                Vec2::NEG_Y
+            };
+            let Some((point_bevy, normal_bevy, _seq, _t)) =
+                resolve_hit_plane(collider, &entry.result, approach)
+            else {
+                reject("plane-reject", hit_len, entry.command.max_distance);
+                continue; // back-face and unmappable hits stand down
+            };
+            resolved.push(ResolvedHit {
+                src,
+                kind,
+                point: point_bevy,
+                normal: normal_bevy,
+            });
+            if rejects {
+                eprintln!(
+                    "[acq] src={:?} kind={:?} len={:.1}/{:.1} t={:.3} idx={} -> HIT pt=({:.1},{:.1}) norm={:.3},{:.3}",
+                    src,
+                    kind,
+                    hit_len,
+                    entry.command.max_distance,
+                    entry.result.t,
+                    entry.result.cubic_index,
+                    point_bevy.x,
+                    point_bevy.y,
+                    normal_bevy.x,
+                    normal_bevy.y
+                );
+            }
+        }
+
+    }
+    guard_state.resolved = resolved;
+    guard_state.crossed = crossed;
+}
+
+/// Arm the engine guards from the previous tick's resolved hit planes. For each
+/// guarded particle, use the closest resolved plane among its outside-ray and
+/// motion-ray results, project it by the standoff, arm the one-frame engine
+/// contact, and record the one-emission outside anchor at the corrected point
+/// (preferring the motion-ray crossing when both rays hit). No latches or hold
+/// frames: a hit arms this frame only; a miss arms nothing.
+pub fn arm_particle_guards(
     mut guard_state: ResMut<JointGuardState>,
     mut particles: Query<&mut VelloParticle>,
-    colliders: Query<&VelloCollider>,
     mut constraint_world: ResMut<VelloConstraintWorld>,
 ) {
     // Publish the per-frame "heavy" status: clear it FIRST so a disabled guard
@@ -395,121 +551,19 @@ pub fn arm_particle_guards(
         return;
     }
 
-    #[derive(Clone, Copy)]
-    struct HitPlane {
-        point: Vec2,
-        normal: Vec2,
-        /// Curve reference for the anchor: quad ordinal (into `quads_of` of the
-        /// hit collider's shape), parameter, and the hit collider entity.
-        seq: usize,
-        t: f64,
-        surface: Entity,
-    }
-
     // Per guarded particle: (outside-ray hit, motion-ray hit). BTreeMap keeps
     // the arm order deterministic across runs (Entity order).
-    let mut chosen: std::collections::BTreeMap<Entity, (Option<HitPlane>, Option<HitPlane>)> =
-        std::collections::BTreeMap::new();
-    // (particle, why it stood down, depth seen) for every motion-ray crossing that
-    // produced no plane. `hit_entity` empty means the ray found nothing, so the foot
-    // did not cross a surface and it is not a miss; `len` means the surface sits past
-    // the motion segment for the same reason.
-    let mut crossed: Vec<(Entity, &'static str, f32)> = Vec::new();
-
-    for entry in &batch.entries {
-        let kind = entry.command.kind;
-        if kind == RayTraceKind::Generic {
-            continue;
-        }
-        let src = entry.command.source_entity;
-        let rejects = guard_log();
-        let mut reject = |reason: &'static str, len: f32, maxd: f32| {
-            if kind == RayTraceKind::JointGuardMotion
-                && entry.hit_entity.is_some()
-                && reason != "len"
-            {
-                crossed.push((src, reason, len));
-            }
-            if rejects {
-                eprintln!(
-                    "[acq] src={:?} kind={:?} len={:.1}/{:.1} t={:.3} origin=({:.1},{:.1}) dir=({:.2},{:.2}) -> {reason}",
-                    src,
-                    kind,
-                    len,
-                    maxd,
-                    entry.result.t,
-                    entry.command.origin.x,
-                    entry.command.origin.y,
-                    entry.command.direction.x,
-                    entry.command.direction.y,
-                );
-            }
-        };
-        let Some(hit_entity) = entry.hit_entity else {
-            reject("miss", 0.0, entry.command.max_distance);
-            continue;
-        };
-        let hit_len = entry.result.t as f32 / VELLO_COLLISION_WORLD_RATIO;
-        if hit_len > entry.command.max_distance + 1e-3 {
-            reject("len", hit_len, entry.command.max_distance);
-            continue;
-        }
-        let Ok(vp) = particles.get_mut(src) else {
-            reject("no-particle", hit_len, entry.command.max_distance);
-            continue;
-        };
-        if !vp.particle.contact_guarded {
-            reject("unmarked", hit_len, entry.command.max_distance);
-            continue;
-        }
-        if vp.guard_disabled {
-            reject("disabled", hit_len, entry.command.max_distance);
-            continue;
-        }
-        let Ok(collider) = colliders.get(hit_entity) else {
-            reject("no-collider", hit_len, entry.command.max_distance);
-            continue;
-        };
-        // The ray's approach direction resolves which side of the hit is
-        // outside: the guard must keep the particle on the side it came from.
-        let approach = if entry.command.direction.length_squared() > 1e-6 {
-            entry.command.direction
-        } else {
-            Vec2::NEG_Y
-        };
-        let Some((point_bevy, normal_bevy, seq, t)) =
-            resolve_hit_plane(collider, &entry.result, approach)
-        else {
-            reject("plane-reject", hit_len, entry.command.max_distance);
-            continue; // back-face and unmappable hits stand down
-        };
-        let slot = chosen.entry(src).or_insert((None, None));
-        let hit = HitPlane {
-            point: point_bevy,
-            normal: normal_bevy,
-            seq,
-            t,
-            surface: hit_entity,
-        };
-        match kind {
+    let mut chosen: std::collections::BTreeMap<
+        Entity,
+        (Option<ResolvedHit>, Option<ResolvedHit>),
+    > = std::collections::BTreeMap::new();
+    let mut crossed = std::mem::take(&mut guard_state.crossed);
+    for hit in std::mem::take(&mut guard_state.resolved) {
+        let slot = chosen.entry(hit.src).or_insert((None, None));
+        match hit.kind {
             RayTraceKind::JointGuardOutside => slot.0 = Some(hit),
             RayTraceKind::JointGuardMotion => slot.1 = Some(hit),
-            RayTraceKind::Generic => unreachable!(),
-        }
-        if rejects {
-            eprintln!(
-                "[acq] src={:?} kind={:?} len={:.1}/{:.1} t={:.3} idx={} -> HIT pt=({:.1},{:.1}) norm={:.3},{:.3}",
-                src,
-                kind,
-                hit_len,
-                entry.command.max_distance,
-                entry.result.t,
-                entry.result.cubic_index,
-                point_bevy.x,
-                point_bevy.y,
-                normal_bevy.x,
-                normal_bevy.y
-            );
+            RayTraceKind::Generic => {}
         }
     }
 
@@ -523,7 +577,7 @@ pub fn arm_particle_guards(
             continue;
         }
         let cur_bevy = flip(vp.particle.pos);
-        let plane_dist = |h: &HitPlane| (cur_bevy - h.point).dot(h.normal).abs();
+        let plane_dist = |h: &ResolvedHit| (cur_bevy - h.point).dot(h.normal).abs();
         let hit = match (&outside_hit, &motion_hit) {
             (Some(outside), Some(motion)) => {
                 if plane_dist(outside) <= plane_dist(motion) {
@@ -592,37 +646,15 @@ pub fn arm_particle_guards(
         );
         vp.guard_armed = true;
         armed += 1;
-        // Outside anchor for the next emission's outside→current ray. The
-        // collision point (plus the standoff) is already outside the surface;
-        // back off a little more so a ray from it does not start on the curve.
-        // For a registered ground block the anchor is stored as a CURVE
-        // reference — (block, quad, t) — so the emission re-resolves it against
-        // the block's current shape instead of carrying a raw point across a
-        // rebuild. Unregistered surfaces keep the raw one-frame point.
+        // The one-emission outside anchor: where this guard corrects the particle to
+        // (the collision point plus the standoff), backed off a little more so a ray
+        // from it does not start on the curve. The next emission consumes it, ports
+        // it if the surface moved, and drops it.
         let standoff = guard_standoff() + ORIGIN_BACKOFF;
-        let raw = anchor.point + anchor.normal * standoff;
         let entry = guard_state.entries.entry(entity).or_default();
-        match registry.block_of(anchor.surface) {
-            Some(block) => {
-                entry.anchor = Some(AnchorRef {
-                    block,
-                    seq: anchor.seq,
-                    t: anchor.t,
-                    standoff,
-                    last: raw,
-                });
-                entry.outside = None;
-                if guard_log() {
-                    eprintln!(
-                        "[anchor] curve block={block} seq={} t={:.3} on {entity:?}",
-                        anchor.seq, anchor.t
-                    );
-                }
-            }
-            None => {
-                entry.anchor = None;
-                entry.outside = Some(raw);
-            }
+        entry.outside = Some(anchor.point + anchor.normal * standoff);
+        if guard_log() {
+            eprintln!("[anchor] one-frame on {entity:?}");
         }
     }
 
@@ -655,11 +687,12 @@ pub fn arm_particle_guards(
         let t = TICK.fetch_add(1, Ordering::Relaxed);
         if t % 30 == 0 {
             eprintln!(
-                "[guard t={}] armed={} batch={} states={}",
+                "[guard t={}] armed={} states={} ports={} too-deep={}",
                 t,
                 armed,
-                batch.entries.len(),
-                guard_state.entries.len()
+                guard_state.entries.len(),
+                guard_state.ports,
+                guard_state.ports_too_deep
             );
         }
     }
@@ -734,6 +767,7 @@ fn resolve_hit_plane(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vello::kurbo::BezPath;
 
     /// A ground slab in shape-local (bevy-local) space, built like the QA floor:
     /// a closed quad of straight cubics. Edge order: top (-50,0)->(50,0),
@@ -895,65 +929,6 @@ mod tests {
         let (rp, rn) = quad_frame(&affine, &quads, seq, t).expect("stored frame resolves");
         assert!((rp - point).length() < 0.1, "{rp} vs {point}");
         assert!(rn.dot(normal) > 0.999, "{rn} vs {normal}");
-    }
-
-    #[test]
-    fn anchor_outside_resolves_through_the_registry_to_the_current_shape() {
-        // Block 3 is the test slab (top edge local y=0, identity transform).
-        // An anchor at (seq 0, t 0.5) with 1 px standoff must land on the TOP
-        // face +1 up in bevy space — through the registry, not from `last`.
-        let collider = test_collider();
-        let mut reg = GroundRegistry::default();
-        let e = Entity::from_raw(42);
-        reg.set(3, e);
-        let a = AnchorRef {
-            block: 3,
-            seq: 0,
-            t: 0.5,
-            standoff: 1.0,
-            last: Vec2::new(99.0, 99.0),
-        };
-        let p = anchor_outside(&reg, |q| (q == e).then_some(&collider), a)
-            .expect("registered block resolves");
-        assert!(
-            (p - Vec2::new(0.0, 1.0)).length() < 0.05,
-            "top-face point + 1 px up, `last` unused: {p}"
-        );
-
-        // A rebuild replaces the entity under the SAME id: the anchor
-        // re-resolves to the new collider's geometry (the slab's top face is now
-        // at bevy y=-50), which is exactly what a guard needs when a landing
-        // respawns the band under its foot.
-        let e2 = Entity::from_raw(43);
-        reg.set(3, e2);
-        let moved = VelloCollider::new(
-            &flat_ground_path(),
-            None,
-            &vello::kurbo::Rect::new(-50.0, 0.0, 50.0, 40.0),
-            Vec2::ZERO,
-            vello::peniko::Color::WHITE.into(),
-            0.0,
-            false,
-            None,
-            None,
-            None,
-            0,
-            Transform::from_xyz(0.0, -50.0, 0.0),
-            0.0,
-        );
-        let p2 = anchor_outside(&reg, |q| (q == e2).then_some(&moved), a)
-            .expect("rebuilt block under the same id resolves");
-        assert!(
-            (p2 - Vec2::new(0.0, -49.0)).length() < 0.05,
-            "followed the rebuilt shape: {p2}"
-        );
-        // The stale entity no longer answers for block 3.
-        assert!(anchor_outside(&reg, |q| (q == e).then_some(&collider), a).is_none());
-
-        // Block gone from the registry entirely: None — the caller falls back to
-        // `last` for one frame and drops the anchor.
-        reg.remove(3);
-        assert!(anchor_outside(&reg, |_| None, a).is_none());
     }
 
     #[test]

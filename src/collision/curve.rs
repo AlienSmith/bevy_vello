@@ -206,6 +206,18 @@ fn quad_point(q: &QuadBez, t: f64) -> Point {
     )
 }
 
+/// [`quad_frame`] that steps inward from a cusp. The ground blocks' last surface
+/// quad is `[start, last, last]` (`fit::open`'s degenerate straight segment), whose
+/// tangent is ZERO at `t = 1`, so the exact frame there is undefined — and a query
+/// whose nearest point is a block's end corner would lose its top-surface candidate
+/// and be left with the neighbouring side face alone. A hair inside the quad has the
+/// same point and a well-defined tangent.
+fn frame_near(affine: &Affine, quads: &[QuadBez], seq: usize, t: f64) -> Option<(Vec2, Vec2)> {
+    quad_frame(affine, quads, seq, t)
+        .or_else(|| quad_frame(affine, quads, seq, if t >= 0.5 { t - 1e-3 } else { t + 1e-3 }))
+        .or_else(|| quad_frame(affine, quads, seq, if t >= 0.5 { t - 1e-2 } else { t + 1e-2 }))
+}
+
 /// Every quad of `c` within `radius` of `p`: (distance, quad ordinal, t). Only
 /// quads whose control-polygon box (grown by `radius`) holds `p` are solved, so
 /// a query touches a handful of quads however long the path is.
@@ -255,7 +267,7 @@ pub fn closest_on_curve(c: &Curve, p: Vec2, radius: f32) -> Option<Closest> {
         if d > dmin + TIE {
             continue;
         }
-        let Some((point, normal)) = quad_frame(&c.affine, &c.quads, seq, t) else {
+        let Some((point, normal)) = frame_near(&c.affine, &c.quads, seq, t) else {
             continue;
         };
         let side = (p - point).dot(normal);
@@ -313,7 +325,7 @@ pub fn port_outside(curves: &[Curve], p: Vec2, standoff: f32, reach: f32) -> Por
             _ => continue,
         }
         for (d, seq, t) in quad_hits(c, p, search) {
-            let Some((point, normal)) = quad_frame(&c.affine, &c.quads, seq, t) else {
+            let Some((point, normal)) = frame_near(&c.affine, &c.quads, seq, t) else {
                 continue;
             };
             let exit = point + normal * standoff;
@@ -484,5 +496,40 @@ mod tests {
         };
         assert!(q.y >= -1e-3, "ends up above the ground, not inside A: {q}");
         assert_eq!(port_outside(&c, q, 0.5, 8.0), Port::Outside);
+    }
+
+    /// A band built like the QA ground blocks: the surface ends in `fit::open`'s
+    /// degenerate last quad `[start, last, last]`, whose tangent is zero at its end.
+    fn open_band(x0: f64, x1: f64, top: f64) -> Curve {
+        let mut p = BezPath::new();
+        let y = -top;
+        p.move_to(Point::new(x0, y));
+        p.quad_to(Point::new(0.5 * (x0 + x1), y), Point::new(x1 - 2.0, y));
+        p.quad_to(Point::new(x1, y), Point::new(x1, y)); // degenerate: control == end
+        // `path_to_ccw_quad_path` turns straight edges into quads whose control is
+        // 0.1 px off the chord, which tilts a vertical face's normal by ~0.005.
+        p.quad_to(Point::new(x1 - 0.1, y + 20.0), Point::new(x1, y + 40.0));
+        p.quad_to(Point::new(0.5 * (x0 + x1), y + 40.0), Point::new(x0, y + 40.0));
+        p.quad_to(Point::new(x0 - 0.1, y + 20.0), Point::new(x0, y));
+        p.close_path();
+        Curve {
+            affine: Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]),
+            quads: quads_of(&p),
+        }
+    }
+
+    #[test]
+    fn a_point_above_a_blocks_end_corner_is_outside_despite_the_degenerate_last_quad() {
+        // Regression: above x = 500 (a seam) the nearest point of the left block is its
+        // end corner, where the degenerate quad has no tangent. The top-surface
+        // candidate was dropped and the side face alone read the point as inside.
+        let c = [open_band(400.0, 500.0, 0.0), open_band(500.0, 600.0, 0.0)];
+        for x in [499.0f32, 499.99, 500.0, 500.01, 501.0] {
+            assert_eq!(
+                port_outside(&c, Vec2::new(x, 12.0), 0.5, 8.0),
+                Port::Outside,
+                "x={x}"
+            );
+        }
     }
 }

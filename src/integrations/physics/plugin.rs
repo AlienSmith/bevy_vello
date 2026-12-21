@@ -8,7 +8,8 @@ use bevy::{
 use crate::{
     collision::{
         joint_guard::{
-            arm_particle_guards, emit_particle_guard_rays, GroundRegistry, JointGuardState,
+            arm_particle_guards, emit_particle_guard_rays, resolve_guard_hits, GroundRegistry,
+            JointGuardState,
         },
         raytrace::{collect_raytrace_commands, run_gpu_raytrace, RayTraceCommandQueue},
         systems::redistribute_raytrace_results,
@@ -95,6 +96,9 @@ impl Plugin for VelloCollisionResponsePlugin {
                     collect_raytrace_commands,
                     // 11. Run GPU ray trace (broad phase scan + GPU).
                     run_gpu_raytrace,
+                    // 12. Resolve the guard hits to world planes NOW, while the traced
+                    //     colliders still exist: next tick's apply point may respawn them.
+                    resolve_guard_hits,
                 )
                     .chain(),
             )
