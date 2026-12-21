@@ -507,6 +507,66 @@ far-from-plane**. Every stance arm went through the block id space, and every
 re-resolution across a rebuild found its block: the rebuild re-points the registry
 in the same apply tick, before the guard systems run.
 
+### Continuous snowfall: the support rises under the walker (`snowrise_walk2`)
+
+The constructed trigger above fires for 0.4 s. For a *sustained* rise — does the character
+keep climbing while the support layer keeps growing under it? — stretch the window and spread
+the deposit (`SNOW_TRIGGER_MODE=fall`):
+
+| knob | meaning |
+| --- | --- |
+| `SNOW_TRIGGER=<s>` / `SNOW_TRIGGER_SECS=<n>` | window start, and its length (default 0.4 s) |
+| `SNOW_TRIGGER_MODE=fall` | snowfall: `SNOW_TRIGGER_AREA` px² per tick in TOTAL, spread evenly over a strip around the lower foot (a deposit op every ~20 px). The default mode deposits at each foot instead; a moving foot leaves a mound behind and never climbs |
+| `SNOW_FALL_BEHIND` / `SNOW_FALL_AHEAD` | strip extent behind / ahead of the walker, px (default 100 / 200). It must cover the ground the walker will cross: a spot only gets snow while it is inside the strip, so a narrow strip makes the climb level off (the walker outruns it) |
+| `DEPOSIT_BUDGET` | px² the apply point admits per tick (default 200; `0` = unlimited). The rest waits in a backlog, oldest first. Keep it ≥ `SNOW_TRIGGER_AREA`, or the backlog never drains and deposits land behind the walker |
+
+Walking (the `snowrise_walk2` run):
+
+```bash
+tools/physics-qa/run_walker_qa.sh snowrise_walk2 MAP=flat SNOW=1 SNOW_LAYER=60 SPAWN_Y=20 \
+  SCRIPT=plans/walk240_script.json JOINT_GUARD=1 GUARD_LOG=1 \
+  SNOW_TRIGGER=1 SNOW_TRIGGER_SECS=12 SNOW_TRIGGER_MODE=fall SNOW_TRIGGER_AREA=1200 \
+  DEPOSIT_BUDGET=1200 SNOW_FALL_BEHIND=100 SNOW_FALL_AHEAD=1300
+```
+
+Standing (a cleaner rise: the walker stays inside the strip, default budget and strip):
+
+```bash
+tools/physics-qa/run_walker_qa.sh snowrise_stand MAP=flat SNOW=1 SNOW_LAYER=60 SPAWN_Y=20 \
+  SCRIPT=plans/stop_script.json JOINT_GUARD=1 \
+  SNOW_TRIGGER=3 SNOW_TRIGGER_SECS=12 SNOW_TRIGGER_MODE=fall SNOW_TRIGGER_AREA=200
+```
+
+Read `tmp/walker_qa/<tag>.hips_feet.png` (second panel: hip and feet y, up is more negative) and
+the log's `snow: support rose X px in one rebuild (new maximum)` lines — the instrument for how
+far the support moves in one rebuild. Measured on `gstar` (one run each, flat map):
+
+| run | feet | hip | grounded | guard | max rise / rebuild |
+| --- | --- | --- | --- | --- | --- |
+| walk, window t=1..13 | −306 → ≈ −225 by t≈12 | −213 → ≈ −130 | 0.99 | `ports=1 too-deep=0` | 7.5 px (grew from 0.5 over the run) |
+| stand, window t=3..15 | −306 → −215 | −204 → −112 | 0.99 | — | not recorded |
+
+Limits of this evidence: one run per setting, flat map only. The walking run goes erratic at
+t≈14 (mode `airborne`, hip drops, noisy terrain-grid columns past x≈1850) — cause not
+investigated. The 7.5 px single-rebuild rise is close to the 8 px `GUARD_PORT_REACH` and its
+growth over the run is unexplained (suspect: the soft-snow settle at `SOFT_CAP_DEPTH`), so the
+area budget does not yet bound the rise per column. The bottom (terrain-profile) panel is
+rebuilt from discovery events at mixed times and is not a clean surface plot.
+
+Two changes made this possible, both in `walker_qa/src/snow.rs`:
+
+- **A rebuilt ground block keeps its entity.** `rebuild_view` used to despawn and respawn
+  every block the batch touched; under a continuous deposit that happens every tick and a
+  standing foot fell through the fresh collider (10 px²/tick: foot 305.5 → 360, `ports=20
+  too-deep=18`). The collider is now replaced in place (foot rises to 286 over 8 s, `ports=0
+  too-deep=0`). `GROUND_RESPAWN=1` restores the old path for A/B.
+- **A deposit budget** (`DEPOSIT_BUDGET`, above) with a backlog, so the support expands at a
+  bounded rate however much is requested.
+
+Note: the "curve anchor / registry" description in the section above predates the guard
+rewrite (`7801b54`): the anchor now lives one emission, is ported only if inside a collider,
+and hit planes are resolved at trace time (see the module docs of `src/collision/joint_guard.rs`).
+
 ### Snow layer in the QA scene (`SNOW=1`)
 
 The pure `walker_snow` prototype is drawn in the QA scene for the **flat, FBM and
