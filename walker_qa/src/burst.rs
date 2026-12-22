@@ -17,14 +17,19 @@
 //! sticks instead of painting the wall. Nothing is counted twice: the whole-ball deposit in
 //! `snow::on_snow_hit` is skipped when the hit is hard enough to split.
 //!
-//! Pieces share the character's collision group, so they do not collide with each other
-//! (nothing to jitter where the cuts touch) and only meet the terrain, the wall and the
-//! snow support.
+//! Pieces take `BALL_PIECE_GROUP` (default: the ball's own `BALL_GROUP`). With the
+//! default group they do not collide with the thrower or with each other (nothing to
+//! jitter where the cuts touch) and only meet the terrain, the wall and the snow
+//! support. A scene throwing at another character keeps the pieces in the thrower's
+//! group so the burst does not shove the character the ball just hit.
 
 use bevy::math::DVec2;
 use bevy::prelude::*;
 use bevy_vello::{
-    collision::{path_to_ccw_quad_path, VelloCollisionTrigger, VELLO_COLLISION_COOL_DOWN_TIME},
+    collision::{
+        path_to_ccw_quad_path, CollisionEventBatch, CollisionOverride, VelloCollisionTrigger,
+        VELLO_COLLISION_COOL_DOWN_TIME,
+    },
     integrations::{
         physics::VelloConstraintWorld,
         svg_collider::{VelloImageAsset, VelloImageAssetManager},
@@ -41,6 +46,7 @@ use walker_fracture::{flatten, piece_velocity, plan, Params, Piece, Rng, Seg};
 use crate::ball::{Ball, Phase};
 use crate::env::{env_f32, env_flag};
 use crate::snow::{deposit_op, GroundOps, GroundSource};
+use game_lib::Connectivity;
 
 /// Below this impact speed the hit is only a bounce (px/s).
 pub(crate) const MIN_SPLIT_SPEED: f32 = 350.0;
@@ -105,14 +111,94 @@ impl Burst {
     }
 }
 
+/// The snowball's hit-response decision, as a pure function so it can be tested
+/// without an app: given the thrower's phase, its identity, the force knob and
+/// the struck part's owner, does this contact get an override?
+///
+/// Returns `None` when the contact is left as pure physics:
+/// - `force == 1.0` (the knob is off);
+/// - the ball is not `Released` (it is jointed to the hand and rides the arm, so
+///   its contacts are the hand/elbow, never a target);
+/// - the other entity is not a character part (`Connectivity` is what the rig
+///   attaches to its parts; ground/wall/snow have none);
+/// - the part belongs to the **thrower**: a ball may not shove its own arm.
+///
+/// Otherwise the `velocity_scale` to write.
+pub(crate) fn hit_response(
+    phase: Phase,
+    ball_character: Option<Entity>,
+    struck_character: Option<Entity>,
+    force: f32,
+) -> Option<f32> {
+    if force == 1.0 || phase != Phase::Released {
+        return None;
+    }
+    if struck_character? == ball_character? {
+        return None;
+    }
+    Some(force)
+}
+
+/// Observer on the snowball: a hit on **another character's part** gets a
+/// [`CollisionOverride`] so the hit reads harder than pure physics.
+///
+/// This is the snowball's only collision-response tweak. It writes
+/// `velocity_scale = BALL_HIT_FORCE` on the struck side's slot, keeps real mass
+/// on both sides (`inv_mass_scale = 1.0`) and injects no explosion impulse, so
+/// it scales the momentum the throw already carries instead of inventing a kick.
+/// See [`hit_response`] for exactly when it applies; anything it does not cover
+/// is left as pure physics.
+pub fn on_hit_character(
+    trigger: Trigger<VelloCollisionTrigger>,
+    ball: Res<Ball>,
+    conn_q: Query<&Connectivity>,
+    mut batch: ResMut<CollisionEventBatch>,
+) {
+    let ev = trigger.event();
+    let struck_character = conn_q.get(ev.entity_other).ok().map(|c| c.character);
+    let Some(force) = hit_response(ball.phase, ball.character, struck_character, ball.hit_force)
+    else {
+        return;
+    };
+    let Some(entry) = batch.entries.get_mut(ev.batch_index) else {
+        return;
+    };
+    // The struck side reads `override_b` when it is `entity_b`, else `override_a`.
+    let ov = if entry.event.entity_b == ev.entity_other {
+        &mut entry.override_b
+    } else {
+        &mut entry.override_a
+    };
+    *ov = CollisionOverride {
+        explosion_impulse: None,
+        velocity_scale: Some(force),
+        inv_mass_scale: Some(1.0),
+        minimum_separation_speed: None,
+    };
+    info!(
+        "ball: hit at ({:.0}, {:.0}) {:.0} px/s -> CollisionOverride velocity_scale {:.2}",
+        ev.collision_point.x,
+        -ev.collision_point.y,
+        ev.self_velocity.length(),
+        force
+    );
+}
+
 /// Observer on the ball: remember the first hit hard enough to split it.
-pub fn on_ball_hit(trigger: Trigger<VelloCollisionTrigger>, ball: Res<Ball>, mut burst: ResMut<Burst>) {
+pub fn on_ball_hit(
+    trigger: Trigger<VelloCollisionTrigger>,
+    ball: Res<Ball>,
+    mut burst: ResMut<Burst>,
+) {
     let ev = trigger.event();
     if ball.phase != Phase::Released || burst.done || burst.pending.is_some() {
         return;
     }
     if ev.self_velocity.length() >= MIN_SPLIT_SPEED {
-        burst.pending = Some(Hit { contact: ev.collision_point, velocity: ev.self_velocity });
+        burst.pending = Some(Hit {
+            contact: ev.collision_point,
+            velocity: ev.self_velocity,
+        });
     }
 }
 
@@ -123,7 +209,7 @@ fn pt(p: DVec2) -> kurbo::Point {
 /// A piece's outline as a path. Chords are `LineTo`: the engine's `path_to_ccw_quad_path`
 /// turns a line into a quad with its midpoint nudged off the line so the bend constraint
 /// does not degenerate, which a hand-made collinear quad would not get.
-fn piece_path(p: &Piece) -> kurbo::BezPath {
+pub(crate) fn piece_path(p: &Piece) -> kurbo::BezPath {
     // The engine builds its particle ring by walking the path and stops at the first segment
     // that ends on the start point, so a zero-length segment (the cutter can leave one where
     // two cuts meet at a vertex) would cut the ring short: drop them.
@@ -157,11 +243,22 @@ fn piece_path(p: &Piece) -> kurbo::BezPath {
     path
 }
 
-pub(crate) fn pbr_brush(images: &VelloImageAssetManager, assets: &Assets<VelloImageAsset>) -> Option<peniko::Brush> {
+pub(crate) fn pbr_brush(
+    images: &VelloImageAssetManager,
+    assets: &Assets<VelloImageAsset>,
+) -> Option<peniko::Brush> {
     let get = |name: &str| assets.get(&images.get_index_from_name(name)?);
-    let albedo = get("ammo_albedo.png")?.image.clone().with_usage(peniko::ImageUsageType::MASKED);
-    let normals = get("ammo_normal.png")?.image.clone().with_usage(peniko::ImageUsageType::NORMAL);
-    Some(peniko::Brush::PBRImage(peniko::PBRImages::new(albedo, normals, 0.9, 0.2)))
+    let albedo = get("ammo_albedo.png")?
+        .image
+        .clone()
+        .with_usage(peniko::ImageUsageType::MASKED);
+    let normals = get("ammo_normal.png")?
+        .image
+        .clone()
+        .with_usage(peniko::ImageUsageType::NORMAL);
+    Some(peniko::Brush::PBRImage(peniko::PBRImages::new(
+        albedo, normals, 0.9, 0.2,
+    )))
 }
 
 /// On a pending hit: read the ball's live outline, plan the split, replace the ball with
@@ -175,7 +272,9 @@ pub fn burst_ball(
     image_assets: Res<Assets<VelloImageAsset>>,
     snow_deposits: Option<Res<GroundOps>>,
 ) {
-    let Some(hit) = burst.pending.take() else { return };
+    let Some(hit) = burst.pending.take() else {
+        return;
+    };
     let Some(entity) = ball.entity else { return };
     let Some(ring) = world.fine_info(entity) else {
         warn!("burst: no outline for the ball");
@@ -202,7 +301,9 @@ pub fn burst_ball(
     let pos: Vec<DVec2> = ring.iter().map(|p| d(p.pos)).collect();
     let vel: Vec<DVec2> = ring.iter().map(|p| d(p.velocity)).collect();
     let n = ring.len();
-    let shape: Vec<[DVec2; 3]> = (0..n / 2).map(|i| [pos[2 * i], pos[2 * i + 1], pos[(2 * i + 2) % n]]).collect();
+    let shape: Vec<[DVec2; 3]> = (0..n / 2)
+        .map(|i| [pos[2 * i], pos[2 * i + 1], pos[(2 * i + 2) % n]])
+        .collect();
 
     // Bevy space (y up) -> physics space (y down); snap the contact onto the outline.
     let impact_v = Vec2::new(hit.velocity.x, -hit.velocity.y);
@@ -210,7 +311,12 @@ pub fn burst_ball(
     let raw = DVec2::new(hit.contact.x as f64, -hit.contact.y as f64);
     let contact = flatten(&shape, 24)
         .into_iter()
-        .min_by(|a, b| (*a - raw).length_squared().partial_cmp(&(*b - raw).length_squared()).unwrap())
+        .min_by(|a, b| {
+            (*a - raw)
+                .length_squared()
+                .partial_cmp(&(*b - raw).length_squared())
+                .unwrap()
+        })
         .unwrap_or(raw);
 
     burst.counter += 1;
@@ -228,7 +334,9 @@ pub fn burst_ball(
     let reach = (result.shape_area as f64 / std::f64::consts::PI).sqrt() * 2.0;
     // Crumbs are left out until they are particles: as colliders they come out with only a
     // couple of fine particles and fall through the floor. `BURST_CRUMBS=collide` brings them back.
-    let skip_crumbs = std::env::var("BURST_CRUMBS").map(|v| v.trim() != "collide").unwrap_or(true);
+    let skip_crumbs = std::env::var("BURST_CRUMBS")
+        .map(|v| v.trim() != "collide")
+        .unwrap_or(true);
     // Snow does not bounce off a wall: most of the momentum goes into the surface and along it.
     let keep_tangent = env_f32("BURST_KEEP_T").unwrap_or(0.4) as f64;
     let restitution = env_f32("BURST_E").unwrap_or(0.15) as f64;
@@ -251,7 +359,11 @@ pub fn burst_ball(
     let piece_scale = 1.0 - splat_frac;
 
     let mut spawned = 0;
-    let all = result.chunks.iter().map(|p| (p, true)).chain(result.crumbs.iter().map(|p| (p, false)));
+    let all = result
+        .chunks
+        .iter()
+        .map(|p| (p, true))
+        .chain(result.crumbs.iter().map(|p| (p, false)));
     for (piece, is_chunk) in all {
         if !is_chunk && skip_crumbs {
             continue;
@@ -260,7 +372,8 @@ pub fn burst_ball(
         // with distance from the contact.
         let mut v = piece_velocity(piece.centroid, &pos, &vel);
         let vn = v.dot(out_n);
-        v = (v - out_n * vn) * keep_tangent + out_n * (if vn < 0.0 { -vn * restitution } else { vn });
+        v = (v - out_n * vn) * keep_tangent
+            + out_n * (if vn < 0.0 { -vn * restitution } else { vn });
         let from = piece.centroid - contact;
         let dist = from.length() / reach;
         let side = from.dot(tangent);
@@ -272,15 +385,27 @@ pub fn burst_ball(
         info!(
             "burst piece spec: {} segs ({} arcs), area {:.1}, path elements {}",
             piece.segs.len(),
-            piece.segs.iter().filter(|s| matches!(s, Seg::Arc(_))).count(),
+            piece
+                .segs
+                .iter()
+                .filter(|s| matches!(s, Seg::Arc(_)))
+                .count(),
             piece.area,
             path.elements().len()
         );
 
-        info!("   lens {:?}", piece.segs.iter().map(|s| ((s.end() - s.start()).length() * 10.0).round() / 10.0).collect::<Vec<_>>());
+        info!(
+            "   lens {:?}",
+            piece
+                .segs
+                .iter()
+                .map(|s| ((s.end() - s.start()).length() * 10.0).round() / 10.0)
+                .collect::<Vec<_>>()
+        );
         let rect = path.bounding_box();
         let cfg = SoftBodyInitConfig {
-            total_inv_mass: (BALL_INV_MASS * result.shape_area / piece.area.max(1e-3)).min(MAX_PIECE_INV_MASS),
+            total_inv_mass: (BALL_INV_MASS * result.shape_area / piece.area.max(1e-3))
+                .min(MAX_PIECE_INV_MASS),
             ..default()
         };
         let uvs = Some(generate_uvs(&path, &rect));
@@ -296,7 +421,9 @@ pub fn burst_ball(
             uvs,
             Some(cfg),
             Some(CollisionConstraintConfig::default()),
-            1,
+            // Pieces are the same snow as the ball: `BALL_PIECE_GROUP`, default the
+            // ball's own group, so they never shove the character that threw them.
+            ball.piece_group(),
             Transform::default(),
             VELLO_COLLISION_COOL_DOWN_TIME,
         );
@@ -327,19 +454,30 @@ pub fn burst_ball(
         for _ in 0..n_splat {
             let across = gauss(&mut rng) * ball_r * 2.0;
             let p = contact + out_n * (1.0 + 3.0 * rng.next_f64()) + tangent * across;
-            let v = -out_n * speed * (0.3 + 0.6 * rng.next_f64()) + tangent * (rng.next_f64() - 0.5) * speed * 0.2;
-            spawns.push(SpawnParams { position: to_bevy(p), velocity: to_bevy(v), lifetime: 3.0 });
+            let v = -out_n * speed * (0.3 + 0.6 * rng.next_f64())
+                + tangent * (rng.next_f64() - 0.5) * speed * 0.2;
+            spawns.push(SpawnParams {
+                position: to_bevy(p),
+                velocity: to_bevy(v),
+                lifetime: 3.0,
+            });
         }
         for _ in 0..18 {
             let p = contact + out_n * 3.0 + tangent * gauss(&mut rng) * ball_r;
-            let v = out_n * speed * (0.08 + 0.35 * rng.next_f64()) + tangent * (rng.next_f64() - 0.5) * speed * 0.7;
-            spawns.push(SpawnParams { position: to_bevy(p), velocity: to_bevy(v), lifetime: 1.6 });
+            let v = out_n * speed * (0.08 + 0.35 * rng.next_f64())
+                + tangent * (rng.next_f64() - 0.5) * speed * 0.7;
+            spawns.push(SpawnParams {
+                position: to_bevy(p),
+                velocity: to_bevy(v),
+                lifetime: 1.6,
+            });
         }
         if skip_crumbs {
             for c in &result.crumbs {
                 let mut v = piece_velocity(c.centroid, &pos, &vel);
                 let vn = v.dot(out_n);
-                v = (v - out_n * vn) * keep_tangent + out_n * (if vn < 0.0 { -vn * restitution } else { vn });
+                v = (v - out_n * vn) * keep_tangent
+                    + out_n * (if vn < 0.0 { -vn * restitution } else { vn });
                 for _ in 0..4 {
                     let jitter = DVec2::new(rng.next_f64() - 0.5, rng.next_f64() - 0.5) * 3.0;
                     spawns.push(SpawnParams {
@@ -350,8 +488,17 @@ pub fn burst_ball(
                 }
             }
         }
-        let wall = crate::maps::wall_from_env().map(|(x, h)| (x, -(crate::maps::FOOT_SURFACE_Y - h), -crate::maps::FOOT_SURFACE_Y));
-        let surfaces = crate::splash::Surfaces { floor_y: -crate::maps::FOOT_SURFACE_Y, wall };
+        let wall = crate::maps::wall_from_env().map(|(x, h)| {
+            (
+                x,
+                -(crate::maps::FOOT_SURFACE_Y - h),
+                -crate::maps::FOOT_SURFACE_Y,
+            )
+        });
+        let surfaces = crate::splash::Surfaces {
+            floor_y: -crate::maps::FOOT_SURFACE_Y,
+            wall,
+        };
         info!("burst: {} snow bits", spawns.len());
 
         // One area per bit, in emission order: smear and spray share the
@@ -387,7 +534,14 @@ pub fn burst_ball(
                 splat_frac * 100.0
             );
         }
-        crate::splash::spawn_splash(&mut commands, spawns, bit_areas, surfaces, 800, deposit_sink);
+        crate::splash::spawn_splash(
+            &mut commands,
+            spawns,
+            bit_areas,
+            surfaces,
+            800,
+            deposit_sink,
+        );
     }
     commands.entity(entity).despawn();
     ball.phase = Phase::Burst;
@@ -448,7 +602,9 @@ pub fn watch_pieces(mut burst: ResMut<Burst>, world: Res<VelloConstraintWorld>) 
     let watch = std::mem::take(&mut burst.watch);
     let mut ready = 0;
     for w in &watch {
-        let Some(ring) = world.fine_info(w.entity) else { continue };
+        let Some(ring) = world.fine_info(w.entity) else {
+            continue;
+        };
         if ring.is_empty() {
             continue;
         }
@@ -498,12 +654,74 @@ pub fn record_rings(
         }
     }
     let file = if burst.started {
-        std::fs::OpenOptions::new().append(true).open(RINGS_CSV_PATH)
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(RINGS_CSV_PATH)
     } else {
-        std::fs::File::create(RINGS_CSV_PATH).and_then(|mut f| f.write_all(b"t,id,k,x,y\n").map(|_| f))
+        std::fs::File::create(RINGS_CSV_PATH)
+            .and_then(|mut f| f.write_all(b"t,id,k,x,y\n").map(|_| f))
     };
     burst.started = true;
     if let Ok(mut f) = file {
         let _ = f.write_all(out.as_bytes());
+    }
+}
+
+#[cfg(test)]
+mod hit_response_tests {
+    use super::*;
+
+    fn e(n: u32) -> Entity {
+        Entity::from_raw(n)
+    }
+
+    #[test]
+    fn a_released_ball_hitting_another_character_gets_the_force() {
+        assert_eq!(
+            hit_response(Phase::Released, Some(e(1)), Some(e(2)), 3.0),
+            Some(3.0)
+        );
+    }
+
+    #[test]
+    fn the_throwers_own_arm_is_never_amplified() {
+        assert_eq!(
+            hit_response(Phase::Released, Some(e(1)), Some(e(1)), 3.0),
+            None
+        );
+    }
+
+    #[test]
+    fn a_held_ball_never_writes_an_override() {
+        // The ball rides the hand before the throw; its contacts are the arm.
+        assert_eq!(hit_response(Phase::Held, Some(e(1)), Some(e(2)), 3.0), None);
+        assert_eq!(
+            hit_response(Phase::Spawned, Some(e(1)), Some(e(2)), 3.0),
+            None
+        );
+    }
+
+    #[test]
+    fn ground_and_wall_have_no_owner_and_are_untouched() {
+        assert_eq!(hit_response(Phase::Released, Some(e(1)), None, 3.0), None);
+    }
+
+    #[test]
+    fn force_one_means_pure_physics() {
+        assert_eq!(
+            hit_response(Phase::Released, Some(e(1)), Some(e(2)), 1.0),
+            None
+        );
+    }
+
+    #[test]
+    fn pieces_follow_the_ball_group_unless_given_their_own() {
+        let mut ball = Ball {
+            collide_group: 2,
+            ..default()
+        };
+        assert_eq!(ball.piece_group(), 2, "pieces default to the ball's group");
+        ball.piece_group_override = Some(1);
+        assert_eq!(ball.piece_group(), 1, "an explicit piece group wins");
     }
 }

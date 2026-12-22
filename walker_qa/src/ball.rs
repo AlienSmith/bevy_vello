@@ -133,7 +133,10 @@ pub fn throw_steer(gravity: f32) -> Option<f32> {
     if !steer_enabled() {
         return None;
     }
-    let (x, y) = std::env::var("BALL_TARGET").ok()?.split_once(',').map(|(a, b)| (a.trim().parse::<f32>().ok(), b.trim().parse::<f32>().ok()))?;
+    let (x, y) = std::env::var("BALL_TARGET")
+        .ok()?
+        .split_once(',')
+        .map(|(a, b)| (a.trim().parse::<f32>().ok(), b.trim().parse::<f32>().ok()))?;
     steer_for(gravity, Vec2::new(x?, y?))
 }
 
@@ -144,13 +147,22 @@ impl Plugin for BallPlugin {
         if !env_flag("BALL") {
             return;
         }
-        let right = !std::env::var("BALL_HAND").map(|v| v.trim() == "left").unwrap_or(false);
+        let right = !std::env::var("BALL_HAND")
+            .map(|v| v.trim() == "left")
+            .unwrap_or(false);
         let target = std::env::var("BALL_TARGET").ok().and_then(|v| {
             let (x, y) = v.split_once(',')?;
             Some(Vec2::new(x.trim().parse().ok()?, y.trim().parse().ok()?))
         });
+        let collide_group = env_f32("BALL_GROUP").unwrap_or(1.0).max(0.0) as u32;
         app.insert_resource(Ball {
             radius: env_f32("BALL_RADIUS").unwrap_or(12.0).max(2.0),
+            collide_group,
+            // Pieces are the same snow as the ball: default to its group unless
+            // asked otherwise, so the seam between the ball and its pieces never
+            // depends on two separate env values agreeing.
+            piece_group_override: env_f32("BALL_PIECE_GROUP").map(|v| v.max(0.0) as u32),
+            hit_force: env_f32("BALL_HIT_FORCE").unwrap_or(1.0).max(0.0),
             right,
             // A game scene starts empty-handed: the first ball appears with the
             // first pick, not at boot. Every scripted scene keeps the startup ball.
@@ -160,7 +172,9 @@ impl Plugin for BallPlugin {
                 Phase::Waiting
             },
             target,
-            max_deg: env_f32("BALL_AIM_MAX_DEG").unwrap_or(if steer_enabled() { 5.0 } else { 15.0 }).max(0.0),
+            max_deg: env_f32("BALL_AIM_MAX_DEG")
+                .unwrap_or(if steer_enabled() { 5.0 } else { 15.0 })
+                .max(0.0),
             lump: env_f32("BALL_LUMP").unwrap_or(0.0).clamp(0.0, LUMP_AMP_MAX),
             lobes: env_f32("BALL_LOBES").unwrap_or(3.0).max(0.5),
             seed: env_f32("BALL_SEED").unwrap_or(7.0) as i32,
@@ -171,12 +185,25 @@ impl Plugin for BallPlugin {
         .add_systems(Last, flush_on_exit)
         .init_resource::<crate::burst::Burst>()
         .add_systems(FixedUpdate, crate::burst::burst_ball.after(record_ball))
-        .add_systems(FixedUpdate, crate::burst::watch_pieces.after(crate::burst::burst_ball))
-            .add_systems(FixedUpdate, crate::burst::record_rings.after(crate::burst::watch_pieces).run_if(|| crate::burst::enabled()))
-        .add_systems(Update, (mark_ball_assets_loaded, spawn_ball, attach_ball).chain())
         .add_systems(
             FixedUpdate,
-            (release_ball, aim_ball, record_ball).chain().after(WalkerControlSet::Assemble),
+            crate::burst::watch_pieces.after(crate::burst::burst_ball),
+        )
+        .add_systems(
+            FixedUpdate,
+            crate::burst::record_rings
+                .after(crate::burst::watch_pieces)
+                .run_if(|| crate::burst::enabled()),
+        )
+        .add_systems(
+            Update,
+            (mark_ball_assets_loaded, spawn_ball, attach_ball).chain(),
+        )
+        .add_systems(
+            FixedUpdate,
+            (release_ball, aim_ball, record_ball)
+                .chain()
+                .after(WalkerControlSet::Assemble),
         );
     }
 }
@@ -200,6 +227,20 @@ pub(crate) enum Phase {
 #[derive(Resource, Default)]
 pub(crate) struct Ball {
     pub(crate) radius: f32,
+    /// Collision group of the thrown snowball. Default `1` (the character's own
+    /// group) so a held ball does not fight the hand; a scene that throws at a
+    /// *different* character sets this to that character's group (or anything
+    /// `!= 1`) so the ball can reach it.
+    pub(crate) collide_group: u32,
+    /// Explicit collision group of the fracture pieces (`BALL_PIECE_GROUP`).
+    /// `None` follows [`Self::ball_group`], so a caller that only sets the ball's
+    /// group cannot accidentally leave the pieces behind in another group.
+    pub(crate) piece_group_override: Option<u32>,
+    /// `velocity_scale` written into the struck side's [`CollisionOverride`] when
+    /// the ball hits a character part. `1.0` = pure physics; larger scales the
+    /// transferred momentum so a hit reads harder. This is the only response
+    /// tweak; mass and explosion are left alone.
+    pub(crate) hit_force: f32,
     pub(crate) right: bool,
     pub(crate) phase: Phase,
     pub(crate) entity: Option<Entity>,
@@ -239,6 +280,13 @@ pub(crate) struct Ball {
 }
 
 impl Ball {
+    /// The area this ball owes the snow layer: what the scoop took, else its own.
+    /// Collision group of the fracture pieces: the explicit
+    /// `BALL_PIECE_GROUP` if given, else the ball's own group.
+    pub(crate) fn piece_group(&self) -> u32 {
+        self.piece_group_override.unwrap_or(self.collide_group)
+    }
+
     /// The area this ball owes the snow layer: what the scoop took, else its own.
     pub(crate) fn deposit_area(&self) -> f32 {
         if self.snow_area > 0.0 {
@@ -296,7 +344,11 @@ fn register_ball_assets(
         "ball.collider.svg",
     );
     for name in ["ammo_albedo.png", "ammo_normal.png"] {
-        images.push(server.load(format!("image/{name}")), VelloImageAssetMetaData::default(), name);
+        images.push(
+            server.load(format!("image/{name}")),
+            VelloImageAssetMetaData::default(),
+            name,
+        );
     }
 }
 
@@ -381,15 +433,28 @@ fn spawn_ball(
     colliders: Res<SvgColliderAssetManager>,
     images: Res<VelloImageAssetManager>,
     image_assets: Res<Assets<VelloImageAsset>>,
-    chars: Query<(Entity, Option<&RightArmController>, Option<&LeftArmController>), With<Walker>>,
+    chars: Query<
+        (
+            Entity,
+            Option<&RightArmController>,
+            Option<&LeftArmController>,
+        ),
+        With<Walker>,
+    >,
     particles: Query<&VelloParticle>,
 ) {
     if ball.phase != Phase::Waiting || !colliders.all_loaded() || !images.all_loaded() {
         return;
     }
-    let Some((character, r, l)) = chars.iter().next() else { return };
-    let Some([elbow, hand]) = arm_particles(ball.right, r, l) else { return };
-    let (Ok(e), Ok(h)) = (particles.get(elbow), particles.get(hand)) else { return };
+    let Some((character, r, l)) = chars.iter().next() else {
+        return;
+    };
+    let Some([elbow, hand]) = arm_particles(ball.right, r, l) else {
+        return;
+    };
+    let (Ok(e), Ok(h)) = (particles.get(elbow), particles.get(hand)) else {
+        return;
+    };
     let (e, h) = (e.particle.pos, h.particle.pos);
     let (e, h) = (Vec2::new(e.x, -e.y), Vec2::new(h.x, -h.y));
     let dir = (h - e).normalize_or_zero();
@@ -438,8 +503,10 @@ fn spawn_ball(
                     uvs,
                     Some(cfg),
                     Some(CollisionConstraintConfig::default()),
-                    // The character's own group, so the ball does not fight the hand.
-                    1,
+                    // Default 1 = the character's own group, so the ball does not
+                    // fight the hand. A scene throwing at another character sets
+                    // `BALL_GROUP` to that character's group.
+                    ball.collide_group,
                     place,
                     VELLO_COLLISION_COOL_DOWN_TIME,
                 ),
@@ -467,8 +534,8 @@ fn spawn_ball(
                     collision_config: CollisionConstraintConfig::default(),
                     soft_body_init_transform: transform,
                     initial_velocity: Vec2::ZERO,
-                    // The character's own group, so the ball does not fight the hand.
-                    collision_group: 1,
+                    // See the lumpy branch: `BALL_GROUP`, default 1.
+                    collision_group: ball.collide_group,
                     collision_inverse_mass: cfg.total_inv_mass,
                 },
             ))
@@ -480,6 +547,12 @@ fn spawn_ball(
     if crate::snow::enabled() {
         commands.entity(entity).observe(crate::snow::on_snow_hit);
     }
+    // A hit on a character part gets the game-feel response (`BALL_HIT_FORCE`).
+    // Always installed: it is a no-op at force 1.0 and when the other side is
+    // not a character part.
+    commands
+        .entity(entity)
+        .observe(crate::burst::on_hit_character);
     ball.entity = Some(entity);
     ball.character = Some(character);
     ball.phase = Phase::Spawned;
@@ -497,8 +570,13 @@ fn spawn_ball(
             -h.y
         );
     } else {
-        info!("ball: spawned (radius {:.0} px) on the {} hand at ({:.0}, {:.0})", ball.radius,
-            if ball.right { "right" } else { "left" }, h.x, -h.y);
+        info!(
+            "ball: spawned (radius {:.0} px) on the {} hand at ({:.0}, {:.0})",
+            ball.radius,
+            if ball.right { "right" } else { "left" },
+            h.x,
+            -h.y
+        );
     }
 }
 
@@ -517,11 +595,21 @@ fn attach_ball(
     let Ok(collider) = colliders.get(entity) else {
         return;
     };
-    let Ok((r, l)) = chars.get(character) else { return };
-    let Some([elbow, hand]) = arm_particles(ball.right, r, l) else { return };
-    let (Ok(e), Ok(h)) = (particles.get(elbow), particles.get(hand)) else { return };
+    let Ok((r, l)) = chars.get(character) else {
+        return;
+    };
+    let Some([elbow, hand]) = arm_particles(ball.right, r, l) else {
+        return;
+    };
+    let (Ok(e), Ok(h)) = (particles.get(elbow), particles.get(hand)) else {
+        return;
+    };
     let arm_len = (h.particle.pos - e.particle.pos).length();
-    let (hand_name, elbow_name) = if ball.right { ("PRLA", "P13") } else { ("PLLA", "P10") };
+    let (hand_name, elbow_name) = if ball.right {
+        ("PRLA", "P13")
+    } else {
+        ("PLLA", "P10")
+    };
     // The hand is the centre of the ball; the elbow is `arm_len` behind it along u.
     // The circle path keeps its original literal expression so the documented
     // throw baselines stay bit-identical; the lumpy one measures its own bbox.
@@ -538,7 +626,10 @@ fn attach_ball(
         entity,
         path_id: PART_ID.to_string(),
     });
-    for (id, bone, uv) in [("ball_hand", hand_name, hand_uv), ("ball_elbow", elbow_name, elbow_uv)] {
+    for (id, bone, uv) in [
+        ("ball_hand", hand_name, hand_uv),
+        ("ball_elbow", elbow_name, elbow_uv),
+    ] {
         events.write(CharacterPartEvent::AddJoint {
             character,
             path_id: id.to_string(),
@@ -566,12 +657,18 @@ fn release_ball(
         return;
     };
     let limb = if ball.right { 1u8 } else { 0u8 };
-    let Ok(w) = walkers.get(character) else { return };
-    let hit = w.fired.iter().find(|f| {
-        f.kind == walker_mocap::EventKind::Release && f.limb == Some(limb)
-    });
+    let Ok(w) = walkers.get(character) else {
+        return;
+    };
+    let hit = w
+        .fired
+        .iter()
+        .find(|f| f.kind == walker_mocap::EventKind::Release && f.limb == Some(limb));
     if let Some(f) = hit {
-        events.write(CharacterPartEvent::UnregisterPart { character, part: entity });
+        events.write(CharacterPartEvent::UnregisterPart {
+            character,
+            part: entity,
+        });
         ball.phase = Phase::Released;
         ball.aim_pending = ball.target.is_some();
         info!(
@@ -592,7 +689,11 @@ fn aim_velocity(p: Vec2, v: Vec2, target: Vec2, g: f32, max_rad: f32) -> (Vec2, 
     if speed < 1.0 || g <= 0.0 {
         return (v, false);
     }
-    let sx = if (target.x - p.x).abs() > 1e-3 { (target.x - p.x).signum() } else { v.x.signum() };
+    let sx = if (target.x - p.x).abs() > 1e-3 {
+        (target.x - p.x).signum()
+    } else {
+        v.x.signum()
+    };
     let (dx, dy) = ((target.x - p.x).abs().max(1.0), target.y - p.y);
     // Angle below horizontal, towards the target side.
     let current = v.y.atan2(v.x * sx);
@@ -603,8 +704,18 @@ fn aim_velocity(p: Vec2, v: Vec2, target: Vec2, g: f32, max_rad: f32) -> (Vec2, 
         ((-dx / (2.0 * k)).atan(), false)
     } else {
         let r = disc.sqrt();
-        let (a, b) = (((-dx + r) / (2.0 * k)).atan(), ((-dx - r) / (2.0 * k)).atan());
-        (if (a - current).abs() <= (b - current).abs() { a } else { b }, true)
+        let (a, b) = (
+            ((-dx + r) / (2.0 * k)).atan(),
+            ((-dx - r) / (2.0 * k)).atan(),
+        );
+        (
+            if (a - current).abs() <= (b - current).abs() {
+                a
+            } else {
+                b
+            },
+            true,
+        )
     };
     let angle = current + (wanted - current).clamp(-max_rad, max_rad);
     (Vec2::new(angle.cos() * sx, angle.sin()) * speed, reachable)
@@ -628,13 +739,16 @@ fn aim_ball(
     time: Res<Time<Fixed>>,
     mut impulses: EventWriter<ColliderExternalImpulseEvent>,
 ) {
-    let (Some(entity), Some(target)) = (ball.entity, ball.target) else { return };
+    let (Some(entity), Some(target)) = (ball.entity, ball.target) else {
+        return;
+    };
     // Free of the character AND in pure ballistic flight: for a couple of ticks after
     // the release the joints are still carrying (and accelerating) the ball, and a
     // velocity measured then is not the one it flies away with.
     let dt = time.delta_secs();
     let accel = (ball.vel - ball.prev_vel) / dt;
-    let ballistic = ball.aim_tick_free >= 1 && (accel - world.gravity()).length() < 0.1 * world.gravity().length();
+    let ballistic = ball.aim_tick_free >= 1
+        && (accel - world.gravity()).length() < 0.1 * world.gravity().length();
     if !attached.contains(entity) {
         ball.aim_tick_free += 1;
     }
@@ -722,7 +836,10 @@ fn record_ball(
         Phase::Burst => "burst",
         _ => "spawned",
     };
-    ball.rows.push(format!("{t:.4},{state},{:.2},{:.2},{:.1},{:.1}", centre.x, centre.y, v.x, v.y));
+    ball.rows.push(format!(
+        "{t:.4},{state},{:.2},{:.2},{:.1},{:.1}",
+        centre.x, centre.y, v.x, v.y
+    ));
     if ball.rows.len() >= *last_flushed + 90 {
         flush_rows(BALL_CSV_PATH, "t,state,x,y,vx,vy", &ball.rows);
         *last_flushed = ball.rows.len();
