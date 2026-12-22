@@ -2,6 +2,8 @@
 //!
 //! - deposit: fill empty cells that touch solid or snow, nearest the contact
 //!   first, stretched along the surface;
+//! - cover: uniform snowfall over an x span; every cell column under the span
+//!   gets the same share at its own top, with no contact or nearest-cell choice;
 //! - compact: convert soft to hard at a rate over the whole contiguous run of
 //!   each pressed column (the load ray), down to a per-cell residual; the run
 //!   is then repacked from the solid outward (hard first, soft above), so the
@@ -94,6 +96,13 @@ pub enum GroundOp {
         area: f32,
         salt: u32,
     },
+    /// `area` px² of snowfall spread uniformly over the columns whose centre lies
+    /// in `[lo_x, hi_x)`. Each column places its share at its own topmost occupied
+    /// cell (a roof or snow surface), filling that cell and spilling upward when
+    /// full. This is precipitation, not a landing: no contact point, no normal,
+    /// no nearest-cell choice and no roughness; [`Self::Deposit`] keeps those for
+    /// local hits.
+    Cover { lo_x: f32, hi_x: f32, area: f32 },
     /// Remove up to `volume` px² within `radius` of `center`, soft first.
     Dig {
         center: Vec2,
@@ -112,11 +121,14 @@ pub enum GroundOp {
 
 impl GroundOp {
     /// Does this action move the support surface, and with it the colliders a foot
-    /// stands on? A landing adds compressed depth and a dig takes it away;
-    /// compaction repacks a column against the solid, which is exactly the
-    /// operation that leaves that depth invariant.
+    /// stands on? A landing or a snow cover adds compressed depth and a dig takes
+    /// it away; compaction repacks a column against the solid, which is exactly
+    /// the operation that leaves that depth invariant.
     pub fn moves_support(&self) -> bool {
-        matches!(self, Self::Deposit { .. } | Self::Dig { .. })
+        matches!(
+            self,
+            Self::Deposit { .. } | Self::Cover { .. } | Self::Dig { .. }
+        )
     }
 }
 
@@ -183,6 +195,11 @@ impl Snow {
                         dirty,
                         amount: if dirty.is_some() { area } else { 0.0 },
                     }
+                }
+                GroundOp::Cover { lo_x, hi_x, area } => {
+                    let out = self.cover(lo_x, hi_x, area);
+                    landed |= out.dirty.is_some();
+                    out
                 }
                 GroundOp::Dig {
                     center,
@@ -354,6 +371,95 @@ impl Snow {
             }
         }
         dirty
+    }
+
+    /// Cover the ground under `[lo_x, hi_x]` with `area` px² of fresh snow.
+    ///
+    /// This is the horizontal snowfall flux: the in-bounds cell columns whose centre
+    /// lies in `[lo_x, hi_x)` each get the same `area / n` px² share. A share is
+    /// placed at that column's **own top**: scan the 2D column from the top for the
+    /// first cell that is solid or already holds snow, fill a partial snow cell's
+    /// room first, and spill upward into the cells above as cells fill. A column
+    /// with no solid or snow anywhere loses its share (there is no surface to catch
+    /// it).
+    ///
+    /// No contact, normal, heap or jitter: this is the continuous fall path, where
+    /// [`Self::deposit_rough`] is the local landing path. Shares are soft snow, so
+    /// the compressed support rises by `share / (cell · COMPRESS)` per column and
+    /// [`Snow::apply_ops`] settles the batch with one [`Self::cap`] afterwards.
+    ///
+    /// Returns the touched box and the area actually placed (less than `area` only
+    /// when a column has no surface or the grid's top is reached).
+    pub fn cover(&mut self, lo_x: f32, hi_x: f32, area: f32) -> Outcome {
+        let mut out = Outcome::default();
+        if !(area > 0.0) || !lo_x.is_finite() || !hi_x.is_finite() {
+            return out;
+        }
+        let (lo, hi) = if lo_x <= hi_x {
+            (lo_x, hi_x)
+        } else {
+            (hi_x, lo_x)
+        };
+        let cell = self.grid.cell();
+        let cell_area = cell * cell;
+        let cols = self.grid.cols() as i32;
+        let rows = self.grid.rows() as i32;
+        let origin_x = self.grid.origin().x;
+        // Cell columns whose centre `origin + (ix + 0.5) * cell` lies in [lo, hi).
+        let first = (((lo - origin_x) / cell) - 0.5).ceil() as i32;
+        let last = (((hi - origin_x) / cell) - 0.5).ceil() as i32 - 1;
+        let first = first.max(0);
+        let last = last.min(cols - 1);
+        if last < first {
+            return out;
+        }
+        let share = area / (last - first + 1) as f32;
+        let mut dirty: Option<Bounds> = None;
+        let mut placed = 0.0f32;
+        for ix in first..=last {
+            // The first surface a falling flake meets in this 2D column.
+            let mut top = None;
+            for iy in 0..rows {
+                if self.terrain.is_solid_cell(ix, iy)
+                    || self.grid.get(ix, iy).total() > AIR_EPS
+                {
+                    top = Some(iy);
+                    break;
+                }
+            }
+            let Some(top) = top else {
+                continue; // no surface in this column: the share falls out of the world
+            };
+            let mut remaining = share;
+            // A snow cell is filled from its own partial top; a solid cell means
+            // the snow-free air cell above it is the first place snow can sit.
+            let mut iy = if self.terrain.is_solid_cell(ix, top) {
+                top - 1
+            } else {
+                top
+            };
+            while remaining > 1e-6 && iy >= 0 {
+                if self.terrain.is_solid_cell(ix, iy) {
+                    break;
+                }
+                let c = self.grid.get(ix, iy);
+                let room = (1.0 - c.total()).max(0.0) * cell_area;
+                if room <= 1e-6 {
+                    iy -= 1;
+                    continue;
+                }
+                let take = remaining.min(room);
+                let frac = take / cell_area;
+                self.grid.set(ix, iy, Cell::new(c.soft + frac, c.hard));
+                remaining -= take;
+                placed += take;
+                grow(&mut dirty, cell_box(self, ix, iy));
+                iy -= 1;
+            }
+        }
+        out.dirty = dirty;
+        out.amount = placed;
+        out
     }
 
     /// Is `(ix, iy)` an empty-enough non-solid cell touching solid or snow?

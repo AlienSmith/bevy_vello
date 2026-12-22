@@ -121,7 +121,8 @@ const FOOT_WIDTH: f32 = 20.0;
 /// tilted per landing; `SNOW_ROUGH=0` gets the old smooth mound back. See
 /// [`Snow::deposit_rough`].
 const DEPOSIT_ROUGH: f32 = 0.5;
-/// Deposited area admitted per fixed tick, px² (`DEPOSIT_BUDGET`; `0` = unlimited).
+/// Area admitted per fixed tick (deposits and covers), px² (`DEPOSIT_BUDGET`;
+/// `0` = unlimited).
 ///
 /// The support surface a foot stands on is `terrain + compressed depth`, and a deposit
 /// raises it. The guard's recovery (port a swallowed seed back out, `GUARD_PORT_REACH`)
@@ -631,6 +632,31 @@ fn paint_snowball(
 /// mid-frame under a loaded foot used to mean the contact report, the collider list
 /// and the drawn shape each described a different frame; now they are all rebuilt
 /// before the tick reads any of them.
+/// The area a queued op asks for, if it is an area request the tick's budget
+/// must gate (a landing or a snow cover).
+fn area_request(op: &GroundOp) -> Option<f32> {
+    match *op {
+        GroundOp::Deposit { area, .. } | GroundOp::Cover { area, .. } => Some(area),
+        GroundOp::Dig { .. } | GroundOp::Compact { .. } => None,
+    }
+}
+
+/// The same request with its area cut down (the rest stays in the backlog).
+fn with_area(op: GroundOp, area: f32) -> GroundOp {
+    match op {
+        GroundOp::Deposit {
+            pos, normal, salt, ..
+        } => GroundOp::Deposit {
+            pos,
+            normal,
+            area,
+            salt,
+        },
+        GroundOp::Cover { lo_x, hi_x, .. } => GroundOp::Cover { lo_x, hi_x, area },
+        other => other,
+    }
+}
+
 fn apply_ground_changes(
     mut commands: Commands,
     mut layer: Option<ResMut<SnowLayer>>,
@@ -643,7 +669,7 @@ fn apply_ground_changes(
     mut support: Query<&mut VelloScene, (With<SupportView>, Without<SnowView>)>,
     time: Res<Time<Fixed>>,
     mut reported_press: Local<bool>,
-    // Deposits asked for but not yet admitted (see `DEFAULT_DEPOSIT_BUDGET`).
+    // Area requests (deposits and covers) not yet admitted (see `DEFAULT_DEPOSIT_BUDGET`).
     mut backlog: Local<Vec<(GroundSource, GroundOp)>>,
     mut backlog_logged: Local<bool>,
 ) {
@@ -653,24 +679,20 @@ fn apply_ground_changes(
     let budget = crate::env::env_f32("DEPOSIT_BUDGET").unwrap_or(DEFAULT_DEPOSIT_BUDGET);
     let mut batch: Vec<(GroundSource, GroundOp)> = Vec::new();
     for (from, op) in queue.take() {
-        match op {
-            // A deposit is a request for area; it waits its turn.
-            GroundOp::Deposit { .. } if budget > 0.0 => backlog.push((from, op)),
-            _ => batch.push((from, op)),
+        // Deposits and covers are requests for area; they wait their turn.
+        if matches!(op, GroundOp::Deposit { .. } | GroundOp::Cover { .. }) && budget > 0.0 {
+            backlog.push((from, op));
+        } else {
+            batch.push((from, op));
         }
     }
-    // Admit the backlog oldest-first until this tick's area is spent; a deposit that
-    // does not fit lands in part and keeps the rest for the next tick.
+    // Admit the backlog oldest-first until this tick's area is spent; an area
+    // request that does not fit lands in part and keeps the rest for the next tick.
     let mut room = budget;
     let mut kept: Vec<(GroundSource, GroundOp)> = Vec::new();
     for (from, op) in backlog.drain(..) {
-        let GroundOp::Deposit {
-            pos,
-            normal,
-            area,
-            salt,
-        } = op
-        else {
+        let Some(area) = area_request(&op) else {
+            batch.push((from, op));
             continue;
         };
         if room <= 1e-3 {
@@ -679,24 +701,8 @@ fn apply_ground_changes(
             room -= area;
             batch.push((from, op));
         } else {
-            batch.push((
-                from,
-                GroundOp::Deposit {
-                    pos,
-                    normal,
-                    area: room,
-                    salt,
-                },
-            ));
-            kept.push((
-                from,
-                GroundOp::Deposit {
-                    pos,
-                    normal,
-                    area: area - room,
-                    salt,
-                },
-            ));
+            batch.push((from, with_area(op, room)));
+            kept.push((from, with_area(op, area - room)));
             room = 0.0;
         }
     }
@@ -972,13 +978,17 @@ fn support_curve(snow: &Snow) -> kurbo::BezPath {
 /// standing on them. A swung foot sits in air: a deposit finds no eligible cells
 /// and the batch reports itself clean, so only load-bearing ticks rebuild.
 ///
-/// Two modes, both stressing a DIFFERENT failure:
+/// Modes, each stressing a DIFFERENT failure:
 /// - `deposit` (default) raises the surface under the foot. `SNOW_TRIGGER_AREA`
 ///   px²/tick per foot, default 150.
 /// - `dig` (`SNOW_TRIGGER_MODE=dig`) LOWERS the support out from under the foot —
 ///   the scenario that strands a stale outside anchor at a band seam (the raw-point
 ///   bug) while a curve-referenced anchor re-resolves to the new surface.
 ///   `SNOW_TRIGGER_VOLUME` px³/tick per foot, default 2000, radius 30 px.
+/// - `fall` (`SNOW_TRIGGER_MODE=fall`) is continuous snowfall: one `GroundOp::Cover`
+///   per walker per tick spreads `SNOW_TRIGGER_AREA` px² uniformly over the strip
+///   `SNOW_FALL_BEHIND`/`AHEAD` around the walker; every 10 px column gets the same
+///   share at its own snow top.
 ///
 /// The discriminating measurement is not the kneel — with the armed-only
 /// exemption (commit (a)) already merged, an unarmed frame falls back to soft
@@ -1014,23 +1024,38 @@ fn trigger_landing(
         "SNOW_TRIGGER_AREA"
     })
     .unwrap_or(if dig { 2000.0 } else { 150.0 });
+    // `SNOW_TRIGGER_MODE=fall`: snowfall. `SNOW_TRIGGER_AREA` px² per tick in TOTAL,
+    // spread uniformly over a strip around the walker (`SNOW_FALL_BEHIND`/`AHEAD`),
+    // so the floor rises everywhere the walker is about to step instead of in a mound
+    // that a moving foot leaves behind. One `Cover` per walker: every 10 px column
+    // under the strip gets the same share at its own snow top, so no column can win a
+    // heap contest against its neighbours.
+    let fall = std::env::var("SNOW_TRIGGER_MODE")
+        .map(|v| v.trim().eq_ignore_ascii_case("fall"))
+        .unwrap_or(false);
     if !*logged {
         *logged = true;
         let tick = (t / time.delta_secs().max(1e-6)).round() as u64;
         info!(
-            "snow: trigger window t={at:.2}..{:.2} (from tick {tick}): {} {amount:.0} px²/tick at each foot",
+            "snow: trigger window t={at:.2}..{:.2} (from tick {tick}): {} {amount:.0} px²/tick {}",
             at + secs,
-            if dig { "dig" } else { "deposit" }
+            if dig {
+                "dig"
+            } else if fall {
+                "cover"
+            } else {
+                "deposit"
+            },
+            if fall {
+                "over the strip"
+            } else {
+                "at each foot"
+            }
         );
     }
-    // `SNOW_TRIGGER_MODE=fall`: snowfall. `SNOW_TRIGGER_AREA` px² per tick in TOTAL,
-    // spread evenly over a strip around the walker (`SNOW_FALL_BEHIND`/`AHEAD`),
-    // so the floor rises everywhere the walker is about to step instead of in a mound
-    // that a moving foot leaves behind.
-    let fall = std::env::var("SNOW_TRIGGER_MODE")
-        .map(|v| v.trim().eq_ignore_ascii_case("fall"))
-        .unwrap_or(false);
     if fall {
+        let behind = crate::env::env_f32("SNOW_FALL_BEHIND").unwrap_or(100.0);
+        let ahead = crate::env::env_f32("SNOW_FALL_AHEAD").unwrap_or(200.0);
         for rig in &rigs {
             let low = (0..2)
                 .filter_map(|slot| particles.get(rig.handles.feet[slot]).ok())
@@ -1039,23 +1064,14 @@ fn trigger_landing(
             let Some(base) = low else {
                 continue;
             };
-            // `SNOW_FALL_BEHIND` / `SNOW_FALL_AHEAD` (px, default 100 / 200) size the strip;
-            // a point every ~20 px.
-            let behind = crate::env::env_f32("SNOW_FALL_BEHIND").unwrap_or(100.0);
-            let ahead = crate::env::env_f32("SNOW_FALL_AHEAD").unwrap_or(200.0);
-            let n = (((behind + ahead) / 20.0).round() as usize).max(2) + 1;
-            for i in 0..n {
-                let dx = -behind + (behind + ahead) * i as f32 / (n - 1) as f32;
-                ops.push(
-                    GroundSource::Trigger,
-                    GroundOp::Deposit {
-                        pos: Vec2::new(base.x + dx, base.y),
-                        normal: Vec2::NEG_Y,
-                        area: amount / n as f32,
-                        salt: 0x7113 + i as u32,
-                    },
-                );
-            }
+            ops.push(
+                GroundSource::Trigger,
+                GroundOp::Cover {
+                    lo_x: base.x - behind,
+                    hi_x: base.x + ahead,
+                    area: amount,
+                },
+            );
         }
         return;
     }

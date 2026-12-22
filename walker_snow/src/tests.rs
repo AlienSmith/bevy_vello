@@ -23,13 +23,7 @@ fn column_depth_does_not_depend_on_the_cell_row_alignment() {
     // grid rows in the two halves. The column depth (the run's area) must be
     // identical; a march from the exact surface is not (it reports 20 vs 17).
     let bounds = Bounds::new(Vec2::new(-20.0, 200.0), Vec2::new(20.0, 340.0));
-    let terrain = Terrain::heightfield(bounds, 10.0, 2.0, |x| {
-        if x < 0.0 {
-            312.0
-        } else {
-            317.0
-        }
-    });
+    let terrain = Terrain::heightfield(bounds, 10.0, 2.0, |x| if x < 0.0 { 312.0 } else { 317.0 });
     let mut snow = Snow::new(terrain);
     for (x, surface) in [(-5.0f32, 312.0f32), (5.0, 317.0)] {
         let (ix, iy) = snow.grid().cell_of(Vec2::new(x, surface));
@@ -523,7 +517,8 @@ fn show_a_rough_mound() {
     }
     // A wall face: solid columns on the right, snow hanging to their left.
     let bounds = Bounds::new(Vec2::new(-200.0, 100.0), Vec2::new(200.0, 400.0));
-    let terrain = Terrain::heightfield(bounds, 10.0, 2.0, |x| if x > 40.0 { -1e3 } else { SURFACE });
+    let terrain =
+        Terrain::heightfield(bounds, 10.0, 2.0, |x| if x > 40.0 { -1e3 } else { SURFACE });
     for rough in [0.0f32, 0.5] {
         for salt in 1..=3u32 {
             let mut snow = Snow::new(terrain.clone());
@@ -591,6 +586,9 @@ fn a_batch_leaves_the_same_field_as_the_same_calls() {
             } => {
                 stepped.deposit_rough(pos, normal, area, 0.0, salt);
             }
+            GroundOp::Cover { lo_x, hi_x, area } => {
+                stepped.cover(lo_x, hi_x, area);
+            }
             GroundOp::Dig {
                 center,
                 radius,
@@ -650,7 +648,10 @@ fn only_a_landing_or_a_dig_moves_the_support() {
         !pressed.support_moved,
         "a press must not ask for the feet's colliders to be rebuilt"
     );
-    assert!(!pressed.is_clean(), "and must still redraw what it converted");
+    assert!(
+        !pressed.is_clean(),
+        "and must still redraw what it converted"
+    );
 
     let dug = snow.apply_ops(&[GroundOp::Dig {
         center: base(0.0),
@@ -705,4 +706,118 @@ fn the_batch_reports_the_cells_it_touched() {
         alone.max.x < 120.0,
         "one landing must not report the whole map: {alone:?} vs {span:?}"
     );
+}
+
+#[test]
+fn cover_conserves_area_and_is_uniform_on_flat_ground() {
+    let mut snow = flat();
+    let before = snow.total_area();
+    // 20 columns whose centres (-95..=95) lie in [-100, 100): 100 px² each.
+    let out = snow.cover(-100.0, 100.0, 2000.0);
+    assert!((out.amount - 2000.0).abs() < 1e-3, "placed {}", out.amount);
+    assert!((snow.total_area() - before - 2000.0).abs() < 1e-3);
+    let dirty = out.dirty.expect("cover touched cells");
+    assert!(dirty.min.x <= -100.0 && dirty.max.x >= 100.0);
+    for ix in 0..snow.grid().cols() as i32 {
+        let x = snow.grid().center(ix, 0).x;
+        let depth = (0..snow.grid().rows() as i32)
+            .map(|iy| snow.get_cell(ix, iy).total())
+            .sum::<f32>()
+            * snow.cell();
+        if (-100.0..100.0).contains(&x) {
+            assert!((depth - 10.0).abs() < 1e-3, "column {ix} depth {depth}");
+        } else {
+            assert!(depth.abs() < 1e-5, "column {ix} outside span got {depth}");
+        }
+    }
+}
+
+#[test]
+fn cover_is_linear_in_area() {
+    let mut one = flat();
+    let mut two = flat();
+    one.cover(-100.0, 100.0, 2000.0);
+    two.cover(-100.0, 100.0, 500.0);
+    two.cover(-100.0, 100.0, 1500.0);
+    for ix in 0..one.grid().cols() as i32 {
+        for iy in 0..one.grid().rows() as i32 {
+            let a = one.get_cell(ix, iy);
+            let b = two.get_cell(ix, iy);
+            assert!(
+                (a.soft - b.soft).abs() < 1e-4 && (a.hard - b.hard).abs() < 1e-4,
+                "cell {ix},{iy}: {a:?} vs {b:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cover_lands_on_the_topmost_surface_not_under_it() {
+    let bounds = Bounds::new(Vec2::new(-100.0, 0.0), Vec2::new(100.0, 400.0));
+    let mut terrain = Terrain::heightfield(bounds, 10.0, 2.0, |_| 300.0);
+    // A roof slab over the middle six columns (centres -25..=25), rows 10..=11.
+    terrain.add_rect(
+        Bounds::new(Vec2::new(-30.0, 100.0), Vec2::new(30.0, 120.0)),
+        2.0,
+    );
+    let mut snow = Snow::new(terrain);
+    // 20 columns, 100 px² each.
+    let out = snow.cover(-100.0, 100.0, 2000.0);
+    assert!((out.amount - 2000.0).abs() < 1e-3);
+    for ix in 0..snow.grid().cols() as i32 {
+        let x = snow.grid().center(ix, 0).x;
+        let snow_rows: Vec<i32> = (0..snow.grid().rows() as i32)
+            .filter(|&iy| snow.get_cell(ix, iy).total() > 0.0)
+            .collect();
+        assert!(!snow_rows.is_empty(), "column {ix} got no snow");
+        if (-30.0..30.0).contains(&x) {
+            // Only the cell directly above the roof (row 9) holds the share.
+            assert_eq!(snow_rows, vec![9], "roof column {ix} got {snow_rows:?}");
+        } else {
+            // The floor row is 30, so the first air cell above it is 29.
+            assert_eq!(snow_rows, vec![29], "floor column {ix} got {snow_rows:?}");
+        }
+    }
+}
+
+#[test]
+fn cover_settles_and_moves_the_support_in_a_batch() {
+    let bounds = Bounds::new(Vec2::new(-100.0, 0.0), Vec2::new(100.0, 400.0));
+    let terrain = Terrain::heightfield(bounds, 10.0, 2.0, |x| if x >= 0.0 { 285.0 } else { 300.0 });
+    let mut snow = Snow::new(terrain);
+    // 20 columns, 2500 px² each = 250 px visible = 25 px compressed once settled.
+    let area = 20.0 * 2500.0;
+    let applied = snow.apply_ops(&[GroundOp::Cover {
+        lo_x: -100.0,
+        hi_x: 100.0,
+        area,
+    }]);
+    assert!(applied.support_moved, "a cover raises the support");
+    assert_eq!(applied.outcomes.len(), 1);
+    assert!(
+        (applied.outcomes[0].amount - area).abs() < 1e-1,
+        "placed {} of {area}",
+        applied.outcomes[0].amount
+    );
+    // Both treads settle to the same compressed depth.
+    for ix in 0..snow.grid().cols() as i32 {
+        let compressed = (0..snow.grid().rows() as i32)
+            .map(|iy| snow.get_cell(ix, iy).compressed())
+            .sum::<f32>()
+            * snow.cell();
+        assert!(
+            (compressed - 25.0).abs() < 0.5,
+            "column {ix} compressed {compressed}"
+        );
+    }
+}
+
+#[test]
+fn cover_reports_area_it_could_not_place() {
+    let bounds = Bounds::new(Vec2::new(0.0, 0.0), Vec2::new(100.0, 400.0));
+    let terrain = Terrain::heightfield(bounds, 10.0, 2.0, |_| 1000.0);
+    let mut snow = Snow::new(terrain);
+    let out = snow.cover(0.0, 100.0, 500.0);
+    assert_eq!(out.amount, 0.0);
+    assert!(out.dirty.is_none());
 }

@@ -18,9 +18,11 @@
 //! - **no `usable()` filter** — bare ground is still ground. A block with no
 //!   snow is exactly the terrain surface, and every block always exists, so the
 //!   map has one collider family rather than two with a seam between them;
-//! - **only floor-like samples are displaced** — a riser stays at its terrain
-//!   position. A step face is part of the ground shape, not something to be
-//!   lifted sideways by the snow above it.
+//! - **floor-like samples move along their normal** — a riser keeps its x (a
+//!   step face is not widened sideways), but its y follows the vertical snow
+//!   lift of the higher adjacent floor sample. Leaving the riser at its bare
+//!   terrain height would leave a notch at every step column once the snow is
+//!   thicker than the riser.
 //!
 //! Adjacent blocks **share their boundary sample** exactly like support chunks,
 //! so consecutive curves meet point-for-point (a gap between closed bands is
@@ -94,7 +96,7 @@ pub fn blocks_in(snow: &crate::Snow, rect: Bounds, block_cols: usize) -> Vec<Gro
             // Indexes count every block, emitted or not, so ids never move.
             let intersects = samples[hi].p.x >= rect.min.x && samples[lo].p.x <= rect.max.x;
             if intersects {
-                out.push(build(index, snow, &samples[lo..=hi]));
+                out.push(build(index, snow, samples, lo, hi));
             }
             index += 1;
         }
@@ -132,19 +134,59 @@ fn column_cuts(samples: &[OutlineSample], origin_x: f32, block_w: f32) -> Vec<us
     cuts
 }
 
-fn build(index: usize, snow: &crate::Snow, samples: &[OutlineSample]) -> GroundBlock {
-    let mut points = Vec::with_capacity(samples.len());
+fn build(
+    index: usize,
+    snow: &crate::Snow,
+    samples: &[OutlineSample],
+    lo: usize,
+    hi: usize,
+) -> GroundBlock {
+    // One context sample on each side: a shared boundary sample that sits on a
+    // riser must see the tread beyond the cut to know which side is above it.
+    let from = lo.saturating_sub(1);
+    let to = (hi + 1).min(samples.len().saturating_sub(1));
+    let span = &samples[from..=to];
+    let n = span.len();
+    let mut disp = vec![Vec2::ZERO; n];
+    let mut depth = vec![0.0f32; n];
+    let mut floor_like = vec![false; n];
+    for (k, s) in span.iter().enumerate() {
+        if s.floor_like {
+            let d = snow.march(s.p, s.n).compressed;
+            depth[k] = d;
+            floor_like[k] = true;
+            disp[k] = s.n * d;
+        }
+    }
+    let mut points = Vec::with_capacity(hi - lo + 1);
     let mut min = Vec2::splat(f32::INFINITY);
     let mut max = Vec2::splat(f32::NEG_INFINITY);
     let mut max_depth = 0.0f32;
-    for s in samples {
-        // Only the floor lifts; a riser is terrain shape, not snow.
-        let p = if s.floor_like {
-            let d = snow.march(s.p, s.n).compressed;
-            max_depth = max_depth.max(d);
-            s.p + s.n * d
+    for (k, s) in span.iter().enumerate() {
+        if from + k < lo || from + k > hi {
+            continue;
+        }
+        let p = if floor_like[k] {
+            max_depth = max_depth.max(depth[k]);
+            s.p + disp[k]
         } else {
-            s.p
+            // A step face keeps its x; vertically it follows the higher
+            // (smaller y) adjacent floor sample, i.e. the tread above it.
+            let left = (0..k).rev().find(|&j| floor_like[j]);
+            let right = (k + 1..n).find(|&j| floor_like[j]);
+            let lift_y = match (left, right) {
+                (Some(l), Some(r)) => {
+                    if span[l].p.y <= span[r].p.y {
+                        disp[l].y
+                    } else {
+                        disp[r].y
+                    }
+                }
+                (Some(l), None) => disp[l].y,
+                (None, Some(r)) => disp[r].y,
+                (None, None) => 0.0,
+            };
+            s.p + Vec2::new(0.0, lift_y)
         };
         min = min.min(p);
         max = max.max(p);
@@ -289,10 +331,11 @@ mod tests {
     }
 
     #[test]
-    fn a_riser_stays_at_its_terrain_position_under_snow() {
+    fn a_riser_keeps_its_x_and_follows_the_upper_tread_snow() {
         let mut snow = stepped();
         let before = blocks(&snow, 2);
-        // Load the lower tread next to the step.
+        // Load the lower tread next to the step. The dome can spill onto the
+        // upper tread too, and the riser must follow the UPPER tread either way.
         let _ = snow.apply_ops(&[GroundOp::Deposit {
             pos: Vec2::new(-10.0, 300.0),
             normal: Vec2::NEG_Y,
@@ -308,20 +351,99 @@ mod tests {
             "the step has a non-floor sample"
         );
         // On the flat treads the floor normals are vertical, so a block's points
-        // stand one-to-one with the terrain samples of its x span. Every
-        // non-floor-like sample stayed exactly on the terrain; the lifted depth
-        // is all in floor samples.
+        // stand one-to-one with the terrain samples of its x span. The step
+        // sample x=0 is shared by two blocks; both must agree on its lift and
+        // ride with the upper tread's built floor point at x=2, not the lower
+        // tread's lift at x=-2.
+        let mut risers = Vec::new();
+        let mut upper = None;
+        let mut lower = None;
         for b in &after {
             let lo = samples.partition_point(|s| s.p.x < b.min_x - 1e-4);
             let hi = samples.partition_point(|s| s.p.x <= b.max_x + 1e-4);
             let run = &samples[lo..hi];
             assert_eq!(run.len(), b.points.len());
             for (p, s) in b.points.iter().zip(run) {
-                if !s.floor_like {
-                    assert!((*p - s.p).length() < 1e-4, "riser moved: {p:?} vs {:?}", s.p);
+                if !s.floor_like && (s.p.x - 0.0).abs() < 1e-4 {
+                    risers.push(*p);
+                }
+                if s.floor_like && (s.p.x - 2.0).abs() < 1e-4 {
+                    upper = Some(*p);
+                }
+                if s.floor_like && (s.p.x + 2.0).abs() < 1e-4 {
+                    lower = Some(*p);
                 }
             }
         }
+        let upper = upper.expect("upper tread sample");
+        let lower = lower.expect("lower tread sample");
+        assert!(lower.y < 300.0 - 1e-3, "the lower tread lifted: {lower:?}");
+        assert!(
+            (upper.y - 280.0).abs() < 1e-3,
+            "the unloaded upper tread stays at 280: {upper:?}"
+        );
+        assert!(
+            risers.len() >= 2,
+            "the shared step sample should be in two blocks: {risers:?}"
+        );
+        for p in &risers {
+            assert!((p.x - 0.0).abs() < 1e-4, "riser moved sideways: {p:?}");
+            assert!(
+                (p.y - upper.y).abs() < 1e-3,
+                "riser {p:?} should ride with the upper floor y={}",
+                upper.y
+            );
+        }
+        // The two blocks share the sample, so they must place it identically.
+        for w in risers.windows(2) {
+            assert!(
+                (w[0] - w[1]).length() < 1e-4,
+                "blocks disagree at the shared riser: {:?} vs {:?}",
+                w[0],
+                w[1]
+            );
+        }
         assert!(after.iter().any(|b| b.max_depth > 0.0), "the tread lifted");
+    }
+
+    #[test]
+    fn a_riser_rides_with_the_upper_tread_snow() {
+        let mut snow = stepped();
+        // Load the UPPER tread next to the step (surface y = 280 for x >= 0).
+        let _ = snow.apply_ops(&[GroundOp::Deposit {
+            pos: Vec2::new(10.0, 280.0),
+            normal: Vec2::NEG_Y,
+            area: 900.0,
+            salt: 5,
+        }]);
+        let after = blocks(&snow, 2);
+        let samples = &snow.terrain().outlines()[0];
+        // Locate the step sample (x = 0, base y = 280) and the floor sample to
+        // its right (x = 2, y = 280) that carries the upper tread's snow.
+        let mut riser = None;
+        let mut upper = None;
+        for b in &after {
+            let lo = samples.partition_point(|s| s.p.x < b.min_x - 1e-4);
+            let hi = samples.partition_point(|s| s.p.x <= b.max_x + 1e-4);
+            for (p, s) in b.points.iter().zip(&samples[lo..hi]) {
+                if (s.p.x - 0.0).abs() < 1e-4 && !s.floor_like {
+                    riser = Some(*p);
+                }
+                if (s.p.x - 2.0).abs() < 1e-4 && s.floor_like {
+                    upper = Some(*p);
+                }
+            }
+        }
+        let riser = riser.expect("step sample");
+        let upper = upper.expect("upper tread sample");
+        assert!(upper.y < 280.0 - 1e-3, "the upper tread lifted: {upper:?}");
+        assert!(
+            (riser.x - 0.0).abs() < 1e-4,
+            "the riser keeps its x: {riser:?}"
+        );
+        assert!(
+            (riser.y - upper.y).abs() < 1e-3,
+            "the riser rides with the upper tread's snow: riser {riser:?} vs upper {upper:?}"
+        );
     }
 }
