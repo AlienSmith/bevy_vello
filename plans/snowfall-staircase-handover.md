@@ -8,9 +8,11 @@ trigger), read through `walker_control/src/terrain_grid.rs` and
 **Current tree state:** the continuous-snowfall implementation described in §4 has
 been applied (`walker_snow/src/ops.rs` `GroundOp::Cover` + `Snow::cover`,
 `walker_snow/src/ground.rs` riser lift, `walker_qa/src/snow.rs` fall trigger and
-backlog). The pre-existing local edits in `walker_control/src/terrain_grid.rs`
-(probe constants `PROBE_RISE_ABOVE_HIP = 120`, `PROBE_DROP_FRAC = 3.0`) are kept.
-See §5 for the implementation and the QA result.
+backlog), together with the terrain-grid probe constants
+(`PROBE_RISE_ABOVE_HIP = 120`, `PROBE_DROP_FRAC = 3.0`). A trial with the probe
+defaults reverted (`cover2`) passed the script but reintroduced 34 late `miss`
+rows and brief `airborne` bands — the wider probe span is needed under deep
+snow. See §5 for the implementation and the QA results.
 
 Original run:
 
@@ -294,14 +296,23 @@ does not flow" and risks changing all landing/burst behaviour; not recommended.
   for the riser riding with the upper tread and blocks agreeing at the shared
   cut).
 - `cargo test -p walker_qa`: 47 pass.
-- `tools/physics-qa/run_snowfall_during_walk.sh cover1 MAP=slope_stairs`:
-  - 1200 px²/tick as one `Cover` per tick (1082 trigger ops total, 1 per tick);
+- `tools/physics-qa/run_snowfall_during_walk.sh cover1 MAP=slope_stairs`
+  (with the raised probe constants):
+  - 1200 px²/tick as one `Cover` per tick (1081 per-tick trigger lines);
   - feet climbed **+215.2 px**, **airborne 0.00**;
   - support rebuilds: 1081 moved, 0 held, **largest single-rebuild rise 0.09 px**
     (was 9.03 px with the old trigger);
   - `cover1.terrain.csv`: 753 rows, all `solid` (0 misses);
   - the only purple runs are the startup standing fall (`t = 0.011..0.233`,
     `grounded = 0`), not the walking phase.
+- Trial with the probe constants reverted to `12` / `1.0`
+  (`run_snowfall_during_walk.sh cover2 MAP=slope_stairs`): the script still
+  passed (`+218.9 px`, `airborne 0.05`, 1081 moved, largest rise `0.09 px`) but
+  `cover2.terrain.csv` had **34 late `miss` rows** (`x ≈ 1110..1590`,
+  `t ≈ 7.8..11.3`) and short `airborne` bands at `t ≈ 9.9..11.4`. Under ~70 px
+  of snow the hip-to-support gap on the descending flight exceeds the default
+  `1.0 × leg reach` drop, so the forward probes miss and the controller sees
+  Miss columns as lips. The wider probe span is therefore kept.
 
 The controller semantics (`Airborne` while grounded, `STEP_OFF_MAX`,
 `airborne_min_drop = 20`) remain untouched and are still a separate decision.
@@ -330,7 +341,8 @@ The controller semantics (`Airborne` while grounded, `STEP_OFF_MAX`,
 - `walker_qa/src/maps/slope_stairs.rs`: geometry (tread 40, rise 15, 12 steps/leg,
   legs up/down/up, x0=460); `walker_terrain/src/stairs.rs` `MultiFlightHeightMap`.
 - `walker_control/src/terrain_grid.rs`: `GRID_SPACING 10`, `GRID_HOLD_TICKS 45`,
-  `probes`/`sample`; local probe constants (pre-existing local diff).
+  `probes`/`sample`; probe constants `PROBE_RISE_ABOVE_HIP = 120`,
+  `PROBE_DROP_FRAC = 3.0` (kept: the defaults miss under deep snow, see §5.2).
 - `walker_control/src/terrain_telemetry.rs`: `t,char,k,x,state,y` discovery log
   (deduped by world column).
 - `walker_control/src/control/machine.rs`: `ledge_ahead` (~335), `cliff_lip_x`

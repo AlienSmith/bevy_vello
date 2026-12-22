@@ -1,15 +1,29 @@
-# Reading a walker telemetry CSV
+# Reading walker QA telemetry
 
-The jump-during-walk run writes one CSV per tag:
+A QA run writes several companion files for one tag. They are separate streams,
+not one export:
+
+| file | contents |
+| --- | --- |
+| `tmp/walker_qa/<tag>.csv` | the walker's per-tick telemetry (the main CSV described below) |
+| `tmp/walker_qa/<tag>.terrain.csv` | terrain-grid **discovery events**, one row per world column whose measured surface is new or changed (`t,char,k,x,state,y`) — see **Terrain-grid telemetry** below |
+| `tmp/walker_qa/<tag>.log` | app stdout/stderr, ANSI-coloured: snow trigger/support lines, joint-guard misses, perf, asset load — see **The QA log** below |
+| `tmp/walker_qa/<tag>.hips_feet.png` | `plot_p3.py` output: hip/feet curves + gait/ground shading, and (with `--terrain`) a spatial terrain-profile panel |
+| `tmp/walker_qa/<tag>.upper_body.png`, `<tag>.body.png` | upper-body plot and whole-body snapshots (`plot_upper.py`, `plot_body.py`) |
+| `tmp/walker_qa/ball.csv`, `burst_rings.csv`, `burst_bits.csv` | separate ball/burst telemetry (see the sections at the end) |
+
+The binary writes fixed `tmp/walker_qa/walk.csv` and `tmp/walker_qa/terrain.csv`;
+`run_walker_qa.sh` renames them to `<tag>.csv` and `<tag>.terrain.csv`. The
+snowfall analysis script `run_snowfall_during_walk.sh <tag> MAP=...` additionally
+reads `<tag>.csv` and `<tag>.log` to build its rise table.
 
 ```bash
 tools/physics-qa/run_jump_during_walk.sh jumpwalk
-# -> tmp/walker_qa/jumpwalk.csv
+# -> tmp/walker_qa/jumpwalk.csv (+ .terrain.csv, .log, .hips_feet.png)
 ```
 
-`tools/physics-qa/run_walker_qa.sh` also draws the hip/feet plot with
-`plot_p3.py`, but the CSV is plain text — open it with `csv.DictReader` and you
-have the controller's own signals.
+The walker CSV is plain text — open it with `csv.DictReader` and you have the
+controller's own signals. `plot_p3.py` also draws the hip/feet plot from it.
 
 ## Reading the phase shading in `*.hips_feet.png`
 
@@ -17,17 +31,31 @@ Four states, all distinguishable — the plot legends them under the y panel:
 
 | colour | meaning |
 | --- | --- |
-| pink | left foot swinging |
-| blue | right foot swinging |
-| **grey** | **double support** — both feet in stance. Normal: ~6 % of a flat walk, and the handover seam is one tick wide |
-| **red hatch** | **no support** — `grounded == 0` while a gait phase is still assigned. A fault trace: a foot is supposed to be carrying the body and is not |
+| pink | left foot swinging (`gait_l == 1`) |
+| blue | right foot swinging (`gait_r == 1`) |
+| **grey** | **double support** — both feet in stance (`gait_l == 0 && gait_r == 0`). Normal: ~6 % of a flat walk, and the handover seam is one tick wide |
+| **red hatch** | **no support** — `grounded == 0`, drawn over the gait bands regardless of mode |
 
 White means none of the above (outside the gait controller, e.g. standing).
+
+**Purple is not a legend entry.** The swing fills are transparent, so when
+`gait_l == 1` and `gait_r == 1` on the same tick, pink + blue overlap and read
+purple. That is the two-swing state — in the QA scenes the controller's
+`Airborne` mode, where both legs are assigned a swing. Pair it with the red
+hatch: purple + `grounded == 1` means the controller is in the two-swing mode
+while physics still reports support (the cliff-lip step-off path); purple + red
+hatch means the body is really ungrounded. In the final `cover1` snowfall run the
+only purple runs were the startup standing fall (`t = 0.011..0.233`,
+`grounded = 0`); there were no walking purple runs.
 
 The distinction matters because a *wide* grey band and a red band look alike if
 the plot only draws the two swing signals. On flat the grey is 32 runs of median
 1 tick; on `MAP=slope_stairs` it is 42 runs of median 6 ticks, which is the
 visible "white between the steps". Red is the one to worry about.
+
+The optional fourth panel (`plot_p3.py --terrain <terrain.csv>`) is **spatial**:
+world x across, y up-positive; it overlays the hip and foot paths on the
+discovered terrain/support profile.
 
 ## Frame: Vello **y-down**
 
@@ -197,6 +225,131 @@ jump 2: t=8.41-8.56s  rise=3.6 px  apex_y=193.5  mode=walking
   against `tPLLLy`/`tPRLLy` for tracking).
 - **Speed tracking?** compare `v_filt` and `cmd_vx`; `v_des` is the script's
   requested speed.
+
+## Terrain-grid telemetry (`<tag>.terrain.csv`)
+
+`walker_control`'s world-aligned terrain grid is an event log keyed by world
+column, written to its own file (`walker_control/src/terrain_telemetry.rs`). It
+is **not** per tick and **not** a whole-map dump.
+
+| column | meaning |
+| --- | --- |
+| `t` | physics `Time<Fixed>` elapsed, seconds — **see the clock note below** |
+| `char` | character entity index (for multi-walker scenes) |
+| `k` | world column index (`world x = k · 10`, `GRID_SPACING = 10`) |
+| `x` | world x of that column, px |
+| `state` | `solid` (a trace hit a collider) or `miss` (no hit; `y` is `nan`) |
+| `y` | measured support surface y, px, physics **y-down**; `nan` on `miss` |
+
+How a row is born:
+
+- The grid probes 26 traces / 25 cells around the hip (`GRID_BEHIND = 6`,
+  `GRID_AHEAD = 18` 10-px cells) and slides with the walker. Only columns inside
+  that window exist in a tick; older columns stay in the file until a later
+  trace changes them.
+- A row is appended the first time a world column `k` is discovered and again
+  only when a later trace of that same `k` reports a **different** surface: a
+  different state, or a solid `y` that moved by more than `Y_QUANTUM = 0.5 px`.
+  A rediscovery of the same position is suppressed. So a missing row means
+  "unchanged", not "not measured".
+- A `miss` is a real trace answer (no collider hit inside the probe span); the
+  grid keeps it for `GRID_HOLD_TICKS = 45` and then re-probes. A `miss` row
+  followed by a `solid` row for the same `k` is a re-discovery after the hold; a
+  single-tick `miss` can be a transient raytrace no-hit and is not proof the
+  surface is gone.
+- Under `SNOW=1` the measured collider is the snow ground support, not the bare
+  map height: `y` rises (gets smaller) as snow accumulates, so this is the
+  stream to inspect for the steps the controller sees.
+
+**Two clocks.** The terrain CSV's `t` is `Time<Fixed>` elapsed inside
+`terrain_telemetry_system`; the walker CSV's `t` is the walker telemetry clock.
+They can differ by a fixed startup offset: in `tmp/walker_qa/stairwalk.*` the
+terrain CSV was **9 ticks (0.1000 s) ahead** of the walker CSV. Check the offset
+before joining the two by `t`; don't assume rows with the same printed `t` are
+the same tick.
+
+Reconstructing a profile at a time `T` (a fixed-time support snapshot):
+
+```python
+import csv, math
+
+rows = list(csv.DictReader(open("tmp/walker_qa/cover1.terrain.csv")))
+T = 9.10
+latest = {}  # k -> (t, state, y)
+for r in rows:
+    t = float(r["t"])
+    if t > T:
+        continue
+    k = int(r["k"])
+    if k not in latest or t >= latest[k][0]:
+        latest[k] = (t, r["state"], float(r["y"]))
+
+solid = sorted((k * 10.0, y) for k, (_, st, y) in latest.items() if st == "solid")
+print("misses at T:", sorted(k * 10 for k, (_, st, _) in latest.items() if st == "miss"))
+for (x0, y0), (x1, y1) in zip(solid, solid[1:]):
+    if y1 - y0 > 20.0:  # y-down: larger y = lower surface
+        print(f"drop {y1 - y0:.1f} px at x={x1:.0f} (a >20 px step)")
+```
+
+`plot_p3.py --terrain` takes a simpler shortcut: it keeps the **last row per
+`x` over the whole file**, not a time cut. That is fine for a static base map,
+but under snowfall the surface moves, so the panel mixes times; use the cutoff
+loop above when the exact height at a time matters.
+
+## The QA log (`<tag>.log`)
+
+`run_walker_qa.sh` redirects the app's stdout/stderr to `<tag>.log`; the log is
+ANSI-coloured, so strip escapes or match plain substrings. Useful lines for
+snow/terrain work (`walker_qa/src/snow.rs`):
+
+| line | meaning |
+| --- | --- |
+| `snow: trigger window t=W0..W1 (from tick N): cover\|deposit\|dig AMOUNT px²/tick ...` | the trigger/snowfall window and rate; `run_snowfall_during_walk.sh` parses `W0..W1` from this line |
+| `snow: trigger t=T.TTT: N op(s), AREA px², support moved (blocks rebuilt)` | one line per applied trigger tick; `support held` means the batch changed no cell (e.g. a deposit/dig that found no room) |
+| `snow: support rose X.XX px in one rebuild (new maximum)` | logged only when a rebuild's support step sets a new maximum; the snowfall script reports the maximum of these. A multi-px jump means a chunk moved the support in one tick; uniform cover keeps it around 0.1 px |
+| `snow: deposit backlog building (budget N px²/tick): K op(s) waiting` / `snow: deposit backlog drained` | `DEPOSIT_BUDGET` gating; both `Deposit` and `Cover` are area requests in the backlog |
+| `snow: deposited ...`, `snow: piece deposited ...`, `snow: splash deposited ...` | local ball/piece/bit landings |
+| `snow: hand dig ...`, `snow: foot compaction ...` | hand scoop and foot press |
+| `joint guard miss #N: ...` | joint-guard fallback; unrelated to the CSV streams |
+
+Counting `snow: trigger` lines: `grep -c "snow: trigger"` also counts the
+`snow: trigger window` line, so the per-tick count is
+`grep -c "snow: trigger t="`. In `cover1` that was 1081 per-tick lines, all
+`support moved` (one `Cover` per tick; the window line made 1082 total
+`snow: trigger` matches).
+
+`tools/physics-qa/run_snowfall_during_walk.sh <tag> MAP=slope_stairs` does this
+reading for you: it runs `run_walker_qa.sh`, reads `W0..W1` and the `support
+rose` / `support moved` / `support held` lines from the log, and computes the
+feet/hip rise and airborne fraction from the walker CSV (`P3y`,
+`(PLLLy+PRLLy)/2`, `grounded`). It exits non-zero if the feet rise is below
+`RISE_MIN` (default 20 px) or the airborne fraction exceeds `MAX_AIR` (default
+0.30); `--stand` switches to the standing scenario.
+
+## Cross-file timing and plotting notes
+
+- **Clock offset** — terrain CSV `t` and walker CSV `t` are different clocks
+  (9 ticks / 0.1000 s apart in `stairwalk`); `ball.csv` uses the walker clock.
+  Set the offset by a shared event (e.g. the first `snow: trigger window` tick)
+  before joining.
+- **Plot vs CSV sign** — the CSV is physics y-down (`+y` down, so a smaller
+  `P3y` is higher). `plot_p3.py` flips the y axis (`up +`) in its panels,
+  including the terrain panel.
+- **Plot shading overlap** — pink + blue overlap is purple = `gait_l` and
+  `gait_r` both 1; the red hatch is `grounded == 0` alone. Do not read purple as
+  a legend entry or red as a mode flag.
+- **Terrain dedupe** — `<tag>.terrain.csv` omits unchanged rediscoveries; a
+  column with snow accumulating gets a new row only when `y` crosses a 0.5 px
+  quantum. Rows are appended in per-tick discovery order, not sorted by `k` or
+  `t`; sort/filter yourself.
+- **Window, not map** — the terrain grid holds only 25 cells (26 traces) around
+  the hip; the terrain CSV is a trail of what the walker measured, not a map
+  export. For the base map, read the map's height function/provider.
+- **`plot_p3.py` options** — `plot_p3.py <csv> [out.png]`; `--terrain
+  <terrain.csv>` adds the spatial panel (`run_walker_qa.sh` passes it
+  automatically when the terrain CSV exists); `--targets` draws the commanded
+  foot targets; `--plan` draws the placement law's `planLx/planRy` aims;
+  `--range T0 T1` zooms a time window.
 
 ## Columns that do not exist anymore
 
