@@ -9,6 +9,7 @@ the dozen stand-alone analysis scripts) has been removed.
 | file | role |
 | --- | --- |
 | `run_jump_during_walk.sh` | one-command scripted run of the integrated hop inside `WalkingCtrl`, then a jump-flight analysis |
+| `run_snowfall_during_walk.sh` | one-command **continuous snowfall under the walker** (`SNOW_TRIGGER_MODE=fall`): the ground rises while walking, plus a feet-rise analysis (`--stand` for the standing variant) |
 | `run_throw_scene.sh` | one-command **snowball against the wall**: pitch + burst + snow layer, with `--visible` frame capture, `--rings` outline strip, and a deposit/roundness summary |
 | `run_game_scene.sh` | one-command **playable** snow scene: keyboard pick-up and throw, mouse aim, snowball inventory (`GAME_AUTO=1` replays it headless) |
 | `run_turn_penetration.sh` | one-command repro of the **feet-penetrate-the-floor** bug on hard direction changes — snow-free, single collider, with a penetration budget it exits non-zero against |
@@ -509,6 +510,20 @@ in the same apply tick, before the guard systems run.
 
 ### Continuous snowfall: the support rises under the walker (`snowrise_walk2`)
 
+One command for the walking run, with a feet-rise analysis (defaults are the `snowrise_walk2`
+settings below; `--stand` selects the standing variant; `MAP` is chosen from outside like
+`run_jump_during_walk.sh` — a `MAP=fbm` arg or an exported `MAP=fbm` — and defaults to
+`flat`):
+
+```bash
+tools/physics-qa/run_snowfall_during_walk.sh                 # walk (snowrise_walk2)
+tools/physics-qa/run_snowfall_during_walk.sh snowstand --stand  # stand (snowrise_stand)
+tools/physics-qa/run_snowfall_during_walk.sh fbmwalk MAP=fbm    # the fbm map
+```
+
+It exits non-zero when the feet rise less than `RISE_MIN` (default 20 px) or the body is
+airborne more than `MAX_AIR` (default 0.30) of the window.
+
 The constructed trigger above fires for 0.4 s. For a *sustained* rise — does the character
 keep climbing while the support layer keeps growing under it? — stretch the window and spread
 the deposit (`SNOW_TRIGGER_MODE=fall`):
@@ -532,10 +547,14 @@ tools/physics-qa/run_walker_qa.sh snowrise_walk2 MAP=flat SNOW=1 SNOW_LAYER=60 S
 Standing (a cleaner rise: the walker stays inside the strip, default budget and strip):
 
 ```bash
-tools/physics-qa/run_walker_qa.sh snowrise_stand MAP=flat SNOW=1 SNOW_LAYER=60 SPAWN_Y=20 \
-  SCRIPT=plans/stop_script.json JOINT_GUARD=1 \
-  SNOW_TRIGGER=3 SNOW_TRIGGER_SECS=12 SNOW_TRIGGER_MODE=fall SNOW_TRIGGER_AREA=200
+tools/physics-qa/run_snowfall_during_walk.sh snowrise_stand --stand
 ```
+
+Both this and the walking run need the track to parse: `plans/stop_script.json` used to
+carry a `wait` cell the script schema has since dropped (`stand` is the cell now), and a
+track that fails to parse is only a `WARN` — `walker_qa` falls back to keyboard intent and
+the run never self-exits. `stop_script.json` was fixed, and `run_snowfall_during_walk.sh`
+now exits 2 on that warning rather than analysing a keyboard run.
 
 Read `tmp/walker_qa/<tag>.hips_feet.png` (second panel: hip and feet y, up is more negative) and
 the log's `snow: support rose X px in one rebuild (new maximum)` lines — the instrument for how
