@@ -43,9 +43,11 @@ use super::step::Step;
 /// # Handoff
 /// [`StandingCtrl::new`] emits that rest shape immediately (spawn). A walk→stand
 /// handoff uses [`StandingCtrl::settling_from`], which eases the previous mode's
-/// last commanded offsets into the rest shape over [`STAND_SETTLE_TS`]: the walk
-/// hands off a squat with the feet close together, and snapping to the long,
-/// wide rest stance in one tick is a body velocity spike (see the constant).
+/// last commanded offsets into the rest shape over the settle window
+/// [`ControlConfig::stand_settle_ts`](super::config::ControlConfig::stand_settle_ts)
+/// (fallback [`STAND_SETTLE_TS`]): the walk hands off a squat with the feet close
+/// together, and applying the rest splay in one tick is a body velocity spike
+/// (see the constant).
 #[derive(Debug, Clone, Copy)]
 pub struct StandingCtrl {
     /// Seconds spent standing (telemetry; also lets later hysteresis gates read
@@ -100,13 +102,16 @@ pub(super) fn rest_offsets(cfg: &ControlConfig) -> [Vec2; 2] {
 /// Seconds a walk→stand handoff takes to ease the commanded leg pose into the
 /// rest stance.
 ///
-/// The walk hands off its squat: feet ~26 px apart at ~88 px below the hip. The
-/// rest stance is ~72 px apart at ~104 px. Asking the strut servo for ~18 px of
-/// extension **and** ~45 px of splay in one tick delivers both as a velocity
-/// spike on the body (measured `P3vy −859 px/s`, a 50 px pop right after every
-/// stop). Easing it over this window *is* the stand-up, and keeps the servo
-/// inside its rate envelope.
-const STAND_SETTLE_TS: f32 = 0.30;
+/// The walk hands off its squat with the feet close together; asking the strut
+/// servo for the rest splay in one tick delivers it as a velocity spike on the
+/// body (measured `P3vy −859 px/s`, a 50 px pop right after every stop). Easing
+/// it over this window *is* the stand-up, and keeps the servo inside its rate
+/// envelope. Since the rest sits at `walk_hip_height` this is an x-splay only;
+/// the default is 0.15 s (see [`ControlConfig::stand_settle_ts`](super::config::ControlConfig::stand_settle_ts)),
+/// the measured floor that keeps the stop spike under ~40 px/s while halving
+/// the wait before a re-pressed clip repeats. This constant is only the fallback
+/// when the config field is `<= 0`.
+const STAND_SETTLE_TS: f32 = 0.15;
 
 impl StandingCtrl {
     pub fn new(_lower: &walker_math::LowerBodyConfig) -> Self {

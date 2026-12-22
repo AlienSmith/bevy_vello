@@ -1,9 +1,10 @@
 # Upper-body wobble, the upright couple, and mocap tracking
 
-Status: findings and two changes (rig `v10`: upright couple compliance `1e-5` → `1e-7`;
-standing now holds the gait's `walk_hip_height` instead of full extension, §6).
-Branch `gstar`. Everything below is one run per setting, headless, on the flat map, unless
-stated — it shows mechanisms and sizes of effect, not run-to-run variance.
+Status: findings and four changes (rig `v10`: upright couple compliance `1e-5` → `1e-7`;
+standing now holds the gait's `walk_hip_height` instead of full extension, §6; the
+`STAND_SETTLE` default is now `0.15` s; and a `MOCAP_LAUNCH_GATE` settle gate exists, default
+off, §6). Branch `gstar`. Everything below is one run per setting, headless, on the flat map,
+unless stated — it shows mechanisms and sizes of effect, not run-to-run variance.
 
 ## Summary
 
@@ -301,8 +302,9 @@ tuning (`0.85 ×` the steer angle), so it is visible at the wall.
 ### The settle window: 0.30 s -> 0.15 s
 
 `STAND_SETTLE_TS` is our own tuning constant, not clip or rig data (its comment at
-[`standing.rs`](walker_control/src/control/standing.rs:109)). It is now exposed as
-`ControlConfig::stand_settle_ts` (`STAND_SETTLE`, default `0.30`).
+[`standing.rs`](walker_control/src/control/standing.rs:109)). It is exposed as
+`ControlConfig::stand_settle_ts` (`STAND_SETTLE`). It shipped at `0.30`; the sweep below
+moves the default to `0.15`.
 
 It eases the commanded foot offsets from the entry pose to the rest with
 `smoothstep01(t / settle_ts)`, so halving it halves the ease time: the body still
@@ -327,16 +329,26 @@ reaches the rest pose, just faster, at a higher servo rate.
 | 0.30 | 15.8 | 2.1 |
 
 0.15 s is the floor: it stays under the ~40 px/s "no pop" line the original comment
-cared about, while 0.10 s brings the stop spike back. **Recommendation: default 0.15** —
-same smoothness, half the wait before a repeat clip is repeatable.
+cared about, while 0.10 s brings the stop spike back. **Shipped: default 0.15**
+(`ControlConfig::stand_settle_ts`) — same smoothness, half the wait before a repeat clip
+is repeatable.
+
+### The settle gate (implemented, default off)
+
+`ControlConfig::mocap_launch_gate` (`MOCAP_LAUNCH_GATE`) waits for the standing settle
+before a mocap press starts the clip: a press inside the window latches (`LocoState::
+mocap_armed`) and the launch fires on the first tick with `state.since >= stand_settle_ts`
+(the latch consumes on launch and drops on key release, so a quick tap is honoured, not
+lost, and a held key cannot re-trigger). With it on the re-press entry divergence is gone
+by construction. It ships **off by default**: the squashed stand already halves the
+divergence, and adding a wait before a rapid press plays is a gameplay-feel call, not a
+correctness one. Covered by two machine tests (`the_launch_gate_holds_a_press_until_the_
+stand_settles_then_fires`, `a_latched_press_is_dropped_when_the_key_is_released`).
 
 ### Still open
 
 - The squashed stand wants a walk/stand contact check on slopes/stairs (the flat-map
   numbers here are clean) before this is called done.
-- A **settle gate** on the mocap launch would remove the re-press residual entirely
-  (start only when `state.since >= STAND_SETTLE_TS`); not implemented, since the
-  squashed stand already halves the divergence and the gate is a gameplay-feel call.
 
 ## 7. Limits and open items
 

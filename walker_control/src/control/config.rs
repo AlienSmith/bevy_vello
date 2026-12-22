@@ -217,16 +217,22 @@ pub struct ControlConfig {
     /// re-pressed clip starting from an unstable entry.
     pub walk_hip_height: f32,
     /// Seconds the **stand-up handoff** eases the commanded leg pose into the
-    /// rest stance (`STAND_SETTLE`; default `0.30`).
+    /// rest stance (`STAND_SETTLE`; default `0.15`).
     ///
     /// The walk/clip hands off a narrower stance than the quiet rest, and
     /// applying the splay in one tick is a velocity spike on the body (measured
     /// `P3vy −859 px/s`, a ~50 px pop). Easing over this window keeps the strut
     /// servo inside its rate envelope. It was 0.30 s when the rest also had to
     /// **extend 14 px** from the walk's squat; now the rest sits at
-    /// `walk_hip_height`, so only the x-splay remains and a shorter window may
-    /// be enough. `0` steps instantly (the old pop). Also the window a mocap
-    /// re-press must wait before its entry stance is repeatable.
+    /// `walk_hip_height`, so only the x-splay remains. A repeatability sweep
+    /// (`plans/upper-body-wobble-and-mocap-tracking.md` §6) across a 0.15 s
+    /// re-press gap found 0.15 s wins on every group (chest 1.32→1.08, knees
+    /// 3.47→1.00, feet 5.46→1.60, hands 2.32→1.93 px) and halves the wait
+    /// before a re-pressed clip repeats; the stop transient stays under the
+    /// ~40 px/s no-pop line at 0.15 s (38.6 px/s) but reappears at 0.10 s
+    /// (71.6 px/s). So 0.15 s is the floor. `0` steps instantly (the old pop).
+    /// Also the window a mocap re-press must wait before its entry stance is
+    /// repeatable.
     pub stand_settle_ts: f32,
     /// Terrain-climb deadband, px. When the lowest planted foot's surface is
     /// within this of the expected stance line (`hip.y + depth`), the gait is
@@ -249,6 +255,19 @@ pub struct ControlConfig {
     /// mocap command with no clip can never strand the machine in a mode with no
     /// controller.
     pub mocap_available: bool,
+    /// Gate a mocap launch on the standing settle: a clip press waits until the
+    /// body has been in [`LocoMode::Standing`](super::LocoMode::Standing) for
+    /// [`Self::stand_settle_ts`] before it starts.
+    ///
+    /// A press inside the settle window starts the clip from a disturbed entry
+    /// stance and the replay diverges (measured on the throw: an immediate press
+    /// gives a −3° launch and ~82 px/s different release speed,
+    /// `plans/upper-body-wobble-and-mocap-trailing.md` §6). The squashed stand
+    /// already halves that; this removes the residual entirely. Off by default —
+    /// it adds a wait before a rapid re-press plays, which is a gameplay-feel
+    /// call, not a correctness one (with it off, a rapid press still plays, just
+    /// less repeatably).
+    pub mocap_launch_gate: bool,
     /// Fraction of the clip's foot fore-aft motion (relative to its first frame)
     /// applied to the planted feet. `0` keeps the feet where they were on entry
     /// and only the chord/height follows the clip (safest: a planted foot
@@ -498,8 +517,10 @@ impl Default for ControlConfig {
             // extension. Sweepable with WALK_HIP_HEIGHT.
             walk_hip_height: 92.0,
             // The measured handoff window (see the field docs); the rest no
-            // longer moves vertically, so this is a splay-only ease now.
-            stand_settle_ts: 0.30,
+            // longer moves vertically, so this is a splay-only ease now. 0.15 s
+            // covers the whole window a re-pressed clip waits for repeatability
+            // and stays under the stop-spike line; 0.10 s brings the spike back.
+            stand_settle_ts: 0.15,
             // Half a grid cell: below this the surface is indistinguishable
             // from the expected stance line, so the climb path stays inert and
             // flat is bit-identical.
@@ -509,6 +530,10 @@ impl Default for ControlConfig {
             // over a bump must not hand the body to the fall controller.
             airborne_min_drop: 20.0,
             mocap_available: false,
+            // Off by default: the gate is a gameplay-feel choice (a rapid re-press
+            // waits for the stand to settle) and the squashed stand already
+            // halves the entry divergence without it.
+            mocap_launch_gate: false,
             mocap_x_follow: 0.0,
             mocap_lean_gain: 1.0,
             mocap_speed: 1.0,

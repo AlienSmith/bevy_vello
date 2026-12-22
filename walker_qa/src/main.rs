@@ -523,6 +523,12 @@ fn apply_control_env(cfg: &mut walker_control::control::ControlConfig) {
     if let Some(v) = env_f32("STAND_SETTLE") {
         cfg.stand_settle_ts = v;
     }
+    // Gate a mocap launch on the standing settle: a press waits until the body
+    // has stood for STAND_SETTLE before the clip starts (removes the re-press
+    // entry divergence). Off by default; `MOCAP_LAUNCH_GATE=1` on for a run.
+    if let Some(v) = env_f32("MOCAP_LAUNCH_GATE") {
+        cfg.mocap_launch_gate = v != 0.0;
+    }
     if let Some(v) = env_f32("WALK_CROUCH_TS") {
         cfg.walk_crouch_ts = v;
     }

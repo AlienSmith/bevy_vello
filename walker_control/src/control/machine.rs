@@ -447,6 +447,10 @@ pub struct LocoState {
     jump_prev: bool,
     /// Previous tick's mocap command (rising-edge detect: one press plays one clip).
     mocap_prev: bool,
+    /// A mocap press is waiting for the standing settle before it launches
+    /// (`mocap_launch_gate`). Latched on the press and consumed by the launch, so
+    /// a quick tap is not lost while the body finishes settling.
+    mocap_armed: bool,
     /// x of the cliff lip last seen ahead while walking. Latched because the
     /// terrain window is hip-centred and the lip is behind the hip by the time
     /// it matters.
@@ -472,6 +476,7 @@ impl Default for LocoState {
             ungrounded_for: 0.0,
             jump_prev: false,
             mocap_prev: false,
+            mocap_armed: false,
             cliff_lip: None,
             stepping_off: false,
             left_ground: false,
@@ -510,7 +515,10 @@ impl LocoState {
             (LocoMode::Walking, Some(x)) => self.cliff_lip = Some(x),
             (LocoMode::Walking, None) => {
                 // Forget a lip we are no longer near (stopped, turned round).
-                if self.cliff_lip.map_or(false, |x| fiction.hip.x < x - LEDGE_LOOKAHEAD) {
+                if self
+                    .cliff_lip
+                    .map_or(false, |x| fiction.hip.x < x - LEDGE_LOOKAHEAD)
+                {
                     self.cliff_lip = None;
                 }
             }
@@ -545,6 +553,30 @@ impl LocoState {
         let mocap_intent = cmd.map_or(false, |c| c.mocap) && cfg.mocap_available;
         let mocap_edge = mocap_intent && !self.mocap_prev;
         self.mocap_prev = mocap_intent;
+        // With the launch gate on, a press latches `mocap_armed` and only
+        // launches once the body has been standing for the settle window. The
+        // latch consumes on launch and drops if the intent is released, so a
+        // quick tap is honoured (not lost) and a held key cannot re-trigger.
+        if mocap_edge {
+            self.mocap_armed = true;
+        }
+        if !mocap_intent {
+            self.mocap_armed = false;
+        }
+        // The launch is the rising edge (gate off) or a latched press whose
+        // settle has elapsed (gate on).
+        let mocap_launch = if self.mode == LocoMode::Standing {
+            if !cfg.mocap_launch_gate {
+                mocap_edge
+            } else {
+                self.mocap_armed && self.since >= cfg.stand_settle_ts
+            }
+        } else {
+            false
+        };
+        if mocap_launch {
+            self.mocap_armed = false;
+        }
 
         // Jump intent: a rising edge ARMS the jump, and it stays armed until the
         // hip is aligned over a stance foot (the gait keeps stepping meanwhile)
@@ -598,8 +630,9 @@ impl LocoState {
             // The clip owns the body until it has played out; the control stage
             // hands back (see `Controller::mocap_finished`).
             (LocoMode::Mocap, _) => LocoMode::Mocap,
-            // Start a clip from a quiet stance, on the press (rising edge).
-            (LocoMode::Standing, Some(_)) if mocap_edge => LocoMode::Mocap,
+            // Start a clip from a quiet stance: on the press (rising edge), or
+            // after the standing settle when the launch gate is on.
+            (LocoMode::Standing, Some(_)) if mocap_launch => LocoMode::Mocap,
             // A held mocap command after the clip: stand, do not walk.
             (_, Some(c)) if c.mocap => LocoMode::Standing,
             // The fall owns the body until it lands, for the same reason: a
@@ -664,9 +697,7 @@ impl LocoState {
             // out of reach), so it parks both feet in double support on the lip
             // while the hip travels on. Hand over now; the fall tucks both feet
             // under the hip and the machine returns to the gait on landing.
-            (LocoMode::Walking, Some(_))
-                if self.cliff_lip.map_or(false, |x| fiction.hip.x > x) =>
-            {
+            (LocoMode::Walking, Some(_)) if self.cliff_lip.map_or(false, |x| fiction.hip.x > x) => {
                 self.stepping_off = fiction.grounded;
                 self.left_ground = !fiction.grounded;
                 self.step_off_air = 0.0;
@@ -847,41 +878,76 @@ mod tests {
         };
         for hip_x in [0.0, 10.0, 20.0, 29.0] {
             assert_eq!(
-                st.decide(Some(Command::walk(120.0)), &at(hip_x, [true, true]), &cfg, dt),
+                st.decide(
+                    Some(Command::walk(120.0)),
+                    &at(hip_x, [true, true]),
+                    &cfg,
+                    dt
+                ),
                 LocoMode::Walking,
                 "before the lip the gait keeps walking"
             );
         }
         assert_eq!(
-            st.decide(Some(Command::walk(120.0)), &at(33.0, [true, true]), &cfg, dt),
+            st.decide(
+                Some(Command::walk(120.0)),
+                &at(33.0, [true, true]),
+                &cfg,
+                dt
+            ),
             LocoMode::Airborne,
             "hip past the lip, feet still touching: step off"
         );
         assert!(st.stepping_off());
         // Still grounded through the lip: the fall holds, it does not bounce back.
         assert_eq!(
-            st.decide(Some(Command::walk(120.0)), &at(36.0, [true, true]), &cfg, dt),
+            st.decide(
+                Some(Command::walk(120.0)),
+                &at(36.0, [true, true]),
+                &cfg,
+                dt
+            ),
             LocoMode::Airborne
         );
         // A brief contact blip (feet brushing the lip) does not release the hold.
         for _ in 0..2 {
             assert_eq!(
-                st.decide(Some(Command::walk(120.0)), &at(40.0, [false, false]), &cfg, dt),
+                st.decide(
+                    Some(Command::walk(120.0)),
+                    &at(40.0, [false, false]),
+                    &cfg,
+                    dt
+                ),
                 LocoMode::Airborne
             );
         }
         assert_eq!(
-            st.decide(Some(Command::walk(120.0)), &at(42.0, [true, true]), &cfg, dt),
+            st.decide(
+                Some(Command::walk(120.0)),
+                &at(42.0, [true, true]),
+                &cfg,
+                dt
+            ),
             LocoMode::Airborne,
             "a 2-tick blip then contact is still the lip, not a landing"
         );
         // Contact lost for the debounce, then regained below: now it is a landing.
         for _ in 0..8 {
-            st.decide(Some(Command::walk(120.0)), &at(44.0, [false, false]), &cfg, dt);
+            st.decide(
+                Some(Command::walk(120.0)),
+                &at(44.0, [false, false]),
+                &cfg,
+                dt,
+            );
         }
         assert!(!st.stepping_off());
         assert_eq!(
-            st.decide(Some(Command::walk(120.0)), &at(46.0, [true, true]), &cfg, dt),
+            st.decide(
+                Some(Command::walk(120.0)),
+                &at(46.0, [true, true]),
+                &cfg,
+                dt
+            ),
             LocoMode::Walking
         );
     }
@@ -928,6 +994,66 @@ mod tests {
         );
         // Releasing the key mid-clip must not swap the controller under the body.
         assert_eq!(st.decide(None, &f, &cfg, dt), LocoMode::Mocap);
+    }
+
+    #[test]
+    fn the_launch_gate_holds_a_press_until_the_stand_settles_then_fires() {
+        let mut cfg = ControlConfig::default();
+        cfg.mocap_available = true;
+        cfg.mocap_launch_gate = true;
+        cfg.stand_settle_ts = 0.15;
+        let dt = 1.0 / 90.0;
+        let f = centered();
+        let mut st = LocoState::new();
+        // A press inside the settle window is latched, not played: the body is
+        // still settling, so the clip waits (the residual divergence removed).
+        assert_eq!(
+            st.decide(Some(Command::mocap_clip()), &f, &cfg, dt),
+            LocoMode::Standing,
+            "a press before the settle must not start the clip"
+        );
+        assert!(st.mocap_armed, "the press is latched while it waits");
+        // Hold the key; the launch fires on the first tick the settle has elapsed.
+        // `since` resets on entering Mocap, so count ticks to the launch instead.
+        let need = (cfg.stand_settle_ts / dt).floor() as u32;
+        let mut launched_at = None;
+        for tick in 1..=60u32 {
+            let m = st.decide(Some(Command::mocap_clip()), &f, &cfg, dt);
+            if m == LocoMode::Mocap {
+                launched_at = Some(tick);
+                break;
+            }
+            assert_eq!(m, LocoMode::Standing);
+        }
+        let at = launched_at.expect("the latched press must eventually launch");
+        assert!(
+            at >= need,
+            "and only after the settle elapsed: launched at tick {at}, need >= {need}"
+        );
+        assert!(!st.mocap_armed, "the latch is consumed on launch");
+    }
+
+    #[test]
+    fn a_latched_press_is_dropped_when_the_key_is_released() {
+        let mut cfg = ControlConfig::default();
+        cfg.mocap_available = true;
+        cfg.mocap_launch_gate = true;
+        cfg.stand_settle_ts = 0.15;
+        let dt = 1.0 / 90.0;
+        let f = centered();
+        let mut st = LocoState::new();
+        // Press and release inside the settle: the latch drops, no clip plays.
+        assert_eq!(
+            st.decide(Some(Command::mocap_clip()), &f, &cfg, dt),
+            LocoMode::Standing
+        );
+        assert!(st.mocap_armed);
+        assert_eq!(st.decide(None, &f, &cfg, dt), LocoMode::Standing);
+        assert!(!st.mocap_armed, "releasing the key drops the pending press");
+        // Even once the settle has elapsed, with no key held nothing plays.
+        for _ in 0..30 {
+            assert_eq!(st.decide(None, &f, &cfg, dt), LocoMode::Standing);
+        }
     }
 
     #[test]
