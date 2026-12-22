@@ -29,6 +29,8 @@ bevy = { version = "0.16.1", default-features = false, features = [
   "bevy_pbr",
   "bevy_render",
   "bevy_ui",
+  # Embedded Fira font so `Text` (the snowball HUD) renders with no asset file.
+  "default_font",
 #  "multi-threaded",
   "x11",
   "tonemapping_luts",

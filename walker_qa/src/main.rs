@@ -64,6 +64,7 @@ mod ball;
 mod burst;
 mod env;
 mod game;
+mod hud;
 mod maps;
 mod snow;
 mod splash;
@@ -297,6 +298,9 @@ fn main() {
         // `GAME=1`: E picks up, F throws, the mouse aims, and the ball in hand is
         // the snowball count. Needs `BALL=1 SNOW=1` and no `SCRIPT`.
         .add_plugins(game::GamePlugin)
+        // The snowball counter. Standalone: it only renders the `SnowballCount`
+        // events the game sends (see `hud`). Add it with the game scene.
+        .add_plugins(hud::HudPlugin)
         // Optional scripted command track: `SCRIPT=path.json` drives the state
         // machine through the JSON cells (boost/move/wait). Absent ⇒ keyboard.
         .init_resource::<ScriptSlot>()

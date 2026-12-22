@@ -167,12 +167,34 @@ impl Plugin for GamePlugin {
                     .after(WalkerControlSet::Input)
                     .before(WalkerControlSet::Control),
             )
-            .add_systems(FixedUpdate, aim_from_mouse.after(game_step));
+            .add_systems(FixedUpdate, aim_from_mouse.after(game_step))
+            // Push the carried count to the HUD as an event (the HUD never reads
+            // `Game`). Runs after `game_step` so it sees this tick's changes.
+            .add_systems(FixedUpdate, publish_hud.after(game_step));
         info!(
             "game: E picks up, F throws (up to {} snowballs); aim from the mouse, \
              `GAME_AIM=fix` for the fixed point",
             max_balls()
         );
+    }
+}
+
+/// Mirror the carried snowball count into the HUD as a [`crate::hud::SnowballCount`]
+/// event. This is the whole game→HUD bridge: the HUD plugin stays ignorant of
+/// `Game`, and the game stays ignorant of any UI type. A one-field diff avoids
+/// sending an event every tick.
+fn publish_hud(
+    game: Res<Game>,
+    mut writer: EventWriter<crate::hud::SnowballCount>,
+    mut last: Local<Option<(u32, u32)>>,
+) {
+    let now = (game.snowballs, max_balls());
+    if *last != Some(now) {
+        *last = Some(now);
+        writer.send(crate::hud::SnowballCount {
+            have: now.0,
+            max: now.1,
+        });
     }
 }
 
@@ -192,7 +214,11 @@ fn load_game_clips(mut clips: ResMut<GameClips>) {
                     clip.duration(),
                     clip.events.len()
                 );
-                let slot = if is_pick { &mut clips.pick } else { &mut clips.throw };
+                let slot = if is_pick {
+                    &mut clips.pick
+                } else {
+                    &mut clips.throw
+                };
                 *slot = Some(Arc::new(clip));
             }
             Err(e) => warn!("game: {key} '{path}': {e}; that action stays inert"),
@@ -435,7 +461,10 @@ fn game_step(
 
     // --- the presses: real keys, plus any scripted ones that are due.
     let mut pressed: Vec<Action> = Vec::new();
-    for (action, key) in [(Action::Pick, KeyCode::KeyE), (Action::Throw, KeyCode::KeyF)] {
+    for (action, key) in [
+        (Action::Pick, KeyCode::KeyE),
+        (Action::Throw, KeyCode::KeyF),
+    ] {
         if keys.pressed(key) {
             pressed.push(action);
         }
@@ -460,7 +489,14 @@ fn game_step(
             Action::Pick => clips.pick.is_some(),
             Action::Throw => clips.throw.is_some(),
         };
-        if !action_allowed(action, game.snowballs, max_balls(), ball.phase, busy, have_clip) {
+        if !action_allowed(
+            action,
+            game.snowballs,
+            max_balls(),
+            ball.phase,
+            busy,
+            have_clip,
+        ) {
             debug!(
                 "game: {} refused (busy {busy}, phase {:?}, {} snowballs)",
                 label(action),
@@ -560,8 +596,13 @@ fn aim_from_mouse(
     if busy || ball.phase != Phase::Held {
         return;
     }
-    let forced = std::env::var("GAME_AIM").map(|v| v.trim() == "fix").unwrap_or(false);
-    let seen = window.iter().next().is_some_and(|w| w.cursor_position().is_some());
+    let forced = std::env::var("GAME_AIM")
+        .map(|v| v.trim() == "fix")
+        .unwrap_or(false);
+    let seen = window
+        .iter()
+        .next()
+        .is_some_and(|w| w.cursor_position().is_some());
     let live = (!forced && seen && cursor_live(mouse.pos)).then(|| cursor_physics(mouse.pos));
     let g = world.gravity().length();
     // The ball-side trim wants the real world point; the arm wants the calibrated one.
@@ -584,7 +625,14 @@ mod tests {
     #[test]
     fn a_throw_needs_a_ball_and_a_free_hand() {
         let clip = true;
-        assert!(action_allowed(Action::Throw, 1, 3, Phase::Held, false, clip));
+        assert!(action_allowed(
+            Action::Throw,
+            1,
+            3,
+            Phase::Held,
+            false,
+            clip
+        ));
         assert!(
             !action_allowed(Action::Throw, 0, 3, Phase::Empty, false, clip),
             "empty-handed throws nothing"
@@ -601,7 +649,14 @@ mod tests {
 
     #[test]
     fn a_pick_needs_room() {
-        assert!(action_allowed(Action::Pick, 0, 3, Phase::Empty, false, true));
+        assert!(action_allowed(
+            Action::Pick,
+            0,
+            3,
+            Phase::Empty,
+            false,
+            true
+        ));
         assert!(action_allowed(Action::Pick, 2, 3, Phase::Held, false, true));
         assert!(
             !action_allowed(Action::Pick, 3, 3, Phase::Held, false, true),
@@ -629,7 +684,10 @@ mod tests {
             "no pointer reported yet: the origin is not a cursor"
         );
         assert!(cursor_live(Vec2::new(400.0, 200.0)));
-        assert!(!cursor_live(Vec2::new(0.5, 0.5)), "a rounding nudge is not a cursor");
+        assert!(
+            !cursor_live(Vec2::new(0.5, 0.5)),
+            "a rounding nudge is not a cursor"
+        );
     }
 
     #[test]
@@ -660,5 +718,48 @@ mod tests {
         let a = steer_target(Some(here + Vec2::new(300.0, -40.0)), here);
         let b = steer_target(Some(there + Vec2::new(300.0, -40.0)), there);
         assert_eq!(a, b, "the steer model only knows one release point");
+    }
+
+    #[derive(Resource, Default)]
+    struct Collected(Vec<(u32, u32)>);
+
+    fn collect_hud(mut reader: EventReader<crate::hud::SnowballCount>, mut acc: ResMut<Collected>) {
+        for e in reader.read() {
+            acc.0.push((e.have, e.max));
+        }
+    }
+
+    #[test]
+    fn publish_hud_sends_only_on_a_change_and_tracks_the_count() {
+        // Run as real systems so `publish_hud`'s `Local` diff and the reader's
+        // cursor persist across `update()` calls (`run_system_once` resets them).
+        let mut app = App::new();
+        app.init_resource::<Game>()
+            .init_resource::<Collected>()
+            .add_event::<crate::hud::SnowballCount>()
+            .add_systems(Update, (publish_hud, collect_hud).chain());
+
+        app.update();
+        assert_eq!(
+            app.world().resource::<Collected>().0,
+            vec![(0, max_balls())],
+            "the initial state is published once"
+        );
+
+        // No change: the next update sends nothing new.
+        app.world_mut().resource_mut::<Collected>().0.clear();
+        app.update();
+        assert!(
+            app.world().resource::<Collected>().0.is_empty(),
+            "no change, no event"
+        );
+
+        // Change the count: exactly one event with the new value.
+        app.world_mut().resource_mut::<Game>().snowballs = 2;
+        app.update();
+        assert_eq!(
+            app.world().resource::<Collected>().0,
+            vec![(2, max_balls())]
+        );
     }
 }
