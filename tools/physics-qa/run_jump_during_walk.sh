@@ -45,8 +45,9 @@ DEFAULTS=(
   # destabilizes.
   "WALK_HIP_HEIGHT=88"
   "CAM_FOLLOW=x"
-  "WIN_HIDDEN=0"
+  "WIN_HIDDEN=1"
   "JUMP_APEX=200.0"
+  "SNOW=1"
 )
 
 # DEFAULTS are appended AFTER the caller's args, so a plain `MAP=fbm` here would
