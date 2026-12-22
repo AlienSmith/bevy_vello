@@ -175,7 +175,7 @@ fn spawn_slab(
             None,
             None,
             None,
-            0,
+            bevy_vello::collision::CollisionLayer::Scenery,
             transform,
             VELLO_COLLISION_COOL_DOWN_TIME,
         ),
@@ -190,14 +190,27 @@ fn spawn_slab(
 /// that x, standing on the floor line, `WALL_H` px tall (default 220) and 40 px thick. For the
 /// ball's wall impacts; the walker is not meant to meet it.
 pub fn wall_from_env() -> Option<(f32, f32)> {
-    let x = std::env::var("WALL_X").ok().and_then(|v| v.trim().parse::<f32>().ok())?;
-    let h = std::env::var("WALL_H").ok().and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(220.0);
+    let x = std::env::var("WALL_X")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())?;
+    let h = std::env::var("WALL_H")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .unwrap_or(220.0);
     Some((x, h))
 }
 
 pub fn spawn_wall_from_env(commands: &mut Commands) {
-    let Some((x, h)) = wall_from_env() else { return };
-    spawn_slab(commands, x + SLAB_HALF_THICKNESS, SLAB_HALF_THICKNESS, FOOT_SURFACE_Y - h, 0.5 * h);
+    let Some((x, h)) = wall_from_env() else {
+        return;
+    };
+    spawn_slab(
+        commands,
+        x + SLAB_HALF_THICKNESS,
+        SLAB_HALF_THICKNESS,
+        FOOT_SURFACE_Y - h,
+        0.5 * h,
+    );
 }
 
 /// Spawn the level floor covering `±half_len` as a row of flush

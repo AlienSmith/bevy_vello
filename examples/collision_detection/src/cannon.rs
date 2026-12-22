@@ -31,7 +31,7 @@ use bevy::{
 };
 use bevy_egui::{egui, EguiContexts};
 use bevy_vello::{
-    collision::{CollisionConstraintConfig, SoftBodyInitConfig},
+    collision::{CollisionConstraintConfig, CollisionLayer, SoftBodyInitConfig},
     prelude::{kurbo, peniko},
     VelloScene, VelloSceneBundle,
 };
@@ -45,9 +45,11 @@ const MOVE_SPEED: f32 = 600.0;
 const ARROW_LENGTH: f32 = 90.0;
 /// Radius of the fired projectile collider, in world px.
 const PROJECTILE_RADIUS: f32 = 14.0;
-/// Collision group for projectiles, distinct from the player's group (=1) so
-/// the broad phase does not filter out projectile-vs-playable pairs.
-pub const PROJECTILE_COLLISION_GROUP: u32 = 3;
+/// Collision layer for projectiles. `Enemy` is the "not the player, and it
+/// *does* hit the player" layer: `Enemy ↔ Player` pairs pass the broad phase,
+/// while `Player ↔ Player` does not. The old `group = 3` was picked for exactly
+/// that reason (differ from the player's 1 without being the wildcard 0).
+pub const PROJECTILE_COLLISION_GROUP: CollisionLayer = CollisionLayer::Enemy;
 /// Default muzzle speed, in px/s.
 const DEFAULT_MUZZLE_SPEED: f32 = 900.0;
 /// Default projectile inverse mass.

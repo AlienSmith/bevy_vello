@@ -11,13 +11,14 @@
 # Defaults (all overridable by passing the KEY yourself, since your args come last):
 #
 #   BALL=1 BALL_BURST=1 SNOW=1     the full snowball scene
-#   BALL_GROUP=1                   collision group of the thrown ball. Same non-zero
-#                                  group never collides, so the ball carries the
-#                                  THROWER's group: `1` skips the group-1 walker and
-#                                  hits walls only; `2` (an "enemy's" ball) skips the
-#                                  group-2 thrower and can hit a group-1 body. See
+#   BALL_LAYER=player              collision layer of the thrown ball: `player` or
+#                                  `enemy`. The ball carries the THROWER's layer, so
+#                                  `player` never hits the player and `enemy` does;
+#                                  both hit scenery. The fracture pieces are always
+#                                  `Piece`, which only collides with scenery, so
+#                                  chunks never shove a body. See
+#                                  plans/collision-layers.md and
 #                                  plans/snowball-hit-reaction.md.
-#   BALL_PIECE_GROUP=<n>           group of the fracture pieces (default: BALL_GROUP)
 #   BALL_HIT_FORCE=1.0             on a character hit only, write a CollisionOverride
 #                                  with this velocity_scale (real mass both sides, no
 #                                  explosion impulse). 1.0 = write nothing.
@@ -77,7 +78,7 @@ DEFAULTS=(
   "MOCAP_CLIP=tmp/mocap/pitch_124_01.anim2d.json"
   "MAP=flat"
   "BALL=1" "BALL_BURST=1" "SNOW=1"
-  "BALL_GROUP=1" "BALL_PIECE_GROUP=1" "BALL_HIT_FORCE=1.0"
+  "BALL_LAYER=player" "BALL_HIT_FORCE=1.0"
   "WALL_X=700" "WALL_H=220" "BALL_TARGET=700,160"
   "BALL_LUMP=0.22" "SNOW_ROUGH=0.5"
   "CAM_FOLLOW=xy" "TERRAIN_DEBUG=0" "SNOW_DEBUG=0" "WIN_HIDDEN=0"

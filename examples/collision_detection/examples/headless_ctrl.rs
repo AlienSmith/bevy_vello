@@ -24,7 +24,7 @@ use bevy::{
 
 use bevy_vello::{
     collision::{
-        CollisionEventBatch, RemovedColliders, VelloCollider, VelloCollisionWorld,
+        CollisionEventBatch, CollisionLayer, RemovedColliders, VelloCollider, VelloCollisionWorld,
         VelloRayTraceCommand,
     },
     integrations::physics::{
@@ -275,7 +275,7 @@ fn probe_driver(
                     CharacterRoot {
                         svg_asset_id: "V8.character.svg".to_owned(),
                         blueprint_asset_id: "v8.character.json".to_owned(),
-                        collision_group: 1,
+                        collision_group: CollisionLayer::Player,
                     },
                     CharacterController::default(),
                 ))

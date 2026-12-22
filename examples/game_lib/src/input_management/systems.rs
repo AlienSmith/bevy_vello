@@ -85,7 +85,7 @@ pub fn read_player_input(
                 let collision_group = character_root_q
                     .get(character_entity)
                     .map(|cr| cr.collision_group)
-                    .unwrap_or(0);
+                    .unwrap_or(bevy_vello::collision::CollisionLayer::None);
                 fire.write(FireEvent {
                     weapon: pistol_entity,
                     projectile_collision_group: collision_group,

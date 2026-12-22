@@ -61,10 +61,8 @@ use bevy::prelude::*;
 use bevy::time::Fixed;
 use bevy_vello::{
     collision::{
-        joint_guard::GroundRegistry,
-        path_to_ccw_quad_path,
-        ColliderDebugHidden, CollisionEventBatch, VelloCollisionTrigger,
-        VELLO_COLLISION_COOL_DOWN_TIME,
+        joint_guard::GroundRegistry, path_to_ccw_quad_path, ColliderDebugHidden,
+        CollisionEventBatch, VelloCollisionTrigger, VELLO_COLLISION_COOL_DOWN_TIME,
     },
     integrations::physics::{
         systems::{make_collision_constraints, run_gpu_collision, update_constraint_world},
@@ -327,21 +325,21 @@ impl Plugin for SnowPlugin {
             FixedUpdate,
             apply_ground_changes.before(make_collision_constraints),
         )
-            // The constructed trigger fires BEFORE the apply point, so its deposits
-            // land in the batch the SAME tick applies and rebuilds — the window the
-            // defect needs is exactly "collider list swapped under a loaded foot".
-            .add_systems(FixedUpdate, trigger_landing.before(apply_ground_changes))
-            // Producers. Each reads state that only exists this late in the tick —
-            // last tick's contact batch, this tick's actuated pose — and posts a
-            // request instead of writing a cell.
-            .add_systems(FixedUpdate, compact_feet.before(run_gpu_collision))
-            .add_systems(
-                FixedUpdate,
-                dig_hands
-                    .after(update_constraint_world)
-                    .before(run_gpu_collision),
-            )
-            .add_systems(Update, paint_snowball);
+        // The constructed trigger fires BEFORE the apply point, so its deposits
+        // land in the batch the SAME tick applies and rebuilds — the window the
+        // defect needs is exactly "collider list swapped under a loaded foot".
+        .add_systems(FixedUpdate, trigger_landing.before(apply_ground_changes))
+        // Producers. Each reads state that only exists this late in the tick —
+        // last tick's contact batch, this tick's actuated pose — and posts a
+        // request instead of writing a cell.
+        .add_systems(FixedUpdate, compact_feet.before(run_gpu_collision))
+        .add_systems(
+            FixedUpdate,
+            dig_hands
+                .after(update_constraint_world)
+                .before(run_gpu_collision),
+        )
+        .add_systems(Update, paint_snowball);
     }
 }
 
@@ -503,7 +501,10 @@ fn spawn_ground_visual(commands: &mut Commands, snow: &Snow) {
         for s in &samples[1..] {
             path.line_to(pt(s.p));
         }
-        path.line_to(kurbo::Point::new(samples[samples.len() - 1].p.x as f64, bottom as f64));
+        path.line_to(kurbo::Point::new(
+            samples[samples.len() - 1].p.x as f64,
+            bottom as f64,
+        ));
         path.line_to(kurbo::Point::new(samples[0].p.x as f64, bottom as f64));
         path.close_path();
         scene.fill(
@@ -516,10 +517,7 @@ fn spawn_ground_visual(commands: &mut Commands, snow: &Snow) {
         drawn = true;
     }
     if drawn {
-        commands.spawn(VelloSceneBundle {
-            scene,
-            ..default()
-        });
+        commands.spawn(VelloSceneBundle { scene, ..default() });
     }
 }
 
@@ -765,10 +763,7 @@ fn apply_ground_changes(
                     if let Some(s) = scoop.as_mut().filter(|s| s.window) {
                         s.taken += out.amount;
                     }
-                    let GroundOp::Dig {
-                        center, radius, ..
-                    } = op
-                    else {
+                    let GroundOp::Dig { center, radius, .. } = op else {
                         continue;
                     };
                     info!(
@@ -1319,7 +1314,7 @@ fn block_band_collider(block: &GroundBlock) -> (VelloCollider, Transform) {
         None,
         None,
         None,
-        0,
+        bevy_vello::collision::CollisionLayer::Scenery,
         transform,
         VELLO_COLLISION_COOL_DOWN_TIME,
     );
@@ -1526,11 +1521,7 @@ fn add_outline_band(
 /// Fallback for closed outlines: one band per run (floor-like or a face), and
 /// per snow span inside it. Used for the `WALL_X` rectangle, whose top is not a
 /// single-valued profile of x.
-fn add_run_bands(
-    body: &mut kurbo::BezPath,
-    snow: &Snow,
-    samples: &[walker_snow::OutlineSample],
-) {
+fn add_run_bands(body: &mut kurbo::BezPath, snow: &Snow, samples: &[walker_snow::OutlineSample]) {
     let mut i = 0;
     while i < samples.len() {
         let floor = samples[i].floor_like;
@@ -1567,11 +1558,7 @@ fn add_run_bands(
 /// Add one curved snow band: the top is the outline sample lifted by its column
 /// depth, Chaikin corner-cut and fitted to a C1 quad chain; the base follows the
 /// exact terrain outline. `depths` runs parallel to `run`.
-fn add_snow_band(
-    body: &mut kurbo::BezPath,
-    run: &[walker_snow::OutlineSample],
-    depths: &[f32],
-) {
+fn add_snow_band(body: &mut kurbo::BezPath, run: &[walker_snow::OutlineSample], depths: &[f32]) {
     let top = top_profile(run, depths);
     let smooth = smooth_open(&top, 2);
     let quads = walker_snow::fit::open(&smooth);
@@ -1673,7 +1660,10 @@ mod tests {
                 .unwrap_or_else(|| panic!("no outline sample at x={x}"))
         };
         let (lower, riser, upper) = (find(498.0), find(500.0), find(502.0));
-        assert!(lower.floor_like && upper.floor_like, "treads are floor-like");
+        assert!(
+            lower.floor_like && upper.floor_like,
+            "treads are floor-like"
+        );
         assert!(!riser.floor_like, "the sample on the riser is not");
         let top = |s: &walker_snow::OutlineSample| s.p.y + s.n.y * snow.column_depth(s.p);
         let drop = top(lower) - top(upper);
@@ -1725,7 +1715,10 @@ mod tests {
                 _ => {}
             }
         }
-        assert!(faces > 4, "found the terrain's and the snow's faces: {faces}");
+        assert!(
+            faces > 4,
+            "found the terrain's and the snow's faces: {faces}"
+        );
     }
 
     #[test]

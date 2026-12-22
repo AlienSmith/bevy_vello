@@ -314,13 +314,11 @@ pub fn run_gpu_raytrace(
 
         for &(entity, _t) in &rc.candidates {
             if let Ok((_, collider)) = collider_query.get(entity) {
-                if let Some(g) = rc.cmd.ignore_collision_group {
-                    if g != 0 && collider.collision_group == g {
-                        // Same non-zero group never interacts — the collider-vs-
-                        // collider rule, applied to ray candidates. Guard rays
-                        // use this to skip the character's own boot/leg colliders.
-                        continue;
-                    }
+                // A ray has no response to give back: it simply asks which layers
+                // it may hit. Guard rays ask for Scenery, so the character's own
+                // boot/leg colliders (Player) are not candidates.
+                if rc.cmd.trace_layers.0 & collider.layer.bit() == 0 {
+                    continue;
                 }
                 let affine = mat4_to_affine(collider.soft_body_global_transform.compute_matrix())
                     .then_scale(VELLO_COLLISION_WORLD_RATIO as f64);
@@ -617,36 +615,37 @@ fn compare_cpu_and_gpu(
                         beyond_len += 1;
                         None
                     } else {
-                    let local_idx = g.cubic_index as i64 - pair_base[pair_idx] as i64;
-                    if (t_gpu - maxd_v).abs() <= TIP_TOL
-                        && (t_cpu - maxd_v).abs() <= TIP_TOL
-                        && local_idx == idx_cpu as i64
-                    {
-                        tip_straddle += 1;
-                        None
-                    } else {
-                    // Position agreement is the contract: recompute the CPU hit
-                    // point and compare against the GPU's reported point.
-                    let ox = cmd.origin.x as f64 * VELLO_COLLISION_WORLD_RATIO as f64;
-                    let oy = -(cmd.origin.y as f64) * VELLO_COLLISION_WORLD_RATIO as f64;
-                    let px = ox + cmd.direction.x as f64 * t_cpu;
-                    let py = oy + -(cmd.direction.y as f64) * t_cpu;
-                    let dp =
-                        ((px - g.point_x as f64).powi(2) + (py - g.point_y as f64).powi(2)).sqrt();
-                    if dp <= CPU_TRACE_T_TOL {
-                        if local_idx != idx_cpu as i64 {
-                            idx_only += 1;
+                        let local_idx = g.cubic_index as i64 - pair_base[pair_idx] as i64;
+                        if (t_gpu - maxd_v).abs() <= TIP_TOL
+                            && (t_cpu - maxd_v).abs() <= TIP_TOL
+                            && local_idx == idx_cpu as i64
+                        {
+                            tip_straddle += 1;
+                            None
+                        } else {
+                            // Position agreement is the contract: recompute the CPU hit
+                            // point and compare against the GPU's reported point.
+                            let ox = cmd.origin.x as f64 * VELLO_COLLISION_WORLD_RATIO as f64;
+                            let oy = -(cmd.origin.y as f64) * VELLO_COLLISION_WORLD_RATIO as f64;
+                            let px = ox + cmd.direction.x as f64 * t_cpu;
+                            let py = oy + -(cmd.direction.y as f64) * t_cpu;
+                            let dp = ((px - g.point_x as f64).powi(2)
+                                + (py - g.point_y as f64).powi(2))
+                            .sqrt();
+                            if dp <= CPU_TRACE_T_TOL {
+                                if local_idx != idx_cpu as i64 {
+                                    idx_only += 1;
+                                }
+                                None
+                            } else if (t_gpu - t_cpu).abs() > CPU_TRACE_T_TOL {
+                                Some(format!("T gpu={:.3} cpu={:.3}", t_gpu, t_cpu))
+                            } else {
+                                Some(format!(
+                                    "POINT gpu=({:.2},{:.2}) cpu=({:.2},{:.2})",
+                                    g.point_x, g.point_y, px, py
+                                ))
+                            }
                         }
-                        None
-                    } else if (t_gpu - t_cpu).abs() > CPU_TRACE_T_TOL {
-                        Some(format!("T gpu={:.3} cpu={:.3}", t_gpu, t_cpu))
-                    } else {
-                        Some(format!(
-                            "POINT gpu=({:.2},{:.2}) cpu=({:.2},{:.2})",
-                            g.point_x, g.point_y, px, py
-                        ))
-                    }
-                    }
                     }
                 }
                 (true, None) => {

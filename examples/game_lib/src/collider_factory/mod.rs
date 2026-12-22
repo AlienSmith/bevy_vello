@@ -1,4 +1,5 @@
 use bevy::prelude::*;
+use bevy_vello::collision::CollisionLayer;
 use vello_physics::{CollisionConstraintConfig, SoftBodyInitConfig};
 
 mod observers;
@@ -16,6 +17,6 @@ pub struct ColliderRoot {
     pub soft_body_init_transform: Transform,
     pub initial_velocity: Vec2,
 
-    pub collision_group: u32,
+    pub collision_group: CollisionLayer,
     pub collision_inverse_mass: f32, //this could be heavier to make collision more significient.
 }

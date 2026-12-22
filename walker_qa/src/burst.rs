@@ -17,11 +17,14 @@
 //! sticks instead of painting the wall. Nothing is counted twice: the whole-ball deposit in
 //! `snow::on_snow_hit` is skipped when the hit is hard enough to split.
 //!
-//! Pieces take `BALL_PIECE_GROUP` (default: the ball's own `BALL_GROUP`). With the
-//! default group they do not collide with the thrower or with each other (nothing to
-//! jitter where the cuts touch) and only meet the terrain, the wall and the snow
-//! support. A scene throwing at another character keeps the pieces in the thrower's
-//! group so the burst does not shove the character the ball just hit.
+//! Pieces are spawned on the fixed `CollisionLayer::Piece`, which the collision table
+//! pairs with `Scenery` **only**. So a chunk meets the terrain, the wall and the snow
+//! support; it never collides with a character (the burst cannot shove the body the
+//! ball just hit, or the thrower) and never with another chunk (nothing to jitter where
+//! the cuts touch). That is the whole reason the layer system exists — see
+//! `plans/collision-layers.md`. The ball itself carries its thrower's layer
+//! (`BALL_LAYER`), and the two ownership guards below keep `Enemy`-layer balls from
+//! splitting on their own arm.
 
 use bevy::math::DVec2;
 use bevy::prelude::*;
@@ -185,14 +188,28 @@ pub fn on_hit_character(
 }
 
 /// Observer on the ball: remember the first hit hard enough to split it.
+///
+/// The thrower's own body is skipped, exactly like [`hit_response`] does for the
+/// hit override. Without it a `Released` ball whose contact is still the
+/// follow-through arm (hand speed at release is ~1400 px/s, well over
+/// [`MIN_SPLIT_SPEED`]) splits 12 ms after it leaves the hand, in empty air. The
+/// collision layer cannot express this: the ball carries a *different* layer
+/// from its thrower (`BALL_LAYER=enemy` vs a `Player` character), and those two
+/// layers are supposed to collide.
 pub fn on_ball_hit(
     trigger: Trigger<VelloCollisionTrigger>,
     ball: Res<Ball>,
+    conn_q: Query<&Connectivity>,
     mut burst: ResMut<Burst>,
 ) {
     let ev = trigger.event();
     if ball.phase != Phase::Released || burst.done || burst.pending.is_some() {
         return;
+    }
+    if let (Some(own), Ok(part)) = (ball.character, conn_q.get(ev.entity_other)) {
+        if part.character == own {
+            return;
+        }
     }
     if ev.self_velocity.length() >= MIN_SPLIT_SPEED {
         burst.pending = Some(Hit {
@@ -421,9 +438,9 @@ pub fn burst_ball(
             uvs,
             Some(cfg),
             Some(CollisionConstraintConfig::default()),
-            // Pieces are the same snow as the ball: `BALL_PIECE_GROUP`, default the
-            // ball's own group, so they never shove the character that threw them.
-            ball.piece_group(),
+            // Pieces are always `Piece`: scenery only, no character layer, and not
+            // each other (so cuts do not jitter).
+            bevy_vello::collision::CollisionLayer::Piece,
             Transform::default(),
             VELLO_COLLISION_COOL_DOWN_TIME,
         );
@@ -712,16 +729,5 @@ mod hit_response_tests {
             hit_response(Phase::Released, Some(e(1)), Some(e(2)), 1.0),
             None
         );
-    }
-
-    #[test]
-    fn pieces_follow_the_ball_group_unless_given_their_own() {
-        let mut ball = Ball {
-            collide_group: 2,
-            ..default()
-        };
-        assert_eq!(ball.piece_group(), 2, "pieces default to the ball's group");
-        ball.piece_group_override = Some(1);
-        assert_eq!(ball.piece_group(), 1, "an explicit piece group wins");
     }
 }

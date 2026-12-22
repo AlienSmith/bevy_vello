@@ -1,62 +1,60 @@
-# The snowball: one throwable, configurable groups, and a hit override
+# The snowball: one throwable, a per-thrower layer, and a hit override
 
-Status: **consolidated.** The separate `walker_qa/src/projectile.rs` QA launcher has
-been deleted. There is now **one** snowball — the game's [`Ball`](../walker_qa/src/ball.rs)
-— and the two things it needed for throwing at a character live on that ball itself:
+Status: **consolidated, and on the collision-layer system.** The separate
+`walker_qa/src/projectile.rs` QA launcher has been deleted. There is now **one**
+snowball — the game's [`Ball`](../walker_qa/src/ball.rs) — and the two things it needed
+for throwing at a character live on that ball itself:
 
-- **configurable collision groups** for the ball and for its fracture pieces, and
-- a **[`CollisionOverride`](../src/collision/mod.rs:118)** written when the ball hits a
+- a **collision layer** for the ball (its thrower's) and a fixed one for its fracture
+  pieces, and
+- a **[`CollisionOverride`](../src/collision/mod.rs:304)** written when the ball hits a
   character part, so a hit reads harder than pure physics.
 
 That is the whole model. Nothing is coupled to other weapons; the only engine types
-involved are `collision_group` and `CollisionOverride`.
+involved are `CollisionLayer` and `CollisionOverride`. The layer table itself is
+[`plans/collision-layers.md`](collision-layers.md).
 
-## One snowball, groups decided per body
+## One snowball, layers decided per body
 
-The engine's gate is a single comparison
-([`src/collision/mod.rs`](../src/collision/mod.rs:216)):
+The engine's gate is one predicate ([`src/collision/mod.rs`](../src/collision/mod.rs:137)),
+`layers_collide(a, b)`: both sides' tables must admit the other. The layers come from a
+fixed enum, so "who may hit whom" is a table lookup, not a number comparison:
 
-```text
-c.collision_group == 0 || c.collision_group != c1.collision_group
-```
-
-Same **non-zero** group never collides. So "who may hit whom" is carried entirely by
-each body's group number — there is no wall-vs-character branch anywhere:
-
-| body | group | who it can hit |
+| body | layer | who it collides with |
 | --- | --- | --- |
-| the thrower's own parts | `1` | anything `≠ 1`, plus walls (`≠ 0` always) |
-| a snowball thrown by it | **the thrower's** group (`1` here) | everyone **else**, plus walls — never its own hand or body |
-| its fracture pieces | `BALL_PIECE_GROUP` (default = the ball's group) | whatever the ball could |
+| floor / wall / slabs | `Scenery` | `Player`, `Enemy`, `Piece` — **not** other scenery |
+| the thrower's own parts | `Player` | `Scenery`, `Enemy` |
+| any other character | `Enemy` | `Scenery`, `Player` |
+| a snowball thrown by the player | **the thrower's** layer (`Player`) | `Scenery`, `Enemy` — never its own hand/body |
+| the ball's fracture pieces | `Piece`, **always** | `Scenery` only — no character, no other piece |
 
-The ball carries the **thrower's** group, not the target's — the same rule the pistol
-bullet uses (`projectile_collision_group: collision_group`, "consistent with the user",
-[`weapons/mod.rs`](../examples/game_lib/src/weapons/mod.rs:134)). Same non-zero group ⇒
-no collision, so a ball in the thrower's group skips the thrower and hits everyone else.
-With a player at group `1` and an enemy at group `2`: the player's ball is group `1` ⇒
-hits the enemy and the wall, not the player; the enemy's ball is group `2` ⇒ hits the
-player and the wall, not the enemy. One projectile type; only the group number changes.
+The ball carries the **thrower's** layer, not the target's. That is the point: a
+`Player` ball collides with `Enemy` and `Scenery` but not `Player`, so it skips the
+person who threw it and can hit everyone else. An enemy throwing sets `BALL_LAYER=enemy`
+and gets the mirror image. One projectile type; only the layer changes.
 
-That is why the default `BALL_GROUP=1` already gives "player throws at enemy and wall":
-in this scene the walker *is* group `1`.
+Pieces are the one case the old scalar *could not express*. `Piece → Scenery` only means
+a chunk bounces off the floor and the wall, and never shoves the body the ball just hit,
+the thrower, or another chunk. `burst_ball` therefore spawns them with the literal
+`CollisionLayer::Piece`; there is no per-ball piece layer to get wrong.
 
-### Knobs (on [`Ball`](../walker_qa/src/ball.rs:200))
+### Knobs (on [`Ball`](../walker_qa/src/ball.rs))
 
 ```text
-BALL_GROUP=<n>           # collision group of the thrown snowball   (default 1)
-BALL_PIECE_GROUP=<n>     # collision group of its fracture pieces   (default = BALL_GROUP)
+BALL_LAYER=player|enemy  # the thrower's layer for the snowball      (default player)
 BALL_HIT_FORCE=<s>       # CollisionOverride velocity_scale on a character hit (default 1.0)
 ```
 
-`BALL_GROUP=1` keeps today's behaviour exactly: the ball shares the thrower's group so
-it does not fight the hand and cannot hit the thrower. A thrower in another group sets
-`BALL_GROUP` to **its own** group (e.g. an enemy at group `2` sets `BALL_GROUP=2`): the
-ball then skips that thrower and can reach a group-`1` player.
+`BALL_LAYER=player` keeps today's behaviour: the walker in this scene is `Player`, and a
+`Player` ball does not collide with `Player` parts, so it never fights the hand. A
+thrower in the other role sets `BALL_LAYER=enemy`: the ball is then `Enemy`, which
+*collides* with `Player`, so it can reach a player body.
 
-Pieces default to the ball's own group, so they are the same snow with the same
-contacts — they never shove the body the ball just hit, and they never shove the
-thrower. [`burst_ball`](../walker_qa/src/burst.rs:255) uses `ball.piece_group` instead
-of a literal `1`.
+Note the consequence for the thrower's own arm: unlike the scalar rule, "the ball is not
+on my layer" is no longer self-immunity (`Enemy ↔ Player` is a colliding pair). The
+ownership guards in [`burst::hit_response`](../walker_qa/src/burst.rs:127) and
+[`burst::on_ball_hit`](../walker_qa/src/burst.rs) compare `Connectivity.character` to
+`ball.character` for exactly that reason.
 
 ## The hit response: a plain `CollisionOverride`
 
@@ -111,33 +109,45 @@ the band as a hypothesis until re-measured on another character.
 ## The override is unexercised in this scene, by design
 
 `on_hit_character` only fires for a part owned by a **different** character, and this
-workspace has one character (the walker). A headless run with `BALL_GROUP=2
-BALL_HIT_FORCE=3` therefore logs the override **zero** times — and that is correct, not
-a bug: the log shows why.
+QA scene spawns one walker, so a headless run with `BALL_LAYER=enemy BALL_HIT_FORCE=3`
+logs the override **zero** times — correct, not a bug: the only body the ball can reach
+is its own thrower's.
 
-```text
-ball: attached to PRLA + P13 (arm 56 px)
-ball: released at clip t 2.10 s, hand speed 1461 px/s
-burst: 1697 px/s at (223, -218): 5 chunks      # 12 ms after release, on the thrower's arm
-```
+There is no second character asset, and none is needed: `Player` and `Enemy` are the
+**same rig**, spawned twice with a different `CharacterRoot.collision_group` (and the
+ball matching its thrower's with `BALL_LAYER`). That is the whole point of the layer
+living on the root rather than on the asset.
 
-With `BALL_GROUP=2` the group gate no longer excludes the thrower's group-1 body, so
-the ball hits the throwing arm on release; my own-arm guard skips that contact. To see
-the override work end-to-end this scene needs a second character, or a target whose
-parts carry a different `Connectivity.character`. Until then the rule is covered by unit
-tests ([`hit_response`](../walker_qa/src/burst.rs:114)): released + other character +
+That is also the run that used to expose a real bug. Under the scalar rule a "different
+group" ball *was* the thrower's-arm case: it hit the throwing arm on release and split
+12 ms later, in empty air, at `(223, -218)` with the hand at ~1461 px/s. On layers the
+scene is worse, not better — `Enemy ↔ Player` is a colliding pair by design — so the
+ownership guard has to live in the ball, not in the layer table. `on_ball_hit` now
+skips any part whose `Connectivity.character` is `ball.character`, and the same run
+travels ~1 s and bursts on real geometry instead.
+
+To see the override work end-to-end the scene needs a second *instance* of the same
+rig with the other layer (parts carrying a different `Connectivity.character`). Until
+then the rule is covered by unit tests
+([`hit_response`](../walker_qa/src/burst.rs:127)): released + other character +
 force ≠ 1 ⇒ `Some(force)`; held, own arm, no owner, force 1 ⇒ `None`.
 
 ## Burst on impact
 
 `BALL_BURST=1` splits the ball into fracture pieces on its first hard hit after
 release, using the ball's live deformed outline
-([`VelloConstraintWorld::fine_info`](../src/integrations/physics/mod.rs:67)) and the
-exact Voronoi cut in [`walker_fracture::plan`](../walker_fracture/src/lib.rs:365).
-Pieces are spawned by [`burst_ball`](../walker_qa/src/burst.rs:255) in
-`ball.piece_group` — by default the ball's own group, so a burst on a character does
-not shove that character. Each piece deposits its share of the ball's snow on its first
-static contact ([`on_piece_hit`](../walker_qa/src/burst.rs:482)).
+([`VelloConstraintWorld::fine_info`](../src/integrations/physics/mod.rs)) and the exact
+Voronoi cut in [`walker_fracture::plan`](../walker_fracture/src/lib.rs:365). Pieces are
+spawned by [`burst_ball`](../walker_qa/src/burst.rs) on the literal
+`CollisionLayer::Piece`, so a burst on a character cannot shove that character: chunks
+only pair with `Scenery`. Each piece deposits its share of the ball's snow on its first
+static contact ([`on_piece_hit`](../walker_qa/src/burst.rs:563)).
+
+The burst trigger also refuses the thrower's own parts. Without that, a `Released` ball
+whose contact is still the follow-through arm — hand speed at release is ~1400 px/s,
+well over the 350 px/s split threshold — splits ~12 ms after it leaves the hand, in
+empty air. The layer system cannot prevent this (`Player` ball vs `Enemy` layer *should*
+collide), so the guard is ownership-based.
 
 ## Does the despawn-at-N kill the N+1 constraint? No.
 
@@ -159,11 +169,9 @@ scale the response — which is what `on_hit_character` does.
 # the snowball against a wall (existing scene; burst + snow)
 tools/physics-qa/run_throw_scene.sh --visible
 
-# a snowball that can hit the thrower's own body: put it in another group
-tools/physics-qa/run_throw_scene.sh self BALL_GROUP=2 BALL_HIT_FORCE=3
-
-# pieces in the thrower's group, so they do not shove the target
-tools/physics-qa/run_throw_scene.sh self BALL_GROUP=2 BALL_PIECE_GROUP=1
+# an "enemy" ball: Enemy layer, so it may hit a Player body.
+# It must still NOT burst on its own thrower's arm.
+tools/physics-qa/run_throw_scene.sh self WIN_HIDDEN=1 BALL_LAYER=enemy BALL_HIT_FORCE=3
 ```
 
 ## Limits / open items

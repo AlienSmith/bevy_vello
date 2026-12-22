@@ -131,7 +131,9 @@ pub struct AttachPistolToCharacterEvent {
 #[derive(Event)]
 pub struct FireEvent {
     pub weapon: Entity,
-    pub projectile_collision_group: u32, //this should be consistent with the user
+    /// The thrower's layer — the projectile carries its own thrower's layer so
+    /// it never hits the hand that fired it.
+    pub projectile_collision_group: bevy_vello::collision::CollisionLayer,
 }
 
 #[derive(Component, Default, Clone, Copy)]

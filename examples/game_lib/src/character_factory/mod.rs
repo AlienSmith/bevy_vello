@@ -1,4 +1,5 @@
 use bevy::prelude::*;
+use bevy_vello::collision::CollisionLayer;
 use vello::kurbo::{BezPath, Rect};
 use vello_physics::{
     collision_response::Particle, CollisionConstraintConfig, ConnectionConstraintInitConfig,
@@ -12,7 +13,7 @@ pub mod plugin;
 pub struct CharacterRoot {
     pub svg_asset_id: String,
     pub blueprint_asset_id: String,
-    pub collision_group: u32,
+    pub collision_group: CollisionLayer,
 }
 
 /// Events for runtime modification of a character's physics parts.

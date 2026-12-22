@@ -14,8 +14,8 @@ use vello::{
 };
 
 mod broad_phase;
-mod extract;
 pub mod curve;
+mod extract;
 pub mod joint_guard;
 mod plugin;
 pub mod raytrace;
@@ -25,6 +25,193 @@ pub const VELLO_COLLISION_WORLD_RATIO: f32 = 4.0;
 pub const VELLO_COLLISION_COOL_DOWN_TIME: f32 = 0.5;
 
 use broad_phase::BroadPhaseQbvh;
+
+// ── Collision layers ────────────────────────────────────────────────────────
+//
+// A fixed set of layers and ONE table saying which pairs collide. The table is
+// the only place a collision decision lives: a collider stores a layer, never a
+// policy, and the coplanar gate asks `layers_collide(a, b)`. See
+// `plans/collision-layers.md` for why the old scalar group could not express
+// "pieces hit scenery but no character".
+
+/// What a collider *is*, for the purpose of the collision table.
+///
+/// Backed by a `u32` bit (`1 << self`), so a pair test is two shifts and an
+/// `and`. [`CollisionLayer::None`] is the `Default`: a collider that was never
+/// classified collides with nothing and is visibly broken rather than silently
+/// colliding with the world.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[repr(u8)]
+pub enum CollisionLayer {
+    /// Collides with nothing.
+    #[default]
+    None = 0,
+    /// Floor, wall, slabs, snow support. Same-layer scenery does not pair:
+    /// overlapping static terrain must not fight itself.
+    Scenery = 1,
+    /// The player character's parts.
+    Player = 2,
+    /// Any other character's parts.
+    Enemy = 3,
+    /// Snow fracture pieces / debris: scenery only, never a character, never
+    /// each other (so cuts do not jitter).
+    Piece = 4,
+}
+
+/// A set of [`CollisionLayer`]s, stored as the `u32` bitmask directly.
+///
+/// Operators live here, not on [`CollisionLayer`]: Rust forbids
+/// `impl BitOr<CollisionLayer> for u32` (foreign type with a local operand in
+/// reverse position), and a mask is what you actually combine.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct LayerMask(pub u32);
+
+impl std::ops::BitOr for LayerMask {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl std::ops::BitOrAssign for LayerMask {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl std::ops::BitAnd for LayerMask {
+    type Output = Self;
+    fn bitand(self, rhs: Self) -> Self {
+        Self(self.0 & rhs.0)
+    }
+}
+
+impl std::ops::Not for LayerMask {
+    type Output = Self;
+    fn not(self) -> Self {
+        Self(!self.0)
+    }
+}
+
+impl From<CollisionLayer> for LayerMask {
+    fn from(layer: CollisionLayer) -> Self {
+        Self(layer.bit())
+    }
+}
+
+impl CollisionLayer {
+    /// The single bit this layer occupies.
+    pub const fn bit(self) -> u32 {
+        1 << (self as u32)
+    }
+
+    /// The layers this one collides with. The table.
+    ///
+    /// Both directions are checked by [`layers_collide`], so a layer cannot
+    /// collide with something that does not collide back:
+    ///
+    /// | | Scenery | Player | Enemy | Piece |
+    /// | --- | --- | --- | --- | --- |
+    /// | Scenery | – | yes | yes | yes |
+    /// | Player | yes | – | yes | – |
+    /// | Enemy | yes | yes | – | – |
+    /// | Piece | yes | – | – | – |
+    pub const fn mask(self) -> LayerMask {
+        use CollisionLayer::*;
+        LayerMask(match self {
+            None => 0,
+            // Scenery does NOT include itself: overlapping static terrain must
+            // not pair (the old group 0-vs-0 only avoided it via the soft gate).
+            Scenery => Player.bit() | Enemy.bit() | Piece.bit(),
+            Player => Scenery.bit() | Enemy.bit(),
+            Enemy => Scenery.bit() | Player.bit(),
+            Piece => Scenery.bit(),
+        })
+    }
+}
+
+/// The only collider-vs-collider collision decision in the engine.
+///
+/// Symmetric by construction: both sides must admit the other. A layer table
+/// that is half-applied fails the pair.
+pub fn layers_collide(a: CollisionLayer, b: CollisionLayer) -> bool {
+    (a.mask().0 & b.bit()) != 0 && (b.mask().0 & a.bit()) != 0
+}
+
+#[cfg(test)]
+mod layer_tests {
+    use super::CollisionLayer::*;
+    use super::*;
+
+    const ALL: [CollisionLayer; 5] = [None, Scenery, Player, Enemy, Piece];
+
+    #[test]
+    fn the_table_is_symmetric() {
+        for a in ALL {
+            for b in ALL {
+                assert_eq!(
+                    layers_collide(a, b),
+                    layers_collide(b, a),
+                    "{a:?} vs {b:?} must agree both ways"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_four_rows_are_what_was_asked() {
+        // The 4x4 matrix from plans/collision-layers.md, cell by cell.
+        let expect = |a: CollisionLayer, b: CollisionLayer| match (a, b) {
+            (Scenery, Scenery) | (Player, Player) | (Enemy, Enemy) => false,
+            (Piece, Piece) | (Piece, Player) | (Piece, Enemy) => false,
+            (Player, Piece) | (Enemy, Piece) => false,
+            _ => true,
+        };
+        let four = [Scenery, Player, Enemy, Piece];
+        for a in four {
+            for b in four {
+                assert_eq!(
+                    layers_collide(a, b),
+                    expect(a, b),
+                    "{a:?} vs {b:?} is wrong"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_default_layer_is_inert() {
+        let d = CollisionLayer::default();
+        assert_eq!(d, None);
+        for x in ALL {
+            assert!(!layers_collide(d, x), "Default must collide with nothing");
+        }
+    }
+
+    #[test]
+    fn two_scenery_colliders_do_not_pair() {
+        assert!(!layers_collide(Scenery, Scenery));
+    }
+
+    #[test]
+    fn a_new_layer_collides_with_nothing_until_its_arm_is_written() {
+        // An empty mask is what a freshly added variant has before its arm is
+        // written; it must pair with nothing, including itself.
+        let empty = LayerMask(0);
+        for x in ALL {
+            assert_eq!(empty.0 & x.bit(), 0);
+            assert_eq!(LayerMask::from(x).0 & 0, 0);
+        }
+    }
+
+    #[test]
+    fn mask_operators_compose() {
+        let aim = LayerMask::from(Enemy) | Scenery.into();
+        assert_eq!(aim.0, Enemy.bit() | Scenery.bit());
+        assert_eq!((aim & LayerMask::from(Scenery)).0, Scenery.bit());
+        assert_eq!((!aim).0, !(Enemy.bit() | Scenery.bit()));
+    }
+}
 
 #[derive(Default, Resource, Clone)]
 pub struct VelloCollisionScene {
@@ -68,8 +255,7 @@ impl VelloCollisionWorld {
         for (e0, e1) in &self.collision_pairs_bvh {
             if let Ok((c, _t)) = q.get(*e0) {
                 if let Ok((c1, _t1)) = q.get(*e1) {
-                    if (c.is_soft_body() || c1.is_soft_body())
-                        && (c.collision_group == 0 || (c.collision_group != c1.collision_group))
+                    if (c.is_soft_body() || c1.is_soft_body()) && layers_collide(c.layer, c1.layer)
                     {
                         temp.push((*e0, *e1));
                     }
@@ -213,7 +399,9 @@ pub struct VelloCollider {
     pub(crate) soft_body_config: Option<SoftBodyInitConfig>,
     pub(crate) collision_config: Option<CollisionConstraintConfig>,
     pub(crate) soft_body_global_transform: Transform,
-    pub(crate) collision_group: u32, //item in the same collision group won't collide against each other
+    /// The collider's layer; see [`CollisionLayer`] and [`layers_collide`].
+    /// A pair collides only if the layer table admits it in both directions.
+    pub(crate) layer: CollisionLayer,
     pub collision_cooled_down: f32,
     pub is_selected: bool,
     pub initial_scale: Vec2,
@@ -242,7 +430,7 @@ impl VelloCollider {
         uvs: Option<Vec<f32>>,
         soft_body_init_config: Option<SoftBodyInitConfig>,
         collision_constraint_config: Option<CollisionConstraintConfig>,
-        collision_group: u32,
+        layer: CollisionLayer,
         transform: Transform,
         collision_cooled_down: f32,
     ) -> Self {
@@ -261,7 +449,7 @@ impl VelloCollider {
             is_selected: false,
             soft_body_config: soft_body_init_config,
             collision_config: collision_constraint_config,
-            collision_group,
+            layer,
             soft_body_global_transform: transform,
             collision_cooled_down,
             initial_scale: Vec2::new(scale_x, scale_y),
@@ -486,13 +674,12 @@ pub struct VelloRayTraceCommand {
     pub direction: Vec2,
     /// Maximum ray length; intersections beyond this are culled at broad phase.
     pub max_distance: f32,
-    /// Skip candidate colliders whose non-zero `collision_group` equals this —
-    /// the collider-vs-collider rule (same non-zero group never interacts,
-    /// group 0 is a wildcard) applied to rays. The joint-particle guards set
-    /// this to their character's group: guard-ray particles sit INSIDE their
-    /// own boot/leg colliders, so a nearest-hit-per-ray result would otherwise
-    /// always be self-geometry. `None` tests every candidate.
-    pub ignore_collision_group: Option<u32>,
+    /// Layers this ray may hit. A collider is a candidate iff its layer bit is
+    /// in this mask. A ray has no response to give back, so this is a single
+    /// `and` rather than the two-way layer table. `LayerMask(!0)` = every
+    /// layer, `LayerMask(0)` = hit nothing. The joint guard asks for
+    /// `Scenery`: guard particles live inside their own boot/leg colliders.
+    pub trace_layers: LayerMask,
     /// Logical ray purpose; lets multi-ray emitters attribute results.
     pub kind: RayTraceKind,
 }

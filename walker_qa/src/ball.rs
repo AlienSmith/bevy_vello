@@ -51,6 +51,7 @@
 //! `t` on the walker CSV's clock).
 
 use bevy::prelude::*;
+use bevy_vello::collision::CollisionLayer;
 use bevy_vello::{
     collision::{path_to_ccw_quad_path, VELLO_COLLISION_COOL_DOWN_TIME},
     integrations::{
@@ -154,14 +155,16 @@ impl Plugin for BallPlugin {
             let (x, y) = v.split_once(',')?;
             Some(Vec2::new(x.trim().parse().ok()?, y.trim().parse().ok()?))
         });
-        let collide_group = env_f32("BALL_GROUP").unwrap_or(1.0).max(0.0) as u32;
+        // The ball carries its THROWER's layer (BALL_LAYER=player|enemy|...).
+        // Pieces are always CollisionLayer::Piece: scenery only, never a character.
+        let collide_group = match std::env::var("BALL_LAYER").ok().as_deref() {
+            Some("enemy") => CollisionLayer::Enemy,
+            Some("player") | None => CollisionLayer::Player,
+            Some(_) => CollisionLayer::Player,
+        };
         app.insert_resource(Ball {
             radius: env_f32("BALL_RADIUS").unwrap_or(12.0).max(2.0),
             collide_group,
-            // Pieces are the same snow as the ball: default to its group unless
-            // asked otherwise, so the seam between the ball and its pieces never
-            // depends on two separate env values agreeing.
-            piece_group_override: env_f32("BALL_PIECE_GROUP").map(|v| v.max(0.0) as u32),
             hit_force: env_f32("BALL_HIT_FORCE").unwrap_or(1.0).max(0.0),
             right,
             // A game scene starts empty-handed: the first ball appears with the
@@ -227,15 +230,10 @@ pub(crate) enum Phase {
 #[derive(Resource, Default)]
 pub(crate) struct Ball {
     pub(crate) radius: f32,
-    /// Collision group of the thrown snowball. Default `1` (the character's own
-    /// group) so a held ball does not fight the hand; a scene that throws at a
-    /// *different* character sets this to that character's group (or anything
-    /// `!= 1`) so the ball can reach it.
-    pub(crate) collide_group: u32,
-    /// Explicit collision group of the fracture pieces (`BALL_PIECE_GROUP`).
-    /// `None` follows [`Self::ball_group`], so a caller that only sets the ball's
-    /// group cannot accidentally leave the pieces behind in another group.
-    pub(crate) piece_group_override: Option<u32>,
+    /// Collision layer of the thrown snowball: its thrower's layer. A held ball
+    /// shares its thrower's layer so it does not fight the hand, and a released
+    /// one shares it so it cannot hit the thrower but can hit everyone else.
+    pub(crate) collide_group: CollisionLayer,
     /// `velocity_scale` written into the struck side's [`CollisionOverride`] when
     /// the ball hits a character part. `1.0` = pure physics; larger scales the
     /// transferred momentum so a hit reads harder. This is the only response
@@ -281,12 +279,6 @@ pub(crate) struct Ball {
 
 impl Ball {
     /// The area this ball owes the snow layer: what the scoop took, else its own.
-    /// Collision group of the fracture pieces: the explicit
-    /// `BALL_PIECE_GROUP` if given, else the ball's own group.
-    pub(crate) fn piece_group(&self) -> u32 {
-        self.piece_group_override.unwrap_or(self.collide_group)
-    }
-
     /// The area this ball owes the snow layer: what the scoop took, else its own.
     pub(crate) fn deposit_area(&self) -> f32 {
         if self.snow_area > 0.0 {
@@ -503,9 +495,9 @@ fn spawn_ball(
                     uvs,
                     Some(cfg),
                     Some(CollisionConstraintConfig::default()),
-                    // Default 1 = the character's own group, so the ball does not
-                    // fight the hand. A scene throwing at another character sets
-                    // `BALL_GROUP` to that character's group.
+                    // The thrower's layer: `Player` by default, so the ball does not
+                    // collide with the player's own parts and cannot fight the hand.
+                    // A scene throwing at a player sets `BALL_LAYER=enemy`.
                     ball.collide_group,
                     place,
                     VELLO_COLLISION_COOL_DOWN_TIME,
@@ -534,7 +526,7 @@ fn spawn_ball(
                     collision_config: CollisionConstraintConfig::default(),
                     soft_body_init_transform: transform,
                     initial_velocity: Vec2::ZERO,
-                    // See the lumpy branch: `BALL_GROUP`, default 1.
+                    // See the lumpy branch: `BALL_LAYER`, default `player`.
                     collision_group: ball.collide_group,
                     collision_inverse_mass: cfg.total_inv_mass,
                 },

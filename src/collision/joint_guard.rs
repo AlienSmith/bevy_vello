@@ -180,11 +180,11 @@ fn curves_near(
     colliders: &Query<&VelloCollider>,
     p: Vec2,
     radius: f32,
-    ignore_group: Option<u32>,
+    trace_layers: crate::collision::LayerMask,
 ) -> Vec<Curve> {
     let mut out = Vec::new();
     for c in colliders.iter() {
-        if ignore_group.is_some_and(|g| c.collision_group == g) {
+        if trace_layers.0 & c.layer.bit() == 0 {
             continue;
         }
         let pos = c.soft_body_global_transform.translation;
@@ -249,12 +249,11 @@ pub fn emit_particle_guard_rays(
             entry.outside = None;
             continue;
         }
-        // Skip the character's own colliders on the ray (same-group rule):
-        // guard particles live INSIDE their boot/leg colliders.
-        let ignore_group = roots
-            .get(vp.root_entity)
-            .map(|r| (r.collision_group != 0).then_some(r.collision_group))
-            .unwrap_or(None);
+        // Guard particles live INSIDE their own boot/leg colliders, and only the
+        // ground is their reference: ask the ray for Scenery only, so the
+        // character's own layer is not a candidate.
+        let trace_layers =
+            crate::collision::LayerMask::from(crate::collision::CollisionLayer::Scenery);
         let emit_segment =
             |commands: &mut EventWriter<VelloRayTraceCommand>, origin: Vec2, kind: RayTraceKind| {
                 let delta = cur - origin;
@@ -267,7 +266,7 @@ pub fn emit_particle_guard_rays(
                     origin,
                     direction: delta / len,
                     max_distance: len + CCD_MARGIN,
-                    ignore_collision_group: ignore_group,
+                    trace_layers,
                     kind,
                 });
             };
@@ -280,7 +279,7 @@ pub fn emit_particle_guard_rays(
         let mut origin: Option<(Vec2, bool)> = None;
         for (seed, is_anchor) in [(anchor, true), (Some(prev), false)] {
             let Some(seed) = seed else { continue };
-            let curves = curves_near(&colliders, seed, 2.0 * reach, ignore_group);
+            let curves = curves_near(&colliders, seed, 2.0 * reach, trace_layers);
             match port_outside(&curves, seed, standoff, reach) {
                 Port::Outside => {
                     // An anchor is worth its ray; an outside `prev` only repeats
@@ -523,7 +522,6 @@ pub fn resolve_guard_hits(
                 );
             }
         }
-
     }
     guard_state.resolved = resolved;
     guard_state.crossed = crossed;
@@ -553,10 +551,8 @@ pub fn arm_particle_guards(
 
     // Per guarded particle: (outside-ray hit, motion-ray hit). BTreeMap keeps
     // the arm order deterministic across runs (Entity order).
-    let mut chosen: std::collections::BTreeMap<
-        Entity,
-        (Option<ResolvedHit>, Option<ResolvedHit>),
-    > = std::collections::BTreeMap::new();
+    let mut chosen: std::collections::BTreeMap<Entity, (Option<ResolvedHit>, Option<ResolvedHit>)> =
+        std::collections::BTreeMap::new();
     let mut crossed = std::mem::take(&mut guard_state.crossed);
     for hit in std::mem::take(&mut guard_state.resolved) {
         let slot = chosen.entry(hit.src).or_insert((None, None));
@@ -803,7 +799,7 @@ mod tests {
             None,
             None,
             None,
-            0,
+            crate::collision::CollisionLayer::Scenery,
             Transform::IDENTITY,
             0.0,
         )
@@ -867,7 +863,7 @@ mod tests {
             None,
             None,
             None,
-            0,
+            crate::collision::CollisionLayer::Scenery,
             Transform::from_xyz(0.0, -320.0, 0.0),
             0.0,
         );
@@ -947,6 +943,10 @@ mod tests {
         assert_eq!(reg.block_of(b), Some(3));
         reg.remove(3);
         assert_eq!(reg.block_of(b), None);
-        assert_eq!(reg.entity_of(4), Some(Entity::from_raw(11)), "others untouched");
+        assert_eq!(
+            reg.entity_of(4),
+            Some(Entity::from_raw(11)),
+            "others untouched"
+        );
     }
 }

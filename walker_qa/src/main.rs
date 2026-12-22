@@ -814,7 +814,7 @@ fn spawn_character(mut commands: Commands, assets: Res<CharacterAssetPaths>) {
         CharacterRoot {
             svg_asset_id: assets.svg_id().to_owned(),
             blueprint_asset_id: assets.json_id().to_owned(),
-            collision_group: 1,
+            collision_group: bevy_vello::collision::CollisionLayer::Player,
         },
         WalkerIntent::default(),
     ));

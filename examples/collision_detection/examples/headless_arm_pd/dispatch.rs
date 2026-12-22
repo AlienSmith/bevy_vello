@@ -9,6 +9,7 @@ use bevy::app::AppExit;
 use bevy::ecs::event::EventWriter;
 use bevy::prelude::{error, info, Commands, Entity, Query, Res, ResMut, Vec2, Vec3};
 
+use bevy_vello::collision::CollisionLayer;
 use bevy_vello::integrations::physics::{VelloCharacterPhysicsRoot, VelloParticle};
 use bevy_vello::prelude::VelloSceneBundle;
 
@@ -164,7 +165,7 @@ pub fn drive_script(
                 CharacterRoot {
                     svg_asset_id: SVG_ASSET.to_owned(),
                     blueprint_asset_id: BP_ASSET.to_owned(),
-                    collision_group: 1,
+                    collision_group: CollisionLayer::Player,
                 },
                 CharacterController::default(),
             ));

@@ -38,7 +38,9 @@ use bevy::{
     window::{PresentMode, PrimaryWindow},
 };
 use bevy_vello::{
-    collision::{path_to_ccw_quad_path, VelloCollisionWorld, VELLO_COLLISION_COOL_DOWN_TIME},
+    collision::{
+        path_to_ccw_quad_path, CollisionLayer, VelloCollisionWorld, VELLO_COLLISION_COOL_DOWN_TIME,
+    },
     integrations::physics::VelloConstraintWorld,
     prelude::*,
     vello::{
@@ -827,7 +829,7 @@ fn setup_scene(mut commands: Commands, n: Res<NChars>) {
             None,
             None,
             None,
-            0,
+            CollisionLayer::Scenery,
             transform,
             VELLO_COLLISION_COOL_DOWN_TIME,
         ),
@@ -867,7 +869,7 @@ fn spawn_characters(
             CharacterRoot {
                 svg_asset_id: assets.svg_id().to_owned(),
                 blueprint_asset_id: assets.json_id().to_owned(),
-                collision_group: 1,
+                collision_group: CollisionLayer::Player,
             },
         ));
     }

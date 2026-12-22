@@ -64,7 +64,10 @@ impl VelloConstraintWorld {
     /// soft body keyed by its collider root, in ring order: curve `i` is particles `2i`,
     /// `2i + 1` (its control point) and `2i + 2`, wrapping. Read-only, for game-side logic
     /// that needs the live deformed outline (splitting a body on impact).
-    pub fn fine_info(&self, root: Entity) -> Option<Vec<vello_physics::soft_body::FineParticleInfo>> {
+    pub fn fine_info(
+        &self,
+        root: Entity,
+    ) -> Option<Vec<vello_physics::soft_body::FineParticleInfo>> {
         self.data.get_all_fine_info(root)
     }
 
@@ -85,7 +88,11 @@ impl VelloConstraintWorld {
     }
 
     /// Read an upright couple's current config (compliance + lean), if it exists.
-    pub fn upright_config(&self, character: Entity, joint: Entity) -> Option<UprightConstraintConfig> {
+    pub fn upright_config(
+        &self,
+        character: Entity,
+        joint: Entity,
+    ) -> Option<UprightConstraintConfig> {
         self.data
             .get_group_ref(character)
             .ok()
@@ -294,7 +301,10 @@ impl VelloJoint {
                 ConnectionConstraint::Angular(AngularConstraintConfig::default())
             }
             ConnectionConstraintInitConfig::Upright(_, _, c) => {
-                ConnectionConstraint::Upright(UprightConstraintConfig { compliance: c, lean: 0.0 })
+                ConnectionConstraint::Upright(UprightConstraintConfig {
+                    compliance: c,
+                    lean: 0.0,
+                })
             }
         };
         Self {
@@ -400,18 +410,16 @@ pub struct VelloCharacterPhysicsRoot {
     pub frame_entities: [Entity; SPINE_FRAME_PARTICLES_COUNT],
     pub frame_coordinates: BalancedCoreFrame,
     pub initial_frame_coordinates: Option<BalancedCoreFrame>, //this is used to indicate that the physics world is in sync with game world.
-    /// The character's collision group, mirroring `CharacterRoot.collision_group`
-    /// and every `VelloCollider.collision_group` on the character's parts. Used
-    /// by the joint-particle guard rays to skip the character's own colliders
-    /// (same non-zero group never interacts — the collider-vs-collider rule).
-    pub collision_group: u32,
+    /// The character's collision layer, mirroring `CharacterRoot.collision_group`
+    /// and every `VelloCollider.layer` on the character's parts.
+    pub collision_group: crate::collision::CollisionLayer,
 }
 
 impl VelloCharacterPhysicsRoot {
     pub fn new(
         config: FrameInitConfig,
         frame_entities: [Entity; SPINE_FRAME_PARTICLES_COUNT],
-        collision_group: u32,
+        collision_group: crate::collision::CollisionLayer,
     ) -> Self {
         Self {
             shape_matching_frame_config: config,

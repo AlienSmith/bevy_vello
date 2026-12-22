@@ -70,7 +70,7 @@ pub fn assemble_collider(
         uvs,
         Some(config.softbody_config),
         Some(config.collision_config),
-        1,
+        config.collision_group,
         config.soft_body_init_transform,
         VELLO_COLLISION_COOL_DOWN_TIME,
     ),));

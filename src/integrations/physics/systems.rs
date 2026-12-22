@@ -3,9 +3,10 @@ use std::cmp::max;
 use crate::{
     affine_to_mat4,
     collision::{
-        alert_bump_failed, ColliderDebugHidden, CollisionEventBatch, CollisionEventEntry,
-        CollisionOverride, GpuCollisionRunner, RemovedColliders, VelloCollisionBroadPhase,
-        VelloCollisionEvent, VelloCollisionWorld, VELLO_COLLISION_WORLD_RATIO,
+        alert_bump_failed, layers_collide, ColliderDebugHidden, CollisionEventBatch,
+        CollisionEventEntry, CollisionOverride, GpuCollisionRunner, RemovedColliders,
+        VelloCollisionBroadPhase, VelloCollisionEvent, VelloCollisionWorld,
+        VELLO_COLLISION_WORLD_RATIO,
     },
     integrations::physics::{
         CharacterAngularConstraintEvent, CharacterDistanceConstraintEvent,
@@ -302,9 +303,7 @@ pub fn run_gpu_collision(
         let mut temp = vec![];
         for (e0, e1) in &collision_world.collision_pairs_bvh {
             if let (Ok((c, _)), Ok((c1, _))) = (query.get(*e0), query.get(*e1)) {
-                if (c.is_soft_body() || c1.is_soft_body())
-                    && (c.collision_group == 0 || (c.collision_group != c1.collision_group))
-                {
+                if (c.is_soft_body() || c1.is_soft_body()) && layers_collide(c.layer, c1.layer) {
                     temp.push((*e0, *e1));
                 }
             }

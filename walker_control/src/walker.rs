@@ -250,11 +250,10 @@ pub fn probe_stage(
         let reach = (w.config.lower.thigh_len + w.config.lower.calf_len).max(1.0);
         let rise = crate::terrain_grid::PROBE_RISE_ABOVE_HIP;
         let drop = reach * crate::terrain_grid::PROBE_DROP_FRAC;
-        let ignore = roots
-            .get(entity)
-            .ok()
-            .map(|r| r.collision_group)
-            .filter(|g| *g != 0);
+        // The ground probe wants the terrain only: ask for the Scenery layer, so
+        // the character's own parts (and any other body) are not candidates.
+        let trace_layers =
+            bevy_vello::collision::LayerMask::from(bevy_vello::collision::CollisionLayer::Scenery);
         // Bevy world space is y-up; the grid is Vello y-down. Same flip as the
         // joint guard's rays (`origin: -y`, `direction: -y`).
         for x in w.observer.terrain.probes(hip.x) {
@@ -263,7 +262,7 @@ pub fn probe_stage(
                 origin: Vec2::new(x, -(hip.y - rise)),
                 direction: Vec2::new(0.0, -1.0),
                 max_distance: rise + drop,
-                ignore_collision_group: ignore,
+                trace_layers,
                 kind: RayTraceKind::Generic,
             });
         }

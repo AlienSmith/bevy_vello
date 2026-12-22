@@ -147,7 +147,7 @@ fn spawn_blob(commands: &mut Commands, blob: &TerrainBlob, bottom_y: f32, top_st
             None,
             None,
             None,
-            0,
+            bevy_vello::collision::CollisionLayer::Scenery,
             transform,
             VELLO_COLLISION_COOL_DOWN_TIME,
         ),

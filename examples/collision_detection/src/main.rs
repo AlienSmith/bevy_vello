@@ -27,8 +27,8 @@ use bevy::asset::AssetMetaCheck;
 use bevy_behave::prelude::*;
 use bevy_vello::{
     collision::{
-        generate_uvs, path_to_ccw_quad_path, CollisionConstraintConfig, CollisionSystems,
-        SoftBodyInitConfig, VelloCollisionEvent, VelloCollisionTrigger,
+        generate_uvs, path_to_ccw_quad_path, CollisionConstraintConfig, CollisionLayer,
+        CollisionSystems, SoftBodyInitConfig, VelloCollisionEvent, VelloCollisionTrigger,
         VELLO_COLLISION_COOL_DOWN_TIME,
     },
     integrations::{
@@ -71,8 +71,8 @@ use crate::{
     },
 };
 
-const PLAYER_COLLISION_GROUP: u32 = 1;
-const ENEMY_COLLISION_GROUP: u32 = 2;
+const PLAYER_COLLISION_GROUP: CollisionLayer = CollisionLayer::Player;
+const ENEMY_COLLISION_GROUP: CollisionLayer = CollisionLayer::Enemy;
 
 #[derive(Component)]
 pub struct Player;
@@ -371,7 +371,7 @@ fn spawn_collider(
             true,
             Some(soft_body_config),
             Some(collision_config),
-            11,
+            PLAYER_COLLISION_GROUP,
         );
         entitys.push(temp);
     }
@@ -792,7 +792,7 @@ fn make_collision_shape(
     is_soft_body: bool,
     soft_body_init_config: Option<SoftBodyInitConfig>,
     collision_config: Option<CollisionConstraintConfig>,
-    collision_group: u32,
+    collision_group: CollisionLayer,
 ) -> Entity {
     let mut scene: VelloScene = VelloScene::default();
     let (s, rect) = f();
@@ -865,7 +865,7 @@ fn make_static_collision_shape(
         false,
         None,
         None,
-        0,
+        CollisionLayer::Scenery,
     );
 }
 

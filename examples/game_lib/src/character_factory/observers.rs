@@ -559,7 +559,7 @@ fn spawn_collider(
                 None,
                 Some(soft_body_config),
                 Some(collision_config),
-                1,
+                bevy_vello::collision::CollisionLayer::Player,
                 *transform,
                 VELLO_COLLISION_COOL_DOWN_TIME,
             ),
@@ -1036,7 +1036,7 @@ fn make_collision_shape(
     is_soft_body: bool,
     soft_body_init_config: Option<SoftBodyInitConfig>,
     collision_config: Option<CollisionConstraintConfig>,
-    collision_group: u32,
+    collision_group: bevy_vello::collision::CollisionLayer,
     image: Option<&peniko::Image>,
 ) -> Entity {
     let mut scene: VelloScene = VelloScene::default();

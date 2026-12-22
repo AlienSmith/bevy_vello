@@ -12,7 +12,7 @@ use bevy::prelude::{
 use wgpu;
 
 use bevy_vello::collision::{
-    path_to_ccw_quad_path, CollisionEventBatch, GpuCollisionRunner, VelloCollider,
+    path_to_ccw_quad_path, CollisionEventBatch, CollisionLayer, GpuCollisionRunner, VelloCollider,
     VelloCollisionBroadPhase, VELLO_COLLISION_COOL_DOWN_TIME,
 };
 use bevy_vello::integrations::physics::CharacterFrameForceEvent;
@@ -127,7 +127,7 @@ pub fn spawn_collision_floor(
             None,
             None,
             None,
-            0,
+            CollisionLayer::Scenery,
             transform,
             VELLO_COLLISION_COOL_DOWN_TIME,
         ),
