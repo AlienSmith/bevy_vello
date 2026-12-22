@@ -120,19 +120,23 @@ pub const GRID_HOLD_TICKS: u8 = 45;
 /// a normal tread middle does not see the next riser two steps away.
 pub const PLANT_WINDOW: usize = 2;
 
-/// How far **above the hip** the probe ray starts, px. Kept small — the ray is
-/// cast from *about hip height* — because the gait stands on ground that is
-/// always *below* the hip, so the trace only ever has to look down. A small
-/// margin keeps the cast above the floor even when the hip has dipped to (or
-/// just through) the surface it stands on (deep crouch, solver penetration), and
-/// keeps the ray from grazing the hip's own neighbourhood at `t≈0`. Obstacles
-/// taller than the hip (walls, overhangs) are out of V1 scope — a heightfield
-/// cannot represent them anyway (`plans/terrain-walk-foot-plan.md` §7.4).
-pub const PROBE_RISE_ABOVE_HIP: f32 = 12.0;
+/// How far **above the hip** the probe ray starts, px.
+///
+/// Raised from `12` to `120` for the terrain-grid miss investigation: on a
+/// staircase the walker can be airborne/climbing with its hip ~100+ px above
+/// the tread ahead, and a ray that starts only a few px above the hip (or, when
+/// the hip is low, starts *inside* a snow support block) either starts inside
+/// the collider or runs out of reach before reaching the deeper tread. Starting
+/// well above the hip gives the trace a clean entry from above any local
+/// geometry.
+pub const PROBE_RISE_ABOVE_HIP: f32 = 120.0;
 
-/// Probe span below the hip, as a fraction of the leg reach. Covers a step down
-/// of up to one leg length — the deepest the foot can be expected to reach.
-pub const PROBE_DROP_FRAC: f32 = 1.0;
+/// Probe span below the hip, as a fraction of the leg reach. Extended from `1.0`
+/// to `3.0` so a probe cast while the hip is high above deeper terrain still
+/// reaches the surface; at `reach = 110 px` the total ray is `120 + 330 = 450`
+/// px, comfortably covering the measured ~200 px hip-to-tread gaps on
+/// `slope_stairs`.
+pub const PROBE_DROP_FRAC: f32 = 3.0;
 
 // ---------------------------------------------------------------------------
 // One trace
