@@ -107,7 +107,10 @@ impl Step for MocapCtrl {
     ) -> ControlOut {
         let ph = self.timeline.advance(&self.clip, cfg, dt);
         let f = self.clip.sample(ph.t.min(ph.dur)).unwrap_or(self.f0);
-        let rig = Rig { leg_len: self.reach, arm_len: cfg.mocap_arm_len };
+        let rig = Rig {
+            leg_len: self.reach,
+            arm_len: cfg.mocap_arm_len,
+        };
         let c = Ctx {
             fiction,
             cfg,
@@ -125,8 +128,14 @@ impl Step for MocapCtrl {
         ControlOut {
             pose: Pose {
                 hip: lo.hip,
-                left_foot: FootPose { pos: lo.feet[0], stance: lo.stance[0] },
-                right_foot: FootPose { pos: lo.feet[1], stance: lo.stance[1] },
+                left_foot: FootPose {
+                    pos: lo.feet[0],
+                    stance: lo.stance[0],
+                },
+                right_foot: FootPose {
+                    pos: lo.feet[1],
+                    stance: lo.stance[1],
+                },
                 facing,
                 upper_angle: up.upper_angle,
                 stance_split: false,
@@ -134,8 +143,11 @@ impl Step for MocapCtrl {
                 right_hand: up.right_hand,
                 torso: Some(up.torso),
             },
-            hip_vel: lo.hold_v,
-            impulse: cfg.mocap_hold.then_some(Impulse::PlanVel(lo.hold_v)),
+            hip_vel: lo.root_v,
+            // Drive the reconstructed root through the upright pair (hip P3 +
+            // waist P2): the same velocity target on both translates them
+            // together, so the upright couple sees no relative error.
+            impulse: cfg.mocap_hold.then_some(Impulse::TorsoVel(lo.root_v)),
             plan: lo.feet,
             mode: LocoMode::Mocap,
             debug: None,

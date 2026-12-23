@@ -106,11 +106,19 @@ pub const GRID_CELLS: usize = GRID_BEHIND + 1 + GRID_AHEAD;
 /// by two columns: **26**.
 pub const GRID_TRACES: usize = GRID_CELLS + 1;
 
-/// Ticks a sample stays usable (90 Hz: 45 ≈ 0.5 s). Older traces fall back to
-/// [`CellState::Unknown`], i.e. they become **missing** again and the sampler
-/// re-traces them. This retirement is the only refresh mechanism: a trace is
-/// cast when a column is missing, never on a timer.
+/// Ticks a sample stays fresh (90 Hz: 45 ≈ 0.5 s). Once a trace is older than
+/// this it becomes **stale**: the last value is still served (a stale height is
+/// far better than a hole for a plant decision), and [`TerrainGrid::probes`]
+/// offers the column for a re-trace. This refresh is the only mechanism: a trace
+/// is cast when a column is missing or stale, never on a timer.
 pub const GRID_HOLD_TICKS: u8 = 45;
+
+/// Most **stale** (already-sampled) columns one [`TerrainGrid::probes`] call
+/// offers for refresh. Freshly-exposed never-sampled columns are still offered
+/// all at once so a fast hip can refill the front in one tick; stale ones are
+/// spread over ticks so a big expiry burst cannot overrun the raytrace tile
+/// budget. The stale values stay usable while they wait.
+pub const MAX_STALE_PROBES: usize = 6;
 
 /// Columns on each side compared by [`TerrainGrid::plant_class`] — the window
 /// that decides whether a column protrudes, is blocked, or is neutral.
@@ -145,7 +153,8 @@ pub const PROBE_DROP_FRAC: f32 = 3.0;
 /// What the last trace through a column found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CellState {
-    /// Never sampled, or the sample aged out ([`GRID_HOLD_TICKS`]).
+    /// Never sampled. (An aged sample keeps its last state and is re-traced
+    /// while stale — see [`GRID_HOLD_TICKS`].)
     #[default]
     Unknown,
     /// A surface was hit; [`TerrainCell::y`] is its height.
@@ -202,10 +211,11 @@ impl TerrainCell {
     }
 
     /// True when this column needs a trace: it has never been sampled, or its
-    /// sample aged out ([`GRID_HOLD_TICKS`]). A fresh sample never re-probes.
+    /// sample aged past [`GRID_HOLD_TICKS`] (stale). A fresh sample never
+    /// re-probes; a stale one keeps serving its last value until refreshed.
     #[inline]
     pub fn wants_probe(self) -> bool {
-        self.state == CellState::Unknown
+        self.state == CellState::Unknown || self.age >= GRID_HOLD_TICKS
     }
 }
 
@@ -631,6 +641,11 @@ impl TerrainGrid {
     /// The slide is a world-preserving memmove: a column that stays inside the
     /// window keeps its sample (and its world x, because the index is unchanged).
     /// A jump larger than the whole window (a teleport) clears everything.
+    ///
+    /// Aging never erases a measured value: an aged trace is merely flagged for
+    /// refresh (`age >= GRID_HOLD_TICKS`), so one tick's probe latency never
+    /// leaves the grid empty. Only a slide that pushes a column out of the
+    /// window (or a teleport) forgets it.
     pub fn maintain(&mut self, hip_x: f32) {
         // A non-finite hip (a solver blow-up) must not poison the window: the
         // anchor cast of NaN is UB-adjacent and the subtraction below can
@@ -667,23 +682,20 @@ impl TerrainGrid {
                 continue;
             }
             t.age = t.age.saturating_add(1);
-            if t.age >= GRID_HOLD_TICKS {
-                *t = TerrainCell::default();
-            }
         }
     }
 
     /// Every column that needs a trace this tick, most urgent first, or an empty
     /// iterator when **nothing is missing**.
     ///
-    /// A trace is cast only for a column whose sample is absent or retired
-    /// ([`TerrainCell::wants_probe`]). The order is the nearest column first,
-    /// with a column ahead of the hip beating one behind it at equal distance
-    /// (the ahead half is what the next plant is chosen from).
+    /// A trace is cast only for a column whose sample is absent or stale
+    /// ([`TerrainCell::wants_probe`]). Within each kind the order is the nearest
+    /// column first, with a column ahead of the hip beating one behind it at
+    /// equal distance (the ahead half is what the next plant is chosen from).
     ///
-    /// Returning **every** missing column — not just the nearest — is what keeps
-    /// the window correct when the hip crosses several cells in one tick. Fast
-    /// travel, a boost push, or a teleport make [`Self::maintain`] slide the
+    /// Returning **every** never-sampled column — not just the nearest — is what
+    /// keeps the window correct when the hip crosses several cells in one tick.
+    /// Fast travel, a boost push, or a teleport make [`Self::maintain`] slide the
     /// window by `n` cells and blank `n` columns; a one-ray-per-tick sampler that
     /// only ever offered the nearest would be outrun whenever the hip moves
     /// faster than one column per tick, leaving the ahead columns (the ones the
@@ -691,26 +703,39 @@ impl TerrainGrid {
     /// casts one ray per item here, refilling the whole exposed front in a single
     /// tick.
     ///
-    /// So the sampler is still demand-driven: silence while every sample is
-    /// fresh, a burst of up to [`GRID_TRACES`] when the window is first exposed
-    /// (or after a jump), and a few more as the oldest samples retire at
-    /// [`GRID_HOLD_TICKS`].
+    /// Stale (already-sampled) columns keep serving their last value, so their
+    /// refresh is capped to [`MAX_STALE_PROBES`] per call and spread over ticks
+    /// instead of bursting the whole window at once.
     pub fn probes(&self, hip_x: f32) -> impl Iterator<Item = f32> + '_ {
-        let mut wants: Vec<(u8, f32, f32)> = Vec::new(); // (behind-rank, dist, x)
+        // (behind-rank, dist, x) for each kind; never-sampled columns are urgent
+        // (all offered), stale ones are capped so a mass expiry is spread over
+        // ticks rather than issued as one burst.
+        let mut unknown: Vec<(u8, f32, f32)> = Vec::new();
+        let mut stale: Vec<(u8, f32, f32)> = Vec::new();
         for i in 0..GRID_TRACES {
-            if !self.traces[i].wants_probe() {
+            let t = self.traces[i];
+            if !t.wants_probe() {
                 continue;
             }
             let x = Self::column_x(self.trace_index(i));
             let behind = if x + 1e-3 < hip_x { 1u8 } else { 0u8 };
             let dist = (x - hip_x).abs();
-            wants.push((behind, dist, x));
+            if t.state == CellState::Unknown {
+                unknown.push((behind, dist, x));
+            } else {
+                stale.push((behind, dist, x));
+            }
         }
-        wants.sort_by(|a, b| {
+        let order = |a: &(u8, f32, f32), b: &(u8, f32, f32)| {
             a.0.cmp(&b.0)
                 .then(a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-        });
-        wants.into_iter().map(|(_, _, x)| x)
+        };
+        unknown.sort_by(order);
+        stale.sort_by(order);
+        unknown
+            .into_iter()
+            .chain(stale.into_iter().take(MAX_STALE_PROBES))
+            .map(|(_, _, x)| x)
     }
 
     /// The single most urgent column to trace this tick, or `None` when nothing
@@ -823,7 +848,7 @@ mod tests {
     }
 
     #[test]
-    fn ageing_retires_a_sample_only_after_the_hold() {
+    fn ageing_flags_a_sample_stale_but_keeps_its_value() {
         let mut g = TerrainGrid::new(0.0);
         fill_flat(&mut g, 312.0);
         for _ in 0..GRID_HOLD_TICKS - 1 {
@@ -834,10 +859,39 @@ mod tests {
             !g.trace(0).unwrap().wants_probe(),
             "a fresh sample is not re-probed"
         );
-        // The hold expires: the column is *missing* again, not refreshed on a timer.
+        // The hold expires: the column wants a refresh, but the last value stays
+        // readable until the re-trace lands (no one-tick hole in the ground).
         g.maintain(0.0);
-        assert_eq!(g.trace(0).unwrap().state, CellState::Unknown);
+        assert_eq!(g.trace(0).unwrap().surface(), Some(312.0));
         assert!(g.trace(0).unwrap().wants_probe());
+        // A fresh trace replaces it and clears the refresh request.
+        assert!(g.sample(TerrainGrid::column_x(0), Some(300.0)));
+        assert_eq!(g.trace(0).unwrap().surface(), Some(300.0));
+        assert!(!g.trace(0).unwrap().wants_probe());
+    }
+
+    #[test]
+    fn stale_refreshes_are_offered_in_bounded_batches() {
+        let mut g = TerrainGrid::new(0.0);
+        fill_flat(&mut g, 312.0);
+        for _ in 0..GRID_HOLD_TICKS {
+            g.maintain(0.0);
+        }
+        let first: Vec<f32> = g.probes(0.0).collect();
+        assert_eq!(
+            first.len(),
+            MAX_STALE_PROBES,
+            "a mass expiry is spread over ticks"
+        );
+        for &x in &first {
+            assert!(g.sample(x, Some(312.0)));
+        }
+        let second: Vec<f32> = g.probes(0.0).collect();
+        assert_eq!(second.len(), MAX_STALE_PROBES);
+        assert!(
+            second.iter().all(|x| !first.contains(x)),
+            "the next batch refreshes different columns: {second:?} vs {first:?}"
+        );
     }
 
     #[test]
@@ -863,13 +917,13 @@ mod tests {
         assert!(g.is_complete());
         // Fresh columns are not re-probed.
         assert_eq!(g.next_probe(0.0), None);
-        // Nothing is missing, so nothing is traced until the samples retire.
+        // Nothing is missing, so nothing is traced until the samples go stale.
         for _ in 0..GRID_HOLD_TICKS {
             g.maintain(0.0);
         }
         assert!(
             g.next_probe(0.0).is_some(),
-            "retired samples make columns missing again (demand-driven refresh)"
+            "stale samples are offered for refresh (demand-driven)"
         );
     }
 

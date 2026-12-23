@@ -47,6 +47,13 @@ pub enum Impulse {
     /// when `v_plan.y != 0` (so a flat gait's vertical stays with gravity and
     /// contacts). The pose-score walk's channel.
     PlanVel(Vec2),
+    /// **Torso velocity** (px/s): match this velocity on the hip (`P3`) and
+    /// waist (`P2`) pair (shared spine particles deduped). Both the upright
+    /// couple's base and top receive the same target, so the pair translates
+    /// without exciting the upright constraint. Used by the mocap root drive:
+    /// the clip is in-place, so its stance-foot sweep is reconstructed into a
+    /// world root velocity. x is always matched; y only when nonzero.
+    TorsoVel(Vec2),
     /// **Torso acceleration** (px/s²): applied as a per-tick impulse to every
     /// body particle, `J = α·dt/inv_mass` — a pure translation so the upright
     /// couple sees no error. The velocity-servo / launch channel (`SimpleJumpCtrl`).
@@ -69,6 +76,12 @@ impl Impulse {
     #[inline]
     pub fn plan_vel(v: Vec2) -> Option<Self> {
         (v.length_squared() > 0.0).then_some(Self::PlanVel(v))
+    }
+
+    /// `Some(TorsoVel(v))` when `v` is nonzero, else `None`.
+    #[inline]
+    pub fn torso_vel(v: Vec2) -> Option<Self> {
+        (v.length_squared() > 0.0).then_some(Self::TorsoVel(v))
     }
 
     /// `Some(Launch(dv))` when `dv` is nonzero, else `None`.

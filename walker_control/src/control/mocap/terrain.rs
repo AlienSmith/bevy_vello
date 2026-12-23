@@ -8,13 +8,16 @@
 
 use glam::Vec2;
 
-use crate::terrain_grid::TerrainGrid;
+use crate::terrain_grid::{TerrainGrid, GRID_SPACING};
 
 /// Penalty on a cell whose two bounding traces disagree (a riser face).
 const SLOPE_WEIGHT: f32 = 4.0;
 /// Penalty per squared pixel a candidate chord exceeds the leg's safe reach.
 /// Strong enough that a modest reach overshoot loses to a farther but legal cell.
 const REACH_WEIGHT: f32 = 20.0;
+/// Slack on the reachability gate: one grid cell, covering the cell-centre
+/// quantization and the few px between the desired foot y and the cell surface.
+const REACH_SLACK: f32 = GRID_SPACING;
 
 /// Pick the terrain support point whose hip→foot distance/direction is closest
 /// to the mocap-implied `desired` foot, preferring flat cells and reachable
@@ -42,6 +45,12 @@ pub(super) fn choose_stance_support(
         };
         let p = Vec2::new(cell.x_mid(), y);
         let cand = p - hip;
+        // A support the leg cannot reach is not a candidate at all. Without this
+        // a sparse/partially-measured grid can return a cell far outside reach
+        // as the "closest" one (measured: a 66 px pin jump on landing).
+        if cand.length() > max_chord + REACH_SLACK {
+            continue;
+        }
         // One term covers both distance and direction: the vector difference.
         let mut score = (cand - want).length_squared();
         let slope = cell.slope().unwrap_or(0.0);
@@ -60,7 +69,7 @@ pub(super) fn choose_stance_support(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::terrain_grid::GRID_TRACES;
+    use crate::terrain_grid::{GRID_SPACING, GRID_TRACES};
 
     fn flat_grid(y: f32) -> TerrainGrid {
         let mut g = TerrainGrid::new(0.0);
@@ -120,5 +129,23 @@ mod tests {
     fn an_unknown_grid_returns_none() {
         let g = TerrainGrid::new(0.0);
         assert!(choose_stance_support(&g, Vec2::ZERO, Vec2::new(20.0, 10.0), 110.0, 2.0).is_none());
+    }
+
+    #[test]
+    fn an_unreachable_support_is_rejected_instead_of_planted() {
+        // Only one measured cell, far outside the leg's reach from the hip. A
+        // sparse grid (e.g. mid-refresh) must yield None, not a far-away plant.
+        let mut g = TerrainGrid::new(0.0);
+        let k = (150.0 / GRID_SPACING) as i32;
+        assert!(g.sample(k as f32 * GRID_SPACING, Some(-30.0)));
+        assert!(g.sample((k + 1) as f32 * GRID_SPACING, Some(-30.0)));
+        let p = choose_stance_support(
+            &g,
+            Vec2::new(0.0, -100.0),
+            Vec2::new(30.0, -30.0),
+            110.0,
+            2.0,
+        );
+        assert!(p.is_none(), "a cell beyond reach must not win: {p:?}");
     }
 }

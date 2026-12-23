@@ -56,10 +56,12 @@ fn guard_restitution() -> f32 {
     *RS.get_or_init(|| env_f32("GUARD_RESTITUTION", 0.0))
 }
 
-/// Stance load passed to the engine guard (`GUARD_PRESSURE`).
+/// Load passed to the engine guard (`GUARD_PRESSURE`). Default 0.0: the engine's
+/// `weld` branch requires `pressure > 0`, so contact is purely the CCD hit
+/// response (normal push + friction from that push), not a fictional stance pin.
 fn guard_pressure() -> f32 {
     static P: OnceLock<f32> = OnceLock::new();
-    *P.get_or_init(|| env_f32("GUARD_PRESSURE", 3.0))
+    *P.get_or_init(|| env_f32("GUARD_PRESSURE", 0.0))
 }
 
 /// Guard contact-plane margin, px (`GUARD_MARGIN`).
@@ -74,10 +76,12 @@ fn guard_standoff() -> f32 {
     *S.get_or_init(|| env_f32("GUARD_STANDOFF", DEFAULT_STANDOFF))
 }
 
-/// How far above the plane the engine guard still bites, px (`GUARD_PIN_BAND`).
+/// How far above the plane a submitted contact is still accepted, px
+/// (`GUARD_PIN_BAND`). Default 0.0: contact only near the surface (with the
+/// [`CCD_MARGIN`] slack), no mid-air pin band.
 fn guard_pin_band() -> f32 {
     static B: OnceLock<f32> = OnceLock::new();
-    *B.get_or_init(|| env_f32("GUARD_PIN_BAND", 8.0))
+    *B.get_or_init(|| env_f32("GUARD_PIN_BAND", 0.0))
 }
 
 /// Consume the last CCD detection hits and submit the joint contact constraints

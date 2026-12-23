@@ -340,7 +340,8 @@ pub fn control_stage(w: &mut Walker) {
         mode
     };
 
-    if mode != w.controller.mode() {
+    let prev_mode = w.controller.mode();
+    if mode != prev_mode {
         // A handoff INTO standing starts from the leg pose the previous mode was
         // already commanding and eases it into the rest stance. The walk hands
         // off a squat with the feet close together while the rest stance is long
@@ -386,7 +387,14 @@ pub fn control_stage(w: &mut Walker) {
                 None => Controller::for_mode(mode, &w.config.lower, w.config.learned.clone()),
             }
         } else if let Some(entry) = settle_from {
-            Controller::Standing(StandingCtrl::settling_from(entry))
+            // A mocap clip can end in a lunge: hold the clip's exit stance
+            // instead of easing to the hardcoded right-ahead rest (the standing
+            // handoff hop). Walk → stand keeps the existing settle-to-rest.
+            if prev_mode == LocoMode::Mocap {
+                Controller::Standing(StandingCtrl::holding_from(entry))
+            } else {
+                Controller::Standing(StandingCtrl::settling_from(entry))
+            }
         } else {
             Controller::for_mode(mode, &w.config.lower, w.config.learned.clone())
         };
@@ -584,6 +592,15 @@ pub fn actuate_stage(
                     }
                     dv
                 }
+                // Torso velocity: same velocity-match on the upright pair
+                // (hip + waist), same x/y rule as PlanVel.
+                Impulse::TorsoVel(v) => {
+                    let mut dv = Vec2::new(v.x - p.particle.velocity.x, 0.0);
+                    if v.y != 0.0 {
+                        dv.y = v.y - p.particle.velocity.y;
+                    }
+                    dv
+                }
                 // Torso acceleration: one tick of Δv = α·dt.
                 Impulse::TorsoAccel(a) => a * dt,
                 // One-shot launch speed (vertical).
@@ -606,6 +623,17 @@ pub fn actuate_stage(
                 for leg in [left, right] {
                     for part in leg.parts.iter().take(3) {
                         push(*part, world);
+                    }
+                }
+            }
+            // Torso velocity drives the upright pair only: waist P2 + hip P3,
+            // deduped (both legs share them). Giving base and top the same
+            // target translates them together, so the upright couple sees no
+            // relative error. Feet/legs follow through the normal constraints.
+            Impulse::TorsoVel(_) => {
+                for leg in [left, right] {
+                    for part in [leg.parts[0], leg.parts[1]] {
+                        push(part, world);
                     }
                 }
             }

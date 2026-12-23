@@ -1,4 +1,4 @@
-//! The **lower body** of the mocap controller: the hip, the feet and the hip hold.
+//! The **lower body** of the mocap controller: the hip, the feet and the root drive.
 //!
 //! - **Legs**: each foot is hip-relative (`hip + offset`), like the standing and jump
 //!   controllers. The offset is the foot's offset **at entry** plus the clip's *change*
@@ -6,7 +6,11 @@
 //!   clip fully; the fore-aft part follows it by `ControlConfig::mocap_x_follow`
 //!   (default `0`: planted feet stay planted).
 //! - **Squat**: the HIP goes down over feet that stay put.
-//! - **Hold**: a horizontal servo that keeps the hip over where it was on entry.
+//! - **Root**: the clip is in-place, so the planted stance foot's hip-relative sweep
+//!   reconstructs the world hip x (`pin_x - clip_offset_x`), and the hip's world y is
+//!   the clip's height over the planted anchors. Both are driven through the external
+//!   torso velocity on the upright pair (hip + waist), so the body actually follows the
+//!   clip's root motion and does not sag in single support.
 //!
 //! It reads the playhead's blend weights and the clip's feet; it never looks at the
 //! hands or the lean.
@@ -22,17 +26,25 @@ use super::Ctx;
 const CHORD_REACH_FRACTION: f32 = 0.97;
 /// Shortest chord the legs are asked for, px.
 const CHORD_MIN: f32 = 20.0;
-/// Horizontal hold: the hip is servoed back toward where it was on entry with
-/// this gain (1/s), capped at [`HOLD_V_MAX`] px/s. The planted-foot squat has no
-/// horizontal authority of its own, and the body walks backwards as the legs
-/// fold (measured: 165 px over a 0.2-leg squat); the walking gait pays for the
-/// same thing with a torso velocity servo.
-const HOLD_KP: f32 = 6.0;
-const HOLD_V_MAX: f32 = 90.0;
+/// Root tracking: the hip x target (reconstructed from the planted stance
+/// anchor + the clip's hip-relative foot sweep) is tracked by an external torso
+/// velocity with this gain (1/s), capped at [`ROOT_V_MAX`] px/s.
+const ROOT_KP: f32 = 6.0;
+const ROOT_V_MAX: f32 = 90.0;
+/// Vertical hip hold: the hip y target (the clip's world height over the planted
+/// anchors) is tracked by the same external torso velocity. Without it the body
+/// sags in single support under gravity/strut compliance and the second foot's
+/// landing releases the stored compression as a launch. Off while both clip feet
+/// are swinging (no stance anchor).
+const ROOT_Y_KP: f32 = 8.0;
+const ROOT_Y_V_MAX: f32 = 200.0;
 /// Ceiling on the commanded hip height change, px/s. A landing or a terrain
 /// anchor change can move the reach-feasible height in one tick; without this
 /// the strut rest length would step by the whole difference and launch the body.
 const HIP_SLEW_V_MAX: f32 = 320.0;
+/// Ceiling on the commanded root-x change from anchor switches / terrain cells,
+/// px/s. The clip's own root speed is much smaller (~20-30 px/s here).
+const ROOT_SLEW_V_MAX: f32 = 320.0;
 /// Two bounding traces this close are a flat cell for support selection.
 const TERRAIN_FLAT_EPS: f32 = 2.0;
 
@@ -81,8 +93,8 @@ pub(super) struct LowerOut {
     pub hip: Vec2,
     pub feet: [Vec2; 2],
     pub stance: [bool; 2],
-    /// The hold servo's velocity, also the pose's `hip_vel`.
-    pub hold_v: Vec2,
+    /// The reconstructed root velocity command (also the pose's `hip_vel`).
+    pub root_v: Vec2,
 }
 
 impl LowerPart {
@@ -199,11 +211,35 @@ impl LowerPart {
             cfg.mocap_max_drop.max(0.0)
         };
         let drop = (-mean_dy).clamp(0.0, max_drop);
+
+        // Root x: the clip is in-place, so the world hip travel is implicit in
+        // the planted stance foot's hip-relative sweep. With a foot anchored at
+        // `pin_x`, the hip must be at `pin_x - clip_foot_offset_x`. Average the
+        // planted feet (one in single support, blended in double support).
+        let root_x = if cfg.mocap_pin {
+            let mut sum = 0.0f32;
+            let mut n = 0usize;
+            for &i in &planted {
+                let foot_x =
+                    self.pin_x[i] + (s.feet[i][0] - self.plant_base[i]) * cfg.mocap_x_follow * fwd;
+                let rel_x = self.entry_off[i].x + clip_dx[i];
+                sum += foot_x - rel_x;
+                n += 1;
+            }
+            if n > 0 {
+                Some(sum / n as f32)
+            } else {
+                Some(self.prev_hip.x)
+            }
+        } else {
+            None
+        };
+
         // With `mocap_pin` off the hip target is the live hip and planted feet are
         // hip-relative (the older behaviour, kept for A/B QA).
         let mut hip_t = if cfg.mocap_pin {
             Vec2::new(
-                fiction.hip.x,
+                root_x.unwrap_or(fiction.hip.x),
                 self.hip0_y + (self.ready_y - self.hip0_y) * c.ph.w_in + drop * (1.0 - c.ph.w_out),
             )
         } else {
@@ -232,17 +268,24 @@ impl LowerPart {
             }
         }
 
-        // Rate-limit the hip height so a landing/terrain constraint cannot step
-        // the strut rest length in one tick.
-        if cfg.mocap_pin && dt > 0.0 && self.prev_hip.y.is_finite() && hip_t.y.is_finite() {
-            let max_step = HIP_SLEW_V_MAX * dt;
-            hip_t.y = self.prev_hip.y + (hip_t.y - self.prev_hip.y).clamp(-max_step, max_step);
+        // Rate-limit the hip target so a landing/terrain constraint cannot step
+        // the strut rest length, and an anchor switch cannot step the root.
+        if cfg.mocap_pin && dt > 0.0 && self.prev_hip.is_finite() && hip_t.is_finite() {
+            let max_y = HIP_SLEW_V_MAX * dt;
+            hip_t.y = self.prev_hip.y + (hip_t.y - self.prev_hip.y).clamp(-max_y, max_y);
+            let max_x = ROOT_SLEW_V_MAX * dt;
+            hip_t.x = self.prev_hip.x + (hip_t.x - self.prev_hip.x).clamp(-max_x, max_x);
         }
 
         let mut feet = [Vec2::ZERO; 2];
         let mut stance = [true; 2];
         for i in 0..2 {
-            stance[i] = !lifted[i];
+            // The strut compliance is a contact property, not a clip property:
+            // stay idle until the foot actually has measured contact. This keeps
+            // the landing leg soft through the clip's early lift threshold and
+            // through any airborne frame.
+            let contact = fiction.feet[i].touching || fiction.feet_guarded[i];
+            stance[i] = !lifted[i] && contact;
             let dx = if lifted[i] {
                 clip_dx[i]
             } else {
@@ -282,18 +325,41 @@ impl LowerPart {
             feet[i] = self.ramp_from[i].lerp(target, w);
         }
         self.prev_cmd = feet;
+        // Root drive: feed-forward the slew-limited target velocity and add a P
+        // correction on the measured hip x. With `mocap_pin` off keep the old
+        // entry-x hold. Vertical holds the clip's world hip height over the
+        // planted anchors while a stance foot exists, so gravity/strut compliance
+        // cannot sag the body in single support and then launch it on landing.
+        let root_v = if cfg.mocap_pin {
+            let ff = if dt > 1e-6 {
+                (hip_t.x - self.prev_hip.x) / dt
+            } else {
+                0.0
+            };
+            let vx = ff + ROOT_KP * (hip_t.x - fiction.hip.x);
+            let vy = if planted.is_empty() {
+                0.0
+            } else {
+                let ff_y = if dt > 1e-6 {
+                    (hip_t.y - self.prev_hip.y) / dt
+                } else {
+                    0.0
+                };
+                (ff_y + ROOT_Y_KP * (hip_t.y - fiction.hip.y)).clamp(-ROOT_Y_V_MAX, ROOT_Y_V_MAX)
+            };
+            Vec2::new(vx.clamp(-ROOT_V_MAX, ROOT_V_MAX), vy)
+        } else {
+            Vec2::new(
+                (ROOT_KP * (self.hold_x - fiction.hip.x)).clamp(-ROOT_V_MAX, ROOT_V_MAX),
+                0.0,
+            )
+        };
         self.prev_hip = hip_t;
-
-        // Hold the hip over its entry x (zero vertical: gravity and the legs own y).
-        let hold_v = Vec2::new(
-            (HOLD_KP * (self.hold_x - fiction.hip.x)).clamp(-HOLD_V_MAX, HOLD_V_MAX),
-            0.0,
-        );
         LowerOut {
             hip: hip_t,
             feet,
             stance,
-            hold_v,
+            root_v,
         }
     }
 }

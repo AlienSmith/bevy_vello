@@ -37,10 +37,12 @@ use super::joint_guard::joint_guard_enabled;
 /// still found.
 pub(crate) const CCD_MARGIN: f32 = 1.0;
 
-/// Resting probe: start this many px above the particle...
-const PROBE_UP: f32 = 2.0;
-/// ...and trace this many px below it.
-const PROBE_DOWN: f32 = 8.0;
+/// Resting probe: start this many px above the particle (covers a foot that has
+/// penetrated up to this depth)...
+const PROBE_UP: f32 = 8.0;
+/// ...and trace this many px below it (a foot above the surface by more than
+/// this is not in contact, so the probe misses).
+const PROBE_DOWN: f32 = 1.5;
 
 /// engine physics space (y-down) <-> bevy world space (y-up): flip y.
 #[inline]

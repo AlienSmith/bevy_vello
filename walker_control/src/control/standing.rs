@@ -65,6 +65,11 @@ pub struct StandingCtrl {
     /// grounded 0.95 → 0.79 while the body drops). With the hardcoded rest this
     /// stays `true` from construction and the pose is bit-identical.
     seeded: bool,
+    /// Persistent leg offsets to hold instead of the rest stance
+    /// ([`StandingCtrl::holding_from`]). Used for a mocap → standing handoff so
+    /// the clip's exit stance is preserved instead of easing to the hardcoded
+    /// right-ahead rest.
+    hold: Option<[Vec2; 2]>,
 }
 
 /// v10 rest offsets under `P3`, px at spawn scale 0.5 (y-down: +y is below).
@@ -120,6 +125,7 @@ impl StandingCtrl {
             entry: None,
             settle_t: 0.0,
             seeded: false,
+            hold: None,
         }
     }
 
@@ -136,6 +142,21 @@ impl StandingCtrl {
             entry: Some(entry),
             settle_t: 0.0,
             seeded: true,
+            hold: None,
+        }
+    }
+
+    /// A standing controller that holds the previous mode's last commanded leg
+    /// offsets instead of easing into the rest stance. Used after a mocap clip:
+    /// the clip can end in a lunge or staggered stance, and easing both feet to
+    /// the hardcoded right-ahead rest while they are loaded produces a hop.
+    pub fn holding_from(offsets: [Vec2; 2]) -> Self {
+        Self {
+            since: 0.0,
+            entry: None,
+            settle_t: 0.0,
+            seeded: true,
+            hold: Some(offsets),
         }
     }
 }
@@ -153,9 +174,9 @@ impl Step for StandingCtrl {
             self.since += dt;
         }
         // The rest stance is the hardcoded v10 pose, or the squashed neutral the
-        // config asks for (see `rest_offsets`). Resolved every tick so an env
-        // override takes effect without rebuilding the controller.
-        let [rest_left, rest_right] = rest_offsets(cfg);
+        // config asks for (see `rest_offsets`), unless a previous mode handed off
+        // an explicit stance to hold (`holding_from`).
+        let [rest_left, rest_right] = self.hold.unwrap_or_else(|| rest_offsets(cfg));
         // On the first tick of a squashed rest, start from the measured feet so
         // the spawn eases into the shorter stance instead of commanding the fold
         // in one step (`StandingCtrl::new` is also reached on a mode fallback, so
@@ -399,6 +420,38 @@ mod tests {
             "settles to the squashed rest: {last:?} vs {rest:?}"
         );
         assert!((last[1] - rest[1]).length() < 1e-3);
+    }
+
+    #[test]
+    fn holding_from_preserves_the_exit_stance_instead_of_splaying_to_rest() {
+        let cfg = ControlConfig::default();
+        let dt = 1.0 / 90.0;
+        let entry = [Vec2::new(52.0, 88.0), Vec2::new(-18.0, 88.0)];
+        assert_ne!(
+            entry,
+            rest_offsets(&cfg),
+            "the fixture must differ from the hardcoded rest"
+        );
+        let f = fiction(
+            Vec2::new(0.0, -140.0),
+            [Vec2::new(52.0, -52.0), Vec2::new(-18.0, -52.0)],
+            [true, true],
+            0.0,
+            Vec2::ZERO,
+        );
+        let mut c = StandingCtrl::holding_from(entry);
+        for _ in 0..30 {
+            let out = c.step(&Command::default(), &f, &cfg, dt, 1.0);
+            let offs = [
+                out.pose.left_foot.pos - out.pose.hip,
+                out.pose.right_foot.pos - out.pose.hip,
+            ];
+            assert_eq!(
+                offs, entry,
+                "the handed-off stance is held, not splayed to rest"
+            );
+            assert!(out.pose.left_foot.stance && out.pose.right_foot.stance);
+        }
     }
 
     #[test]

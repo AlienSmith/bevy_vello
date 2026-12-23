@@ -89,10 +89,9 @@ pub struct Fiction {
     /// the jump-reward termination rule (`plans/reward_plan.md` §3): any
     /// non-foot link touching the ground ends the episode.
     pub body_contact: bool,
-    /// Per-foot joint-guard status `[left, right]` this tick: the guard armed
-    /// the foot, so the contact-mass boost + tangential weld are ON. The hop's
-    /// "lift first, then move" gate reads this — a stroked armed foot drags the
-    /// body backward (measured on the second hop).
+    /// Per-foot CCD detection hit `[left, right]`: the last detection tick
+    /// resolved a contact hit for that foot. Independent of the collision-resolve
+    /// submission (which may be suppressed by release_collision).
     pub feet_guarded: [bool; 2],
     /// World-aligned terrain height grid, centred on the hip
     /// ([`crate::terrain_grid`]). Filled one traced column at a time by the
