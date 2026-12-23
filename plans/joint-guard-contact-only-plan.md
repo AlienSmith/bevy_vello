@@ -1,5 +1,9 @@
 # Joint guard: contact only, stance in the controller
 
+> **Superseded** by [`plans/feet-ccd-collision-rewrite.md`](feet-ccd-collision-rewrite.md).
+> Committed as a snapshot only; the engine-fallback idea below is dropped (feet use CCD only,
+> with an explicit no-collision state for early release).
+
 Status: **plan, not implemented** · Branch `gstar` · Area: joint guard (engine + `bevy_vello`),
 mocap lower-body controller. Follows the direction discussion after the terrain first pass
 (`plans/mocap-terrain-play-handover.md`).
