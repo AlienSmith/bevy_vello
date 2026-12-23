@@ -16,6 +16,7 @@ use vello::{
 mod broad_phase;
 pub mod curve;
 mod extract;
+pub mod foot_ccd;
 pub mod joint_guard;
 mod plugin;
 pub mod raytrace;
@@ -648,16 +649,16 @@ impl CollisionCoolDownPairManager {
 // ── Ray Trace Pipeline ────────────────────────────────────────────────────
 
 /// Logical purpose of a ray trace command. Single-ray emitters use
-/// [`Self::Generic`]; the joint guard emits two rays per guarded particle and
-/// uses the kind to tell the motion segment from the held outside anchor.
+/// [`Self::Generic`]; the foot CCD emits a motion segment and a resting probe
+/// per marked particle, and uses the kind to attribute results.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RayTraceKind {
     #[default]
     Generic,
-    /// Joint guard: maintained previous position → current particle position.
+    /// Foot CCD: previous post-physics position → current particle position.
     JointGuardMotion,
-    /// Joint guard: held outside-of-collider position → current particle position.
-    JointGuardOutside,
+    /// Foot CCD: short downward probe around the current particle position.
+    JointGuardProbe,
 }
 
 /// A GPU ray trace command emitted by game systems.

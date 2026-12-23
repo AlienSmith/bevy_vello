@@ -161,7 +161,8 @@ pub struct FootSample {
     pub pos: Vec2,
     pub vel: Vec2,
     pub touching: bool,
-    /// The joint guard armed this foot this tick (heavy: boost + weld on).
+    /// The foot CCD detected a contact hit for this foot on the last detection
+    /// tick.
     pub guarded: bool,
 }
 
@@ -706,7 +707,7 @@ pub fn sample(
         if let Ok(vp) = p_q.get(handles.feet[i]) {
             feet[i].pos = vp.particle.pos;
             feet[i].vel = vp.particle.velocity;
-            feet[i].guarded = vp.guard_armed;
+            feet[i].guarded = vp.ccd_hit;
         }
     }
 

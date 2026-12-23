@@ -1117,9 +1117,12 @@ fn log_arms(
     }
 }
 
-/// `GUARD_LOG=1`: print each foot's joint-guard state every 3rd fixed tick as
-/// `GUARD t=.. L armed=0/1 disabled=0/1 R ...`. `armed` = the line-trace guard is
-/// welding that foot to the ground this tick; `disabled` = a controller released it.
+/// `GUARD_LOG=1`: print each foot's CCD state every 3rd fixed tick as
+/// `GUARD t=.. L ccd=0/1 submitted=0/1 released=0/1 marked=0/1 R ...`.
+/// `ccd` = the last detection tick resolved a contact hit for that foot;
+/// `submitted` = the collision-resolve submission queued a joint contact
+/// constraint for this tick; `released` = the controller suppressed submission
+/// for this tick; `marked` = the static `contact_guarded` rig flag.
 fn log_foot_guards(
     time: Res<Time<Fixed>>,
     mut tick: Local<u32>,
@@ -1141,16 +1144,20 @@ fn log_foot_guards(
             p_q.get(e)
                 .map(|p| {
                     (
-                        p.guard_armed as u8,
-                        p.guard_disabled as u8,
+                        p.ccd_hit as u8,
+                        p.contact_submitted as u8,
+                        p.release_collision as u8,
                         p.particle.contact_guarded as u8,
                     )
                 })
-                .unwrap_or((9, 9, 9))
+                .unwrap_or((9, 9, 9, 9))
         };
-        let (la, ld, lg) = st(l.particles[3]);
-        let (ra, rd, rg) = st(r.particles[3]);
-        info!("GUARD t={:.3} L armed={la} disabled={ld} marked={lg} R armed={ra} disabled={rd} marked={rg}", time.elapsed_secs());
+        let (lc, ls, lr, lm) = st(l.particles[3]);
+        let (rc, rs, rr, rm) = st(r.particles[3]);
+        info!(
+            "GUARD t={:.3} L ccd={lc} submitted={ls} released={lr} marked={lm} R ccd={rc} submitted={rs} released={rr} marked={rm}",
+            time.elapsed_secs()
+        );
     }
 }
 

@@ -14,16 +14,15 @@
 //!   Assemble   assemble_system   the only formatter, in sorted-entity order
 //! ```
 //!
-//! The whole set is anchored `.after(arm_particle_guards).before(
-//! update_constraint_world)`: `bevy_vello`'s physics plugin runs
-//! `make_collision_constraints → arm_particle_guards → update_constraint_world
-//! → …` as one `FixedUpdate` chain. The `after` edge is not cosmetic: the guard
-//! arms the contact-mass boost / tangential weld at the start of the tick from
-//! the previous frame's raytrace, and any per-particle guard status a consumer
-//! reads must be this tick's arm, not last tick's. Observe still reads the
-//! particle positions before they move and last tick's [`CollisionEventBatch`]
-//! — the intended 1-tick detect→respond lag — so the chain sits ahead of the
-//! solver.
+//! The whole set is anchored `.before(submit_guard_contacts)`: the walker
+//! controller writes the per-tick early-release flag in its Actuate stage, and
+//! the collision-resolve submission runs immediately after the walker sets and
+//! before `update_constraint_world` so a release suppresses that same tick's
+//! joint contact submission. CCD detection itself runs later in the physics
+//! chain (after the solver) and is independent of release; observe reads the
+//! previous detection tick's hit status, the particle positions before they
+//! move, and last tick's [`CollisionEventBatch`] — the intended 1-tick
+//! detect→respond lag.
 //!
 //! Four constraints shape this file:
 //!
@@ -43,8 +42,8 @@
 
 use bevy::prelude::*;
 use bevy::time::Fixed;
+use bevy_vello::collision::joint_guard::submit_guard_contacts;
 use bevy_vello::collision::CollisionEventBatch;
-use bevy_vello::integrations::physics::systems::update_constraint_world;
 use bevy_vello::integrations::physics::{VelloConstraintWorld, VelloParticle};
 use bevy_vello::VelloCollider;
 
@@ -308,22 +307,22 @@ pub fn actuate_system(
     }
 }
 
-/// Mirror the jump controller's request onto the physics particles: while the
-/// stance leg is near full extension, mark that foot `guard_disabled` so the
-/// strict line-trace joint guard cannot weld it at the reach limit (where the
-/// line and the soft body disagree). Runs after `actuate_system` because it
-/// needs `&mut VelloParticle`; `bevy_vello`'s `arm_particle_guards` consumes
-/// the flag on the next fixed tick.
+/// Mirror the jump controller's early-release request onto the physics
+/// particles: while the stance leg is near full extension, mark that foot
+/// `release_collision` so the collision-resolve submission skips it for this
+/// tick (CCD detection still runs; the foot takes no collision response). Runs
+/// after `actuate_system` because it needs `&mut VelloParticle`, and before
+/// `submit_guard_contacts` so the release takes effect the same tick.
 pub fn jump_guard_system(
     mut particles: Query<&mut VelloParticle>,
     walkers: Query<(&Walker, &WalkerRig)>,
 ) {
     for (walker, rig) in walkers.iter() {
         // Clear both feet every tick so a finished/aborted jump cannot leave a
-        // stale disable behind.
+        // stale release behind.
         for leg in [&rig.left, &rig.right] {
             if let Ok(mut vp) = particles.get_mut(leg.parts[3]) {
-                vp.guard_disabled = false;
+                vp.release_collision = false;
             }
         }
         if let Some(leg) = walker.controller.jump_guard_disabled() {
@@ -333,7 +332,7 @@ pub fn jump_guard_system(
                 rig.right.parts[3]
             };
             if let Ok(mut vp) = particles.get_mut(foot) {
-                vp.guard_disabled = true;
+                vp.release_collision = true;
             }
         }
     }
@@ -385,14 +384,14 @@ impl Plugin for WalkerControlPlugin {
                     // any system a host adds into a set inherits it. Mirrors the
                     // host idiom `drive_hip_pin.before(update_constraint_world)`.
                     //
-                    // `after(arm_particle_guards)`: the joint guard reads the
-                    // previous frame's raytrace and arms the contact-mass boost at
-                    // the start of the physics chain. Observe must run after that
-                    // so a `guard_armed`/`touching` read describes this tick, not
-                    // the previous one.
+                    // `before(submit_guard_contacts)`: the controller writes the
+                    // per-tick `release_collision` flag in Actuate, and the
+                    // collision-resolve submission must see it before queuing the
+                    // joint contact constraints for this tick's solver. CCD
+                    // detection stays late in the physics chain and is independent
+                    // of the release flag.
                     .chain()
-                    .after(bevy_vello::collision::joint_guard::arm_particle_guards)
-                    .before(update_constraint_world),
+                    .before(submit_guard_contacts),
             )
             .add_systems(
                 FixedUpdate,

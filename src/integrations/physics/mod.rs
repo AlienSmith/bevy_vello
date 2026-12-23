@@ -353,19 +353,18 @@ pub struct VelloParticle {
     /// the physics group each sync (same path as `particle`). Used by the game
     /// side for debug rendering of the FK target.
     pub fk_target: Option<Vec2>,
-    /// True on frames the joint guard arms this particle. Arming is exactly
-    /// when the anisotropic contact tensor (`inv_mass_normal`) and the contact
-    /// friction budget are applied, so this is the "the foot is anchored THIS
-    /// frame" status. Cleared every arm pass and set only on the armed frames
-    /// (including the hold's second frame); always false with `JOINT_GUARD=0`.
-    pub guard_armed: bool,
-    /// Runtime **override**: when true the joint guard skips this particle for
-    /// the frame — no ray is emitted, no engine contact is armed, and any held
-    /// latch is dropped. A controller can set this per tick (e.g. a jump
-    /// releasing the stance foot at full extension where the strict line trace
-    /// and the soft body disagree). Consumed by [`crate::collision::joint_guard`]
-    /// on the following fixed tick. Default false.
-    pub guard_disabled: bool,
+    /// True when the last foot-CCD detection tick resolved a contact hit for
+    /// this particle. Detection runs every tick for `contact_guarded` particles,
+    /// independent of `release_collision`.
+    pub ccd_hit: bool,
+    /// True when the collision-resolve submission queued a joint contact
+    /// constraint for this particle for the current tick.
+    pub contact_submitted: bool,
+    /// Game-side early release: when true, collision-resolve submission skips
+    /// this particle for the tick, so the foot takes no collision response
+    /// (CCD detection still runs). A controller can set this per tick (e.g. a
+    /// jump or explosion launch that must leave the ground immediately).
+    pub release_collision: bool,
 }
 
 impl VelloParticle {
@@ -375,8 +374,9 @@ impl VelloParticle {
             particle,
             root_entity: entity,
             fk_target: None,
-            guard_armed: false,
-            guard_disabled: false,
+            ccd_hit: false,
+            contact_submitted: false,
+            release_collision: false,
         }
     }
 }

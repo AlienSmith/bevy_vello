@@ -346,8 +346,9 @@ mod tests {
             },
             root_entity: Entity::PLACEHOLDER,
             fk_target: None,
-            guard_armed: false,
-            guard_disabled: false,
+            ccd_hit: false,
+            contact_submitted: false,
+            release_collision: false,
         };
         vec![
             mk(p2, v_p2),
