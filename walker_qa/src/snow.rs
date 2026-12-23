@@ -562,6 +562,12 @@ pub fn on_snow_hit(
         return;
     }
     let ev = trigger.event();
+    if ev.other_inv_mass > 0.0 {
+        // Snow only takes on a static surface. A character hit (soft body, inv mass
+        // > 0) is the hit-response path, not a deposit: snow left at the contact
+        // point would hang in the air and follow nothing.
+        return;
+    }
     if ball.vel.length() < MIN_HIT_SPEED {
         return;
     }

@@ -126,6 +126,12 @@ impl Burst {
 ///   attaches to its parts; ground/wall/snow have none);
 /// - the part belongs to the **thrower**: a ball may not shove its own arm.
 ///
+/// An ownerless directly spawned ball (`ball_character = None`) still overrides a
+/// character hit: it has no thrower to skip, and the struck side still has to be
+/// a character (`Connectivity`). The pair itself has already passed the layer
+/// table, so the only character it can reach is the opposing one (the `Player`
+/// in the QA scene).
+///
 /// Otherwise the `velocity_scale` to write.
 pub(crate) fn hit_response(
     phase: Phase,
@@ -136,7 +142,8 @@ pub(crate) fn hit_response(
     if force == 1.0 || phase != Phase::Released {
         return None;
     }
-    if struck_character? == ball_character? {
+    let struck = struck_character?;
+    if Some(struck) == ball_character {
         return None;
     }
     Some(force)
@@ -721,6 +728,21 @@ mod hit_response_tests {
     #[test]
     fn ground_and_wall_have_no_owner_and_are_untouched() {
         assert_eq!(hit_response(Phase::Released, Some(e(1)), None, 3.0), None);
+    }
+
+    #[test]
+    fn a_free_ball_with_no_thrower_still_gets_the_force() {
+        // `BALL_SPAWN`: a directly spawned snowball has no thrower, so the own-arm
+        // skip cannot apply; a struck character still does.
+        assert_eq!(
+            hit_response(Phase::Released, None, Some(e(2)), 3.0),
+            Some(3.0)
+        );
+    }
+
+    #[test]
+    fn a_free_ball_never_overrides_scenery() {
+        assert_eq!(hit_response(Phase::Released, None, None, 3.0), None);
     }
 
     #[test]

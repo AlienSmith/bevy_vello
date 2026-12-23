@@ -189,6 +189,21 @@ of the arm. The pitch's natural release is about 1047 px/s, 9 deg below horizont
 x about 725. Misses at the floor height: target 400 (arm rotated 35 deg) +7 px, 500 +4,
 600 +5, 850 -1, 1000 (arm rotated -18 deg) -7; the ball trim needed 0.4-4 deg.
 
+**Spawning a ball directly (`BALL_SPAWN`, with `BALL=1`).** `BALL_SPAWN=1` (or `BALL_SPAWN=x,y`,
+physics px, y down) skips the hand: at startup a free soft-body snowball is spawned
+(default: 360 px to the character's right, 40 px above its hip) and launched at
+`BALL_SPAWN_TARGET=x,y`, or the character's hip when no target is given, at
+`BALL_SPAWN_SPEED` (default 900 px/s). `BALL_SPAWN_VEL=vx,vy` sets the velocity
+directly; `BALL_SPAWN_DELAY=s` waits that long after the character exists (default
+0.5 s, so the walker has settled from its spawn pose before the aim is taken). The
+free ball has no thrower: with `BALL_LAYER` unset it defaults to `Enemy`, and in
+`run_throw_scene.sh` (which defaults `BALL_LAYER=player`) pass `BALL_LAYER=enemy` so
+it collides with the `Player` character:
+`tools/physics-qa/run_throw_scene.sh hit BALL_SPAWN=1 BALL_LAYER=enemy BALL_HIT_FORCE=3`.
+It carries the same observers as the thrown ball: `BALL_HIT_FORCE` scales the struck
+side on a **character** hit only (never ground/wall/snow), works without a thrower
+(the struck side is still the character), and `BALL_BURST`/`SNOW` still apply.
+
 **A lumpy ball (`BALL_LUMP=<amp>`).** A snowball is not a sphere. `BALL_LUMP` is the lump
 height as a fraction of the radius (default `0` = the circle SVG, unchanged); the outline
 is generated **once at spawn** from the shared noise primitive `walker_terrain::noise::Fbm`

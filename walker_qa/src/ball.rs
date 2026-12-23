@@ -141,6 +141,55 @@ pub fn throw_steer(gravity: f32) -> Option<f32> {
     steer_for(gravity, Vec2::new(x?, y?))
 }
 
+/// A directly spawned snowball (`BALL_SPAWN=x,y` or `BALL_SPAWN=1`): a free
+/// projectile that needs no hand and no clip release. Positions and targets are
+/// physics coordinates (y down; the floor is about 312), velocities px/s.
+///
+/// - `BALL_SPAWN=x,y` spawns there; `BALL_SPAWN=1` spawns a default distance to
+///   the character's right.
+/// - `BALL_SPAWN_VEL=vx,vy` launches with that exact velocity.
+/// - Otherwise the ball is aimed at `BALL_SPAWN_TARGET=x,y`, or at the
+///   character's hip when no target is given, at `BALL_SPAWN_SPEED` (default 900).
+/// - `BALL_SPAWN_DELAY=s` waits this long after the character exists (default
+///   0.5 s: the walker drops from its spawn pose to the standing height in ~0.2 s,
+///   and aiming during that drop misses the settled body).
+///
+/// A directly spawned ball has no thrower, so unless `BALL_LAYER` is set it takes
+/// the `Enemy` layer (which collides with the scene's `Player` character).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FreeSpawn {
+    /// `None` = a default point relative to the character.
+    pub(crate) pos: Option<Vec2>,
+    pub(crate) vel: Option<Vec2>,
+    pub(crate) target: Option<Vec2>,
+    pub(crate) speed: f32,
+    pub(crate) delay: f32,
+}
+
+fn parse_vec2(raw: &str) -> Option<Vec2> {
+    let (x, y) = raw.trim().split_once(',')?;
+    Some(Vec2::new(x.trim().parse().ok()?, y.trim().parse().ok()?))
+}
+
+fn env_vec2(key: &str) -> Option<Vec2> {
+    parse_vec2(&std::env::var(key).ok()?)
+}
+
+fn free_spawn_from_env() -> Option<FreeSpawn> {
+    let raw = std::env::var("BALL_SPAWN").ok()?;
+    let raw = raw.trim();
+    if raw.is_empty() || raw == "0" {
+        return None;
+    }
+    Some(FreeSpawn {
+        pos: parse_vec2(raw),
+        vel: env_vec2("BALL_SPAWN_VEL"),
+        target: env_vec2("BALL_SPAWN_TARGET"),
+        speed: env_f32("BALL_SPAWN_SPEED").unwrap_or(900.0).max(1.0),
+        delay: env_f32("BALL_SPAWN_DELAY").unwrap_or(0.5).max(0.0),
+    })
+}
+
 pub struct BallPlugin;
 
 impl Plugin for BallPlugin {
@@ -157,10 +206,15 @@ impl Plugin for BallPlugin {
         });
         // The ball carries its THROWER's layer (BALL_LAYER=player|enemy|...).
         // Pieces are always CollisionLayer::Piece: scenery only, never a character.
+        // A directly spawned ball has no thrower: it defaults to `Enemy`, which
+        // collides with the scene's `Player` character.
+        let free_spawn = free_spawn_from_env();
         let collide_group = match std::env::var("BALL_LAYER").ok().as_deref() {
             Some("enemy") => CollisionLayer::Enemy,
-            Some("player") | None => CollisionLayer::Player,
+            Some("player") => CollisionLayer::Player,
             Some(_) => CollisionLayer::Player,
+            None if free_spawn.is_some() => CollisionLayer::Enemy,
+            None => CollisionLayer::Player,
         };
         app.insert_resource(Ball {
             radius: env_f32("BALL_RADIUS").unwrap_or(12.0).max(2.0),
@@ -168,12 +222,14 @@ impl Plugin for BallPlugin {
             hit_force: env_f32("BALL_HIT_FORCE").unwrap_or(1.0).max(0.0),
             right,
             // A game scene starts empty-handed: the first ball appears with the
-            // first pick, not at boot. Every scripted scene keeps the startup ball.
-            phase: if crate::game::enabled() {
+            // first pick, not at boot. A `BALL_SPAWN` scene spawns a free ball
+            // directly instead of in the hand; every other scene keeps the startup ball.
+            phase: if crate::game::enabled() || free_spawn.is_some() {
                 Phase::Empty
             } else {
                 Phase::Waiting
             },
+            free_spawn,
             target,
             max_deg: env_f32("BALL_AIM_MAX_DEG")
                 .unwrap_or(if steer_enabled() { 5.0 } else { 15.0 })
@@ -200,7 +256,13 @@ impl Plugin for BallPlugin {
         )
         .add_systems(
             Update,
-            (mark_ball_assets_loaded, spawn_ball, attach_ball).chain(),
+            (
+                mark_ball_assets_loaded,
+                spawn_free_ball,
+                spawn_ball,
+                attach_ball,
+            )
+                .chain(),
         )
         .add_systems(
             FixedUpdate,
@@ -275,6 +337,10 @@ pub(crate) struct Ball {
     /// (`GAME=1`). `0` keeps the geometric budget: `outline_area` if the shape was
     /// generated, else `π r²`.
     pub(crate) snow_area: f32,
+    /// A pending direct spawn (`BALL_SPAWN`), taken once the free ball is spawned.
+    pub(crate) free_spawn: Option<FreeSpawn>,
+    /// Seconds waited toward `FreeSpawn::delay`.
+    pub(crate) free_spawn_wait: f32,
 }
 
 impl Ball {
@@ -533,18 +599,7 @@ fn spawn_ball(
             ))
             .id()
     };
-    if crate::burst::enabled() {
-        commands.entity(entity).observe(crate::burst::on_ball_hit);
-    }
-    if crate::snow::enabled() {
-        commands.entity(entity).observe(crate::snow::on_snow_hit);
-    }
-    // A hit on a character part gets the game-feel response (`BALL_HIT_FORCE`).
-    // Always installed: it is a no-op at force 1.0 and when the other side is
-    // not a character part.
-    commands
-        .entity(entity)
-        .observe(crate::burst::on_hit_character);
+    observe_ball(&mut commands, entity);
     ball.entity = Some(entity);
     ball.character = Some(character);
     ball.phase = Phase::Spawned;
@@ -570,6 +625,199 @@ fn spawn_ball(
             -h.y
         );
     }
+}
+
+/// Install the observers every snowball carries: the burst trigger, the snow
+/// deposit and the character-hit response. Shared by the hand-held and directly
+/// spawned (`BALL_SPAWN`) paths so they behave identically on impact.
+fn observe_ball(commands: &mut Commands, entity: Entity) {
+    if crate::burst::enabled() {
+        commands.entity(entity).observe(crate::burst::on_ball_hit);
+    }
+    if crate::snow::enabled() {
+        commands.entity(entity).observe(crate::snow::on_snow_hit);
+    }
+    // A hit on a character part gets the game-feel response (`BALL_HIT_FORCE`).
+    // Always installed: it is a no-op at force 1.0 and when the other side is
+    // not a character part.
+    commands
+        .entity(entity)
+        .observe(crate::burst::on_hit_character);
+}
+
+/// The low-arc launch velocity (physics px/s, y down) that sends a projectile
+/// from `p` to `target` at `speed` under gravity `g`. `None` when the target is
+/// out of range.
+fn ballistic_launch(p: Vec2, target: Vec2, speed: f32, g: f32) -> Option<Vec2> {
+    let dx = target.x - p.x;
+    let dy = target.y - p.y;
+    let s = if dx < 0.0 { -1.0 } else { 1.0 };
+    let d = dx.abs();
+    if d < 1e-3 || g <= 0.0 {
+        return (target - p).try_normalize().map(|dir| dir * speed);
+    }
+    // dy = d*u + k(1 + u²), u = tan(angle below horizontal).
+    let k = g * d * d / (2.0 * speed * speed);
+    let disc = d * d - 4.0 * k * (k - dy);
+    if disc < 0.0 {
+        return None;
+    }
+    let u = (-d + disc.sqrt()) / (2.0 * k);
+    let cos = 1.0 / (1.0 + u * u).sqrt();
+    Some(Vec2::new(s * speed * cos, speed * u * cos))
+}
+
+/// Spawn a free snowball (`BALL_SPAWN`) instead of the hand-held one: a soft-body
+/// collider at the chosen point, launched at the character (or with an explicit
+/// velocity/target). The observers are the same as the thrown ball's, so a hit
+/// runs the `BALL_HIT_FORCE` response and, with `BALL_BURST`/`SNOW`, the burst
+/// and deposit paths. It has no thrower (`ball.character = None`), which is why
+/// the response allows an ownerless ball to hit a character.
+fn spawn_free_ball(
+    mut commands: Commands,
+    mut ball: ResMut<Ball>,
+    time: Res<Time>,
+    colliders: Res<SvgColliderAssetManager>,
+    images: Res<VelloImageAssetManager>,
+    image_assets: Res<Assets<VelloImageAsset>>,
+    world: Res<VelloConstraintWorld>,
+    walkers: Query<&Walker>,
+) {
+    let Some(spec) = ball.free_spawn else {
+        return;
+    };
+    if !colliders.all_loaded() || !images.all_loaded() {
+        return;
+    }
+    // The observer's `dt` is 0 on a just-attached Walker (`fiction = default()`):
+    // its hip is still the origin, and aiming from there would throw the ball at
+    // (0, 0) instead of at the body. Wait for the first real observation.
+    let hip = walkers
+        .iter()
+        .find(|w| w.fiction().dt > 0.0)
+        .map(|w| w.fiction().hip);
+    // Auto-aim and a default spawn point both need the character.
+    let needs_hip = spec.pos.is_none() || (spec.vel.is_none() && spec.target.is_none());
+    if needs_hip && hip.is_none() {
+        return;
+    }
+    ball.free_spawn_wait += time.delta_secs();
+    if ball.free_spawn_wait < spec.delay {
+        return;
+    }
+    let target = spec
+        .target
+        .or_else(|| spec.vel.is_none().then_some(hip).flatten());
+    let Some(pos) = spec
+        .pos
+        .or_else(|| hip.map(|h| h + Vec2::new(360.0, -40.0)))
+    else {
+        return;
+    };
+    let vel = match spec.vel {
+        Some(v) => v,
+        None => {
+            let Some(target) = target else { return };
+            let Some(v) = ballistic_launch(pos, target, spec.speed, world.gravity().length())
+            else {
+                warn!(
+                    "ball: BALL_SPAWN cannot reach ({:.0}, {:.0}) from ({:.0}, {:.0}) at {:.0} px/s",
+                    target.x, target.y, pos.x, pos.y, spec.speed
+                );
+                return;
+            };
+            v
+        }
+    };
+    ball.free_spawn = None;
+    ball.free_spawn_wait = 0.0;
+    ball.outline_area = 0.0;
+    ball.centre_uv = Vec2::new(0.5, 0.5);
+    ball.snow_area = 0.0;
+    ball.aim_pending = false;
+    ball.target = None;
+    ball.crossed = false;
+    let cfg = SoftBodyInitConfig::default();
+    // Physics y-down -> Bevy y-up for both the spawn transform and the velocity
+    // (both `VelloCollider::new` and `ColliderRoot` take Bevy-space values).
+    let place = Vec3::new(pos.x, -pos.y, 0.0);
+    let vel_bevy = Vec2::new(vel.x, -vel.y);
+    let entity = if ball.lump > 0.0 {
+        let (points, area) = lumpy_outline(ball.radius, ball.lump, ball.lobes, ball.seed);
+        let path = path_to_ccw_quad_path(&outline_path(&points));
+        let rect = path.bounding_box();
+        let brush = if crate::snow::enabled() {
+            peniko::Brush::Solid(crate::snow::snow_fill())
+        } else {
+            let Some(brush) = crate::burst::pbr_brush(&images, &image_assets) else {
+                return; // textures not ready; retried next frame
+            };
+            brush
+        };
+        let uvs = Some(generate_uvs(&path, &rect));
+        ball.outline_area = area;
+        commands
+            .spawn((
+                VelloSceneBundle::default(),
+                VelloCollider::new(
+                    &path,
+                    Some(Quad::from_rect(rect)),
+                    &rect,
+                    vel_bevy,
+                    brush,
+                    cfg.total_inv_mass,
+                    true,
+                    uvs,
+                    Some(cfg),
+                    Some(CollisionConstraintConfig::default()),
+                    ball.collide_group,
+                    Transform {
+                        translation: place,
+                        ..default()
+                    },
+                    VELLO_COLLISION_COOL_DOWN_TIME,
+                ),
+            ))
+            .id()
+    } else {
+        let scale = ball.radius / SVG_RADIUS;
+        commands
+            .spawn((
+                VelloSceneBundle::default(),
+                ColliderRoot {
+                    svg_asset_id: "ball.collider.svg".to_string(),
+                    albedo_asset_id: "ammo_albedo.png".to_string(),
+                    normal_asset_id: "ammo_normal.png".to_string(),
+                    metallic: 0.9,
+                    roughness: 0.2,
+                    softbody_config: cfg,
+                    collision_config: CollisionConstraintConfig::default(),
+                    soft_body_init_transform: Transform {
+                        translation: place,
+                        scale: Vec3::new(scale, scale, 1.0),
+                        ..default()
+                    },
+                    initial_velocity: vel_bevy,
+                    collision_group: ball.collide_group,
+                    collision_inverse_mass: cfg.total_inv_mass,
+                },
+            ))
+            .id()
+    };
+    observe_ball(&mut commands, entity);
+    ball.entity = Some(entity);
+    ball.character = None;
+    ball.phase = Phase::Released;
+    ball.vel = Vec2::ZERO;
+    ball.prev_vel = Vec2::ZERO;
+    info!(
+        "ball: spawned free at ({:.0}, {:.0}) with velocity ({:.0}, {:.0}) px/s{}",
+        pos.x,
+        pos.y,
+        vel.x,
+        vel.y,
+        target.map_or_else(String::new, |t| format!(" toward ({:.0}, {:.0})", t.x, t.y))
+    );
 }
 
 /// Once the collider exists, register it as a part and bind it to hand and elbow.
@@ -974,5 +1222,22 @@ mod tests {
         let (v, ok) = aim_velocity(P, V, Vec2::new(5000.0, 300.0), G, 1.0);
         assert!(!ok);
         assert!(v.x > 0.0 && deg_below(v) < 0.0, "should aim upward: {v:?}");
+    }
+
+    #[test]
+    fn a_ballistic_launch_reaches_the_target() {
+        let p = Vec2::new(500.0, 160.0);
+        let t = Vec2::new(150.0, 224.0);
+        let v = ballistic_launch(p, t, 900.0, G).expect("reachable");
+        assert!(v.x < 0.0, "must fly left: {v:?}");
+        let flight = (t.x - p.x) / v.x;
+        assert!(flight > 0.0);
+        let y = p.y + v.y * flight + 0.5 * G * flight * flight;
+        assert!((y - t.y).abs() < 0.5, "landed at y {y}, wanted {}", t.y);
+    }
+
+    #[test]
+    fn a_ballistic_launch_reports_an_unreachable_target() {
+        assert!(ballistic_launch(Vec2::new(0.0, 0.0), Vec2::new(3000.0, 0.0), 900.0, G).is_none());
     }
 }
