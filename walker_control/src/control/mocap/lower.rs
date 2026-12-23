@@ -13,6 +13,7 @@
 
 use glam::Vec2;
 
+use super::terrain;
 use super::timeline::ramp;
 use super::Ctx;
 
@@ -28,6 +29,12 @@ const CHORD_MIN: f32 = 20.0;
 /// same thing with a torso velocity servo.
 const HOLD_KP: f32 = 6.0;
 const HOLD_V_MAX: f32 = 90.0;
+/// Ceiling on the commanded hip height change, px/s. A landing or a terrain
+/// anchor change can move the reach-feasible height in one tick; without this
+/// the strut rest length would step by the whole difference and launch the body.
+const HIP_SLEW_V_MAX: f32 = 320.0;
+/// Two bounding traces this close are a flat cell for support selection.
+const TERRAIN_FLAT_EPS: f32 = 2.0;
 
 #[derive(Debug, Clone)]
 pub(super) struct LowerPart {
@@ -64,6 +71,9 @@ pub(super) struct LowerPart {
     ready_y: f32,
     /// The hip's world x at entry, which the horizontal hold servos toward.
     hold_x: f32,
+    /// Previous tick's commanded hip target: the reference for the landing
+    /// terrain search and the hip-height slew limit.
+    prev_hip: Vec2,
 }
 
 /// What the lower body asks for this tick.
@@ -91,7 +101,14 @@ impl LowerPart {
             hip0_y: 0.0,
             ready_y: 0.0,
             hold_x: 0.0,
+            prev_hip: Vec2::ZERO,
         }
+    }
+
+    /// Longest a foot's hip→foot offset may be for leg `i`: the safe reach
+    /// fraction, or the entry chord if that was already longer (never snap).
+    fn max_chord(&self, i: usize) -> f32 {
+        (self.reach * CHORD_REACH_FRACTION).max(self.entry_off[i].length())
     }
 
     pub fn step(&mut self, c: &Ctx) -> LowerOut {
@@ -112,13 +129,55 @@ impl LowerPart {
             };
             self.hold_x = fiction.hip.x;
             self.plant_base = [s0.feet[0][0], s0.feet[1][0]];
+            self.prev_hip = fiction.hip;
         }
 
         // A foot the clip raises well above its lower foot is in the air: free
         // (swing) and hip-relative, not pinned. The lower one stays planted.
         let lowest = s.feet[0][1].max(s.feet[1][1]);
         let lifted = [0, 1].map(|i| (lowest - s.feet[i][1]) > cfg.mocap_lift_thresh * self.reach);
+        let clip_dx = [0, 1].map(|i| (s.feet[i][0] - s0.feet[i][0]) * fwd);
         let dy = [0, 1].map(|i| s.feet[i][1] - s0.feet[i][1]);
+
+        // State switches. A landing chooses a terrain support cell for the new
+        // stance foot, from the clip-implied landing point relative to the last
+        // hip target; the chosen world anchor is then latched while the foot
+        // remains stance.
+        for i in 0..2 {
+            if lifted[i] != self.prev_lifted[i] {
+                if !lifted[i] {
+                    if cfg.mocap_pin {
+                        let max = self.max_chord(i);
+                        let rel_y = (self.entry_off[i].y + dy[i])
+                            .max(self.entry_off[i].y - cfg.mocap_max_drop);
+                        let mut rel = Vec2::new(self.entry_off[i].x + clip_dx[i], rel_y);
+                        rel.y = rel.y.max(CHORD_MIN);
+                        if rel.length() > max {
+                            rel *= max / rel.length();
+                        }
+                        let desired = self.prev_hip + rel;
+                        if let Some(p) = terrain::choose_stance_support(
+                            &fiction.terrain,
+                            self.prev_hip,
+                            desired,
+                            max,
+                            TERRAIN_FLAT_EPS,
+                        ) {
+                            self.pin_x[i] = p.x;
+                            self.pin_y[i] = p.y;
+                        } else {
+                            self.pin_x[i] = self.prev_cmd[i].x;
+                        }
+                    } else {
+                        self.pin_x[i] = self.prev_cmd[i].x;
+                    }
+                    self.plant_base[i] = s.feet[i][0];
+                }
+                self.ramp_from[i] = self.prev_cmd[i];
+                self.ramp_t[i] = 0.0;
+                self.prev_lifted[i] = lifted[i];
+            }
+        }
 
         // The squat is the HIP going down over feet that stay put: the commanded
         // hip height is its entry height plus the clip's mean foot-to-hip change
@@ -142,7 +201,7 @@ impl LowerPart {
         let drop = (-mean_dy).clamp(0.0, max_drop);
         // With `mocap_pin` off the hip target is the live hip and planted feet are
         // hip-relative (the older behaviour, kept for A/B QA).
-        let hip_t = if cfg.mocap_pin {
+        let mut hip_t = if cfg.mocap_pin {
             Vec2::new(
                 fiction.hip.x,
                 self.hip0_y + (self.ready_y - self.hip0_y) * c.ph.w_in + drop * (1.0 - c.ph.w_out),
@@ -151,58 +210,90 @@ impl LowerPart {
             fiction.hip
         };
 
+        // The hip cannot be higher than the reach of its planted feet allows.
+        // A hip above this bound asks the stiff struts for an impossible chord
+        // (measured: 221 vs a 238 px reach-feasible height at the lunge); clamp
+        // the hip down to the feasible bound instead of pulling the foot off
+        // its anchor.
+        if cfg.mocap_pin && !planted.is_empty() {
+            let mut feasible_y = f32::NEG_INFINITY;
+            for &i in &planted {
+                let max = self.max_chord(i);
+                let dx = self.pin_x[i] - hip_t.x;
+                let vert = if dx.abs() < max {
+                    (max * max - dx * dx).sqrt()
+                } else {
+                    0.0
+                };
+                feasible_y = feasible_y.max(self.pin_y[i] - vert);
+            }
+            if feasible_y.is_finite() {
+                hip_t.y = hip_t.y.max(feasible_y);
+            }
+        }
+
+        // Rate-limit the hip height so a landing/terrain constraint cannot step
+        // the strut rest length in one tick.
+        if cfg.mocap_pin && dt > 0.0 && self.prev_hip.y.is_finite() && hip_t.y.is_finite() {
+            let max_step = HIP_SLEW_V_MAX * dt;
+            hip_t.y = self.prev_hip.y + (hip_t.y - self.prev_hip.y).clamp(-max_step, max_step);
+        }
+
         let mut feet = [Vec2::ZERO; 2];
         let mut stance = [true; 2];
         for i in 0..2 {
             stance[i] = !lifted[i];
-            // A foot changing state must not step its target. Landing re-pins it
-            // where it was commanded (not at its entry spot, which can be a whole
-            // stride away); either switch then ramps from the last command.
-            if lifted[i] != self.prev_lifted[i] {
-                if !lifted[i] {
-                    self.pin_x[i] = self.prev_cmd[i].x;
-                    self.plant_base[i] = s.feet[i][0];
-                }
-                self.ramp_from[i] = self.prev_cmd[i];
-                self.ramp_t[i] = 0.0;
-                self.prev_lifted[i] = lifted[i];
-            }
             let dx = if lifted[i] {
-                s.feet[i][0] - s0.feet[i][0]
+                clip_dx[i]
             } else {
-                (s.feet[i][0] - self.plant_base[i]) * cfg.mocap_x_follow
-            } * fwd;
-            let cap = if lifted[i] { cfg.mocap_max_lift } else { cfg.mocap_max_drop };
+                (s.feet[i][0] - self.plant_base[i]) * cfg.mocap_x_follow * fwd
+            };
+            let cap = if lifted[i] {
+                cfg.mocap_max_lift
+            } else {
+                cfg.mocap_max_drop
+            };
             let rel_y = (self.entry_off[i].y + dy[i]).max(self.entry_off[i].y - cap);
-            let mut off = if lifted[i] {
+            let max = self.max_chord(i);
+            let target = if lifted[i] {
                 // A swing foot follows the clip relative to the hip.
-                Vec2::new(self.entry_off[i].x + dx, rel_y)
+                let mut off = Vec2::new(self.entry_off[i].x + dx, rel_y);
+                off.y = off.y.max(CHORD_MIN);
+                if off.length() > max {
+                    off *= max / off.length();
+                }
+                hip_t + off
             } else if cfg.mocap_pin {
-                // A planted foot is a fixed world point (x: plus the clip's
-                // fore-aft change, default none), seen from the commanded hip.
-                Vec2::new(self.pin_x[i] + dx, self.pin_y[i]) - hip_t
+                // A planted foot is its world anchor: no reach clamp that would
+                // pull the target off the floor/terrain. The hip feasibility
+                // clamp above is what keeps the chord legal.
+                Vec2::new(self.pin_x[i] + dx, self.pin_y[i])
             } else {
                 // Older behaviour: x pinned in the world, y hip-relative from the live hip.
-                Vec2::new(self.pin_x[i] + dx - hip_t.x, rel_y)
+                let mut off = Vec2::new(self.pin_x[i] + dx - hip_t.x, rel_y);
+                off.y = off.y.max(CHORD_MIN);
+                if off.length() > max {
+                    off *= max / off.length();
+                }
+                hip_t + off
             };
-            off.y = off.y.max(CHORD_MIN);
-            // Never longer than the leg already was on entry (the rest stance is
-            // fully extended, a hair over the safe fraction), so entry cannot snap.
-            let max = (self.reach * CHORD_REACH_FRACTION).max(self.entry_off[i].length());
-            if off.length() > max {
-                off *= max / off.length();
-            }
             self.ramp_t[i] += dt.max(0.0);
             let w = ramp(self.ramp_t[i], cfg.mocap_foot_ramp);
-            feet[i] = self.ramp_from[i].lerp(hip_t + off, w);
+            feet[i] = self.ramp_from[i].lerp(target, w);
         }
         self.prev_cmd = feet;
+        self.prev_hip = hip_t;
 
         // Hold the hip over its entry x (zero vertical: gravity and the legs own y).
         let hold_v = Vec2::new(
             (HOLD_KP * (self.hold_x - fiction.hip.x)).clamp(-HOLD_V_MAX, HOLD_V_MAX),
             0.0,
         );
-        LowerOut { hip: hip_t, feet, stance, hold_v }
+        LowerOut {
+            hip: hip_t,
+            feet,
+            stance,
+            hold_v,
+        }
     }
 }

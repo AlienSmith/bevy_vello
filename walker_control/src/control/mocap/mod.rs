@@ -15,6 +15,7 @@
 //! the clip and the end hold have played out; the control stage hands back to standing.
 
 mod lower;
+mod terrain;
 #[cfg(test)]
 mod tests;
 mod timeline;

@@ -396,3 +396,56 @@ fn playback_speed_moves_the_firing_time_but_not_the_event() {
     // Twice as fast: the marker is reached in about half the real time.
     assert!((5..=8).contains(&tick.unwrap()), "got {tick:?}");
 }
+
+#[test]
+fn a_landing_puts_the_foot_target_on_the_measured_floor() {
+    let cfg = cfg0();
+    let outs = run_stride(&cfg);
+    let last = outs.last().unwrap().pose;
+    assert!(last.left_foot.stance, "the stride foot ends planted");
+    let entry_x = standing_fiction().feet[0].pos.x;
+    assert!(
+        last.left_foot.pos.x > entry_x + 60.0,
+        "the landing anchor must stay near the forward landing point, got {}",
+        last.left_foot.pos.x
+    );
+    // standing_fiction's measured floor is y = feet[0].y = -34.
+    assert!(
+        (last.left_foot.pos.y - (-34.0)).abs() < 0.5,
+        "planted target is not on the measured floor: {}",
+        last.left_foot.pos.y
+    );
+}
+
+#[test]
+fn the_stance_hip_height_is_clamped_to_the_reachable_chord() {
+    let cfg = cfg0();
+    let outs = run_stride(&cfg);
+    let last = outs.last().unwrap().pose;
+    let entry = standing_fiction();
+    let entry_off = entry.feet[0].pos - entry.hip;
+    let reach = LowerBodyConfig::default().thigh_len + LowerBodyConfig::default().calf_len;
+    let max = (reach * 0.97).max(entry_off.length());
+    let chord = (last.left_foot.pos - last.hip).length();
+    assert!(
+        chord <= max + 0.5,
+        "stance chord {chord} exceeds the reach-feasible max {max}"
+    );
+    assert!(
+        last.hip.y > entry.hip.y + 1.0,
+        "the hip must be lowered to the feasible height, got {} vs entry {}",
+        last.hip.y,
+        entry.hip.y
+    );
+}
+
+#[test]
+fn the_hip_height_slew_limits_a_landing_step() {
+    let cfg = cfg0();
+    let outs = run_stride(&cfg);
+    let max_step = 320.0 / 90.0 + 1e-3;
+    for w in outs.windows(2) {
+        let dy = (w[1].pose.hip.y - w[0].pose.hip.y).abs();
+        assert!(dy <= max_step, "hip y stepped {dy} px in one tick (max {max_step})");
+    }
+}
