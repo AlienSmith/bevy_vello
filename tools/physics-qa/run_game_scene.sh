@@ -69,7 +69,7 @@ DEFAULTS=(
   "GAME=1" "BALL=1" "BALL_BURST=1" "SNOW=1"
   "SNOW_LAYER=40" "GAME_MAX_BALLS=3"
   "BALL_LUMP=0.22" "SNOW_ROUGH=0.5"
-  "CAM_FOLLOW=xy" "TERRAIN_DEBUG=0" "SNOW_DEBUG=0" "WIN_HIDDEN=1"
+  "CAM_FOLLOW=xy" "TERRAIN_DEBUG=0" "SNOW_DEBUG=0" "WIN_HIDDEN=0"
   # An interactive scene has no script to end it, so give it a backstop.
   "RUN_SECS=${RUN_SECS:-120}"
 )

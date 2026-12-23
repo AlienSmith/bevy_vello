@@ -86,7 +86,7 @@ So the **apex of a jump is the minimum `P3y`** (not the maximum).
 | --- | --- |
 | `gait_l`, `gait_r` | `0` = stance, `1` = swing |
 | `mode` | `standing`, `walking`, `boost`, `jump`, `learned` |
-| `grounded` | `1` = supported, `0` = airborne |
+| `grounded` | `1` = supported (a foot collider is in contact, debounced), `0` = airborne. This is the CSV's support flag, **not** the joint guard's `armed` state — see **Joint guard** below |
 
 ### Measured attitude
 
@@ -310,7 +310,7 @@ snow/terrain work (`walker_qa/src/snow.rs`):
 | `snow: deposit backlog building (budget N px²/tick): K op(s) waiting` / `snow: deposit backlog drained` | `DEPOSIT_BUDGET` gating; both `Deposit` and `Cover` are area requests in the backlog |
 | `snow: deposited ...`, `snow: piece deposited ...`, `snow: splash deposited ...` | local ball/piece/bit landings |
 | `snow: hand dig ...`, `snow: foot compaction ...` | hand scoop and foot press |
-| `joint guard miss #N: ...` | joint-guard fallback; unrelated to the CSV streams |
+| `joint guard miss #N: ...` | a motion-ray crossing whose traced hit was rejected (plane/height reject), so no plane was armed that tick; not a count of swing/airborne or every unarmed tick — see **Joint guard** below |
 
 Counting `snow: trigger` lines: `grep -c "snow: trigger"` also counts the
 `snow: trigger window` line, so the per-tick count is
@@ -325,6 +325,57 @@ feet/hip rise and airborne fraction from the walker CSV (`P3y`,
 `(PLLLy+PRLLy)/2`, `grounded`). It exits non-zero if the feet rise is below
 `RISE_MIN` (default 20 px) or the airborne fraction exceeds `MAX_AIR` (default
 0.30); `--stand` switches to the standing scenario.
+
+### Joint guard: `marked`, `disabled`, and `armed` (`GUARD_LOG=1`)
+
+The main CSV has **no per-tick guard columns**. Per-tick guard state comes from
+the log when `GUARD_LOG=1`; `walker_qa::log_foot_guards` prints it every 3rd
+fixed tick:
+
+```text
+GUARD t=3.600 L armed=0 disabled=0 marked=1 R armed=0 disabled=0 marked=1
+```
+
+A foot has only **two** collision paths to choose from: the collider-based
+(non-CCD) soft-collision response, or the joint guard (a line-trace CCD contact
+plane on a `contact_guarded` particle). The choice is **static**: in the v10
+rig both feet (`PLLL`/`PRLL`) are marked `contact_guarded`, so the
+collider-based path is skipped for them on every frame; `JOINT_GUARD=1` enables
+the guard, and the only runtime release is the controller's `guard_disabled`
+(set only by the simple jump near full extension, `jump_guard_system`). The
+three log fields are different things:
+
+| field | source | meaning |
+| --- | --- | --- |
+| `marked` | `Particle.contact_guarded` | static rig flag: this particle is assigned to the joint-guard path |
+| `disabled` | `VelloParticle.guard_disabled` | controller release for this tick (jump near full extension); `0` throughout mocap and walking |
+| `armed` | `VelloParticle.guard_armed` | a line-trace contact plane resolved and was armed for this particle **this tick** |
+
+**Do not conflate `armed` with `marked`/`disabled`, and do not read `armed=0`
+as "the foot switched to collider collision" or "the guard is off".**
+
+- `armed` is a *contact-plane presence* bit, not a collision-mode switch. The
+  guard is one-shot per frame: `arm_particle_guards` arms only from a ray hit
+  resolved that tick, and `emit_particle_guard_rays` traces a motion segment
+  only when the particle moves. A swing foot or a body in flight has no ground
+  plane to arm — `armed=0` there is expected and says nothing about the guard
+  being disabled. The feet are still on the CCD path.
+- `grounded` is debounced foot-**collider** contact (`contacts_for_feet` →
+  `Fiction::grounded`), not `guard_armed`. `grounded=1` does not imply
+  `armed=1`, and `armed=0` does not mean the foot is airborne.
+- A planted foot can also read `armed=0` on ticks its ray does not cross a
+  surface (a resting foot emits a zero-length motion segment and the one-frame
+  anchor ray can miss). On this engine checkout the static `contact_guarded`
+  skip means such a frame has no ground response for that joint at all (the
+  guard "limbo" in `plans/snow-ground-handover.md`). That is still the
+  CCD-assigned path, not the collider path.
+- For "is the guard enabled on the foot?", read `marked=1` and `disabled=0`.
+  Use `armed` only for "is a traced contact plane present this tick?".
+- `joint guard miss #N` is separate again: it counts motion-ray crossings whose
+  traced hit was rejected, not swing/airborne ticks and not every unarmed tick.
+- The arm pass also logs `[guard t=N] armed=K states=S ...`; `K` counts all
+  guarded particles armed that tick (v10 marks 4: both feet and both knees, so
+  `states=4`), not a per-foot boolean.
 
 ## Cross-file timing and plotting notes
 
