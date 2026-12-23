@@ -42,6 +42,7 @@
 #   tools/physics-qa/run_throw_scene.sh paint SNOW=0        # burst + paint, no snow layer
 #   tools/physics-qa/run_throw_scene.sh rings --rings       # also render the outline strip
 #
+#   tools/physics-qa/run_throw_scene.sh hit_player BALL_SPAWN=1 BALL_LAYER=enemy BALL_HIT_FORCE=3
 # --visible  captures frames with ffmpeg (x11grab) into tmp/walker_qa/<TAG>_frames/
 #            (the window itself is already open by default). Needs a DISPLAY;
 #            CAP_FPS / CAP_FRAMES / CAP_DELAY / CAP_SIZE override the capture.
