@@ -35,6 +35,7 @@ mod command;
 mod config;
 mod hop;
 mod jump_gait;
+mod lower;
 mod machine;
 mod math;
 mod mocap;
