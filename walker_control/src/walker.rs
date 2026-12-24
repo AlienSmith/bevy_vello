@@ -280,6 +280,7 @@ pub fn control_stage(w: &mut Walker) {
     let jump_done = w.controller.jump_finished();
     let air_done = w.controller.airborne_finished();
     let mocap_done = w.controller.mocap_finished();
+    let recover_done = w.controller.recover_finished();
     let mode = w
         .state
         .decide(w.command, &w.observer.fiction, &w.config.control, dt);
@@ -321,9 +322,30 @@ pub fn control_stage(w: &mut Walker) {
     };
 
     // Hand back from a mocap clip once it has played out: to the gait if a move
-    // is held, otherwise to standing (which eases the last commanded pose into
-    // the rest stance).
+    // is held, otherwise to the **recovery**, which steps the feet into the
+    // mutual pose one at a time (a clip can end in a lunge; easing both feet at
+    // once slides them with nothing planted). Standing takes over after it.
     let mode = if mocap_done && w.state.mode == LocoMode::Mocap {
+        let move_threshold = w.config.control.move_threshold;
+        let held = w
+            .command
+            .map_or(false, |c| c.is_move(move_threshold) && !c.mocap);
+        let next = if held {
+            LocoMode::Walking
+        } else {
+            LocoMode::Recover
+        };
+        w.state.mode = next;
+        w.state.since = 0.0;
+        next
+    } else {
+        mode
+    };
+
+    // The recovery reached the mutual pose: stand (or walk, if a move is held).
+    // The stance it hands over is already the rest stance, so the standing
+    // settle is a no-op.
+    let mode = if recover_done && w.state.mode == LocoMode::Recover {
         let move_threshold = w.config.control.move_threshold;
         let held = w
             .command

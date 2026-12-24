@@ -9,6 +9,7 @@ use super::config::ControlConfig;
 use super::hop::HopCtrl;
 use super::jump_gait::SimpleJumpCtrl;
 use super::output::ControlOut;
+use super::recover::RecoverCtrl;
 use super::standing::StandingCtrl;
 use super::step::Step;
 use super::walk::WalkingCtrl;
@@ -41,6 +42,9 @@ pub enum Controller {
     /// A mocap clip played through the pose seam ([`MocapCtrl`](super::MocapCtrl)).
     /// Built by `control_stage` (it needs the clip); `for_mode` has none.
     Mocap(super::mocap::MocapCtrl),
+    /// The recovery to the mutual pose ([`RecoverCtrl`](super::RecoverCtrl)):
+    /// one support-preserving step at a time after a clip that ended elsewhere.
+    Recover(RecoverCtrl),
 }
 
 impl Controller {
@@ -76,6 +80,7 @@ impl Controller {
             LocoMode::Airborne => Controller::Airborne(AirborneCtrl::default_from_lower()),
             // No clip available here: stand. `control_stage` builds the real one.
             LocoMode::Mocap => Controller::Standing(StandingCtrl::new(lower)),
+            LocoMode::Recover => Controller::Recover(RecoverCtrl::new(lower)),
         }
     }
 
@@ -101,6 +106,7 @@ impl Controller {
             Controller::Airborne(c) => c.step(cmd, fiction, cfg, dt, facing),
             Controller::JumpResidual(c) => c.step(cmd, fiction, cfg, dt, facing),
             Controller::Mocap(c) => c.step(cmd, fiction, cfg, dt, facing),
+            Controller::Recover(c) => c.step(cmd, fiction, cfg, dt, facing),
         }
     }
 
@@ -117,6 +123,7 @@ impl Controller {
             Controller::Airborne(c) => c.mode(),
             Controller::JumpResidual(c) => c.mode(),
             Controller::Mocap(c) => c.mode(),
+            Controller::Recover(c) => c.mode(),
         }
     }
 
@@ -209,6 +216,15 @@ impl Controller {
     pub fn mocap_finished(&self) -> bool {
         match self {
             Controller::Mocap(c) => c.done(),
+            _ => false,
+        }
+    }
+
+    /// Whether the recovery reached the mutual pose (or its bound) and the body
+    /// should be handed back (`true` only for [`Controller::Recover`]).
+    pub fn recover_finished(&self) -> bool {
+        match self {
+            Controller::Recover(c) => c.done(),
             _ => false,
         }
     }
@@ -630,6 +646,10 @@ impl LocoState {
             // The clip owns the body until it has played out; the control stage
             // hands back (see `Controller::mocap_finished`).
             (LocoMode::Mocap, _) => LocoMode::Mocap,
+            // The recovery owns the body while it steps to the mutual pose; the
+            // control stage hands back once it converges (see
+            // `Controller::recover_finished`).
+            (LocoMode::Recover, _) => LocoMode::Recover,
             // Start a clip from a quiet stance: on the press (rising edge), or
             // after the standing settle when the launch gate is on.
             (LocoMode::Standing, Some(_)) if mocap_launch => LocoMode::Mocap,

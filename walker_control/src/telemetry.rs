@@ -180,6 +180,7 @@ pub fn mode_name(mode: LocoMode) -> &'static str {
         LocoMode::SimpleJump => "simple_jump",
         LocoMode::Airborne => "airborne",
         LocoMode::Mocap => "mocap",
+        LocoMode::Recover => "recover",
     }
 }
 

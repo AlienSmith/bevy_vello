@@ -51,6 +51,10 @@ const ROOT_Y_V_MAX: f32 = 200.0;
 /// not step the strut rest length.
 const HIP_SLEW_V_MAX: f32 = 320.0;
 const ROOT_SLEW_V_MAX: f32 = 320.0;
+/// Horizontal band around the latched plant in which a contact may become a
+/// stance: a mid-swing floor graze short of the plant must not latch there, or
+/// the next step starts from the wrong place.
+const LAND_TOL_X: f32 = 6.0;
 
 /// What the source asks the hip to hold this tick.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -155,6 +159,11 @@ impl LowerDriver {
         self.stance[i]
     }
 
+    /// The longest chord a swing plant may ask for, px (the reach fraction).
+    pub fn max_reach(&self) -> f32 {
+        self.reach * REACH_FRACTION
+    }
+
     /// The world pin of a stance leg (the anchor a source may read, e.g. to
     /// reconstruct the root x).
     pub fn pin(&self, i: usize) -> Option<Vec2> {
@@ -203,8 +212,8 @@ impl LowerDriver {
                 LegRequest::Stance => {
                     if self.stance[i] {
                         // Held: a stance pin does not move (a new request is ignored).
-                    } else if contact[i] {
-                        // Contact is the truth: latch the measured position.
+                    } else if contact[i] && self.at_plant(i, fiction) {
+                        // Contact at the plant is the truth: latch the measured position.
                         self.stance[i] = true;
                         self.pin[i] = fiction.feet[i].pos;
                         self.surface[i] = fiction
@@ -305,7 +314,14 @@ impl LowerDriver {
                 self.swing_t[i] += dt.max(0.0);
                 let u = (self.swing_t[i] / self.swing_ts).clamp(0.0, 1.0);
                 swing_done[i] = u >= 1.0;
-                let p = self.swing_point(self.swing_from[i], plant, u, fiction, cfg);
+                let p = self.swing_point(
+                    self.swing_from[i],
+                    plant,
+                    u,
+                    fiction.feet[i].pos.x,
+                    fiction,
+                    cfg,
+                );
                 feet[i] = self.clamp_reach(hip_t, p);
                 plan[i] = plant;
             } else {
@@ -326,15 +342,31 @@ impl LowerDriver {
         }
     }
 
+    /// Whether the measured foot is at its latched plant (within the landing
+    /// band). With no plant latched the foot is free to latch anywhere.
+    fn at_plant(&self, i: usize, fiction: &Fiction) -> bool {
+        match self.swing_plant[i] {
+            Some(plant) => (fiction.feet[i].pos.x - plant.x).abs() <= LAND_TOL_X,
+            None => true,
+        }
+    }
+
     /// Where the swinging foot is commanded at progress `u` (0..1): the straight
     /// line from `from` to `to` (a smoothstep in x and y), lifted by a sine bell
     /// that clears the highest ground between the two columns plus the step
-    /// height.
+    /// height, and held just above the ground until the measured foot has
+    /// actually arrived at the plant.
+    ///
+    /// The arrival hold matters: with the bell at zero at `u = 1` a foot that is
+    /// still short of the plant would be pressed onto the floor and floor
+    /// friction would stop it a few px short of the plant (measured: 7 px short,
+    /// never latching).
     fn swing_point(
         &self,
         from: Vec2,
         to: Vec2,
         u: f32,
+        measured_x: f32,
         fiction: &Fiction,
         cfg: &ControlConfig,
     ) -> Vec2 {
@@ -346,9 +378,13 @@ impl LowerDriver {
             .max_ground_between(from.x, to.x)
             .map(|top| (from.y.min(to.y) - top).max(0.0))
             .unwrap_or(0.0);
-        let amp = need + self.step_height.max(cfg.swing_clearance).max(0.0);
+        let step = self.step_height.max(cfg.swing_clearance).max(0.0);
+        let amp = need + step;
         let bell = (std::f32::consts::PI * u).sin().max(0.0);
-        Vec2::new(x, base_y - amp * bell)
+        let band = LAND_TOL_X * 2.0;
+        let arrival = (1.0 - (measured_x - to.x).abs() / band).clamp(0.0, 1.0);
+        let hold = 0.5 * step * (1.0 - arrival);
+        Vec2::new(x, base_y - amp * bell - hold)
     }
 
     /// Clamp a single foot target onto the leg's reach circle around the hip.
@@ -487,6 +523,36 @@ mod tests {
             Some(Vec2::new(-58.0, -52.0)),
             "the pin is measured"
         );
+    }
+
+    #[test]
+    fn a_mid_swing_contact_short_of_the_plant_does_not_latch() {
+        let cfg = ControlConfig::default();
+        let dt = 1.0 / 90.0;
+        let mut d = driver();
+        let mut f = flat();
+        d.step(&both_stance(), &f, &cfg, dt);
+        let plant = Vec2::new(-80.0, -52.0);
+        let mut swing = both_stance();
+        swing.legs[0] = LegRequest::Swing(plant);
+        d.step(&swing, &f, &cfg, dt);
+
+        // The foot grazes the floor mid-swing, well short of the plant.
+        f.feet[0].pos = Vec2::new(-55.0, -52.0);
+        f.feet[0].touching = true;
+        let mut land = swing;
+        land.legs[0] = LegRequest::Stance;
+        let out = d.step(&land, &f, &cfg, dt);
+        assert!(
+            !out.stance[0],
+            "a graze short of the plant must not become a stance"
+        );
+
+        // At the plant, the same request latches.
+        f.feet[0].pos = Vec2::new(-78.0, -52.0);
+        let out = d.step(&land, &f, &cfg, dt);
+        assert!(out.stance[0], "contact at the plant latches");
+        assert_eq!(d.pin(0), Some(Vec2::new(-78.0, -52.0)));
     }
 
     #[test]

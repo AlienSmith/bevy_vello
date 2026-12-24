@@ -156,6 +156,11 @@ pub enum LocoMode {
     /// action played from 2D keys. Entered from standing/walking on a
     /// [`Command::mocap`], hands back when the clip has played out.
     Mocap,
+    /// The **recovery to the mutual pose** ([`crate::control::RecoverCtrl`]):
+    /// a support-preserving step routine entered when a mocap clip hands back
+    /// from a stance that is not the mutual pose. Owns the body until it
+    /// converges, then hands to Standing.
+    Recover,
 }
 
 impl Default for LocoMode {
