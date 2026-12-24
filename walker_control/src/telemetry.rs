@@ -386,6 +386,9 @@ impl TickRecord {
             (walker_mocap::EventKind::Release, Some(0)) => "release_l",
             (walker_mocap::EventKind::Release, Some(_)) => "release_r",
             (walker_mocap::EventKind::Release, None) => "release",
+            (walker_mocap::EventKind::Dig, Some(0)) => "dig_l",
+            (walker_mocap::EventKind::Dig, Some(_)) => "dig_r",
+            (walker_mocap::EventKind::Dig, None) => "dig",
         });
     }
 

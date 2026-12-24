@@ -268,6 +268,7 @@ pub fn observe_system(
         observe_stage(
             &mut walker,
             &rig.handles,
+            rig.arms.as_ref(),
             entity,
             &particles,
             &colliders,

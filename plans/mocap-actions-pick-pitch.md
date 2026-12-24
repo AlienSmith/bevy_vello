@@ -171,33 +171,36 @@ Move the pitch-specific hand logic out of `ClipUpper` into `PitchCtrl::hand_offs
   - Extend the sample/`Fiction` with e.g. `arms: [Option<ArmSample>; 2]` (shoulder,
     hand; `None` on a rig without arms, so every existing no-arm test/fixture
     defaults unchanged).
-- **Surface.** The snow ground blocks are `Scenery` colliders whose top is the
-  compressed snow surface ([`block_band_collider`](../walker_qa/src/snow.rs:1293)), and
-  [`probe_stage`](../walker_control/src/walker.rs:239) already traces `Scenery` into
-  `Fiction.terrain` (the QA terrain log shows the snow surface, ~309–312). So
-  `fiction.terrain.surface_near(x)` is the live support under the hand column, with
-  [`support::surface_ref`](../walker_control/src/control/support.rs:83) as the
-  unknown-column fallback (the mutual floor). A host-injected probe is only needed
-  if snow ever falls outside the terrain probe window; not in the first cut.
+- **Surface.** The feet stand on the **compressed** support (`Fiction.terrain`,
+  traced from the `Scenery` snow colliders); the **visible** snow top is higher (a
+  `SOFT_CAP_DEPTH` soft layer plus the hard cap, and the local footprint). So the
+  host publishes a second grid: `Fiction::surface`, filled each tick by the QA
+  (`snow.rs::fill_snow_surface`) from `Snow::column_depth` on the terrain outline
+  (`visible_top(x)`), and kept across ticks by `Observer::publish_surface`. Columns
+  with no snow stay unknown, so the reader falls back to `Fiction::terrain`.
+  - `Fiction::arms: [Option<ArmSample>; 2]` (shoulder + hand) is sampled in
+    `observe_stage` from `WalkerRig.arms` (`ArmHandles::live`); `None` on a rig
+    without arms, so every existing no-arm fixture is unchanged.
 
 ### 6.2 Hand-to-surface
 
-During the **dig phase** of the clip (a spec window in clip seconds, default derived
-from the clip's own hand minimum — the authored scoop point, ~frame 24 here):
+During the **dig phase** of the clip (a spec window in clip seconds around
+`PickSpec::dig_t`, default the clip's deepest body bend — the bottom of the reach —
+faded in over `dig_in` and out over `dig_out`):
 
-1. `authored` = the clip hand key (arm lengths, facing-mirrored) → world target
-   `p = shoulder + authored` (the measured shoulder from `Fiction`).
-2. `surface = support::surface_ref(terrain, p.x, fallback)`.
-3. Desired hand height `hand_y = surface - hand_radius` (spec, e.g. hand/snow radius).
-4. `dy = (hand_y - p.y) * w_phase`, where `w_phase` is a smoothstep in over the
-   descent and out over the retract, so wind-up and retract keys are untouched.
-5. Apply `dy` to the authored offset's y (Vello y-down), then **clamp the chord to
-   the arm reach** (`arm_len * 0.98`, from the spec/config) and **rate-limit** it, so
-   the hand cannot teleport between ticks.
-6. **Latch the surface at the dig entry** (the first tick the phase weight crosses the
-   entry threshold, or the hand reaches the surface) and hold the latched target
-   until the phase ends. The dig empties the snow under the hand, so a live re-query
-   would chase the hole — the same lesson as `DigLatch`.
+1. `authored` = the clip hand key (px, character frame) → world target
+   `world_x = shoulder.x + authored.x * fwd`, `authored_y = shoulder.y + authored.y`
+   (the measured shoulder from `Fiction::arms`).
+2. `surface` = `surface_at(world_x)`: `Fiction::surface` if published, else
+   `Fiction::terrain`, else `hip.y + depth`; `want = surface + PickSpec::dig_depth`.
+3. **Never below the surface** (deep snow): `capped = min(authored_y, want)` — the
+   hand stops at the snow top instead of burying.
+4. **Reach it from above** (thin snow / bare floor): during the phase the hand is
+   pulled down to `want` from `capped` by the phase weight `w`.
+5. The y offset is **rate-limited** (`HAND_SLEW_V_MAX`) and the chord **clamped to
+   the arm reach** (`arm_len * 0.98`), so the hand cannot step.
+6. **Latch the surface once the dig is armed** (`w >= 0.5`) and hold it: the dig
+   empties the snow under the hand, so a live re-query would chase the hole.
 
 If the required drop exceeds the arm reach, the deficit is left to the body (torso
 lean / hip lowering) in a follow-up; the first cut keeps the authored lean and clamps
@@ -205,17 +208,19 @@ the hand.
 
 ### 6.3 Dig event
 
-- Add `EventKind::Dig` in [`walker_mocap/src/anim.rs`](../walker_mocap/src/anim.rs:82)
+- `EventKind::Dig` in [`walker_mocap/src/anim.rs`](../walker_mocap/src/anim.rs:82)
   (serde `"dig"`; backwards compatible — clips without it are unaffected).
-- `PickCtrl` synthesizes one `Dig` event per clip when the phase weight reaches the
-  scoop point (latched). It flows through the existing `FiredEvent` path, so it
-  carries the measured hand position/velocity and prints/logs like `Release`.
+- `PickCtrl` synthesizes one `Dig` event per clip when the **measured** hand reaches
+  the latched surface during the armed phase (`w >= 0.5`, `arm.hand.y >= surface`) —
+  contact is truth. It flows through the existing `FiredEvent` path, so it carries
+  the measured hand position/velocity and logs like `Release`.
 - Telemetry [`write_event`](../walker_control/src/telemetry.rs:384) maps
   `(Dig, Some(0))` → `dig_l`, `(Dig, Some(_))` → `dig_r`, `(Dig, None)` → `dig`.
-- QA [`dig_hands`](../walker_qa/src/snow.rs:1238) becomes a listener: the dig is
-  triggered by the `Dig` event (hand position from the event's measured hand), while
-  `DigLatch` / the `scoop.window` remain as the physical guard/accounting. `game.rs`
-  keeps the launch and the inventory accounting (`resolve`).
+- QA [`dig_hands`](../walker_qa/src/snow.rs:1238) is now a listener: it digs at the
+  event's measured `hand_pos` (the `DigLatch` positional hysteresis is gone — the
+  controller's one-shot latch owns "once per clip"). `scoop.window` / `PickScoop`
+  still credit the scoop at the apply point, and `game.rs` keeps the launch and
+  inventory accounting (`resolve`).
 
 ### 6.4 Verification
 

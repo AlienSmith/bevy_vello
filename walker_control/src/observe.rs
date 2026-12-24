@@ -98,6 +98,23 @@ pub struct Fiction {
     /// adapter; **all-unknown** until the first sample arrives, which is the
     /// "no terrain information ⇒ today's flat-floor behaviour" state.
     pub terrain: TerrainGrid,
+    /// The **visible surface** grid, host-filled (e.g. the drawn snow top), for
+    /// actions that must reach what is seen rather than what the feet stand on.
+    /// `terrain` is the compressed support under the feet; this is the top a
+    /// hand digs. **All-unknown** unless the host fills it; readers fall back
+    /// to `terrain`.
+    pub surface: TerrainGrid,
+    /// Measured arm `[left, right]`: the shoulder and hand particles, when the
+    /// rig has arm handles. Filled by `observe_stage`; `None` on a rig without
+    /// arms and in every fixture that does not set it.
+    pub arms: [Option<ArmSample>; 2],
+}
+
+/// One measured arm: the shoulder and hand particle positions (Vello y-down).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ArmSample {
+    pub shoulder: Vec2,
+    pub hand: Vec2,
 }
 
 impl Default for Fiction {
@@ -117,6 +134,8 @@ impl Default for Fiction {
             body_contact: false,
             feet_guarded: [false; 2],
             terrain: TerrainGrid::default(),
+            surface: TerrainGrid::default(),
+            arms: [None; 2],
         }
     }
 }
@@ -398,6 +417,10 @@ pub struct Observer {
     /// ([`Self::sample_terrain`]). Lives here rather than only in the fiction
     /// because it is *state across ticks* — the fiction is its snapshot.
     pub terrain: TerrainGrid,
+    /// The host-published **visible surface** grid (see [`Fiction::surface`]),
+    /// kept here so it survives the per-tick fiction rebuild; the host calls
+    /// [`Self::publish_surface`] whenever it has something newer.
+    pub surface: TerrainGrid,
 }
 
 /// The unfiltered signal behind the current [`Fiction`]. Telemetry only;
@@ -534,9 +557,27 @@ impl Observer {
             body_contact: s.body_contact,
             feet_guarded: [s.feet[0].guarded, s.feet[1].guarded],
             terrain: self.terrain,
+            surface: self.surface,
+            arms: self.fiction.arms,
         };
         self.fiction = fiction;
         fiction
+    }
+
+    /// Publish the host's **visible surface** grid (e.g. the drawn snow top) for
+    /// hand actions; stamped into the current fiction snapshot and kept across
+    /// ticks (a grid centred on the hip, like the terrain window). The observer
+    /// never traces it — the host owns it — so an unfilled grid stays unknown
+    /// and readers fall back to [`Fiction::terrain`].
+    pub fn publish_surface(&mut self, surface: TerrainGrid) {
+        self.surface = surface;
+        self.fiction.surface = surface;
+    }
+
+    /// Record the measured arm particles (shoulder + hand) into the current
+    /// fiction snapshot; `None` = the rig has no arm handles.
+    pub fn publish_arms(&mut self, arms: [Option<ArmSample>; 2]) {
+        self.fiction.arms = arms;
     }
 
     /// Stamp one traced column into the grid and re-expose it through the

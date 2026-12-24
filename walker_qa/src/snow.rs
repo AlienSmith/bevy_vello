@@ -71,7 +71,9 @@ use bevy_vello::{
     vello::{kurbo, peniko},
     VelloCollider, VelloScene, VelloSceneBundle,
 };
-use walker_control::{control::LocoMode, plugin::WalkerRig, walker::Walker};
+use walker_control::plugin::{WalkerControlSet, WalkerRig};
+use walker_control::terrain_grid::{TerrainGrid, GRID_TRACES};
+use walker_control::walker::Walker;
 
 use walker_snow::{Bounds, Cell, GroundBlock, GroundOp, Snow, Terrain, DEFAULT_CELL};
 
@@ -138,13 +140,6 @@ const DIG_RADIUS: f32 = 16.0;
 /// (`πr²` ≈ 804 at the default radius) so the scoop is a handful rather than a
 /// hole to the ground; `SNOW_DIG_VOLUME` overrides it.
 const DIG_VOLUME: f32 = 400.0;
-/// A hand counts as inside the drawn snow above this sampled occupancy. The
-/// pickup's hand crosses the bilinear fringe (total ≈ 0.17) well before it is
-/// really in the snow; 0.3 waits until it is a little inside so the scoop has
-/// snow to take.
-const DIG_ENTER_EPS: f32 = 0.3;
-/// How far a hand must rise above its dig point before it may dig again, px.
-const DIG_REARM_ABOVE: f32 = 20.0;
 /// Half-width, in 2 px outline samples, of the tent filter applied to the snow
 /// depth before drawing it. The cells make prints and dug lips change by a whole
 /// cell over one sample gap; the filter turns those walls into short slopes so
@@ -339,6 +334,14 @@ impl Plugin for SnowPlugin {
             dig_hands
                 .after(update_constraint_world)
                 .before(run_gpu_collision),
+        )
+        // The pick aims its hand at the visible snow: publish the drawn top to
+        // the walkers after Observe and before Control.
+        .add_systems(
+            FixedUpdate,
+            fill_snow_surface
+                .after(WalkerControlSet::Observe)
+                .before(WalkerControlSet::Control),
         )
         .add_systems(Update, paint_snowball);
     }
@@ -1188,87 +1191,81 @@ fn compact_feet(
     }
 }
 
-/// One hand's dig hysteresis. A hand digs once on entering the drawn snow, then
-/// stays disarmed until it is out of the snow and has risen clear of the hole
-/// it made (the dig empties the sample at the hand while the hand is still
-/// down, so "inside" alone cannot gate a re-arm).
-#[derive(Debug, Clone, Copy)]
-struct DigLatch {
-    armed: bool,
-    dig_y: f32,
-}
-
-impl Default for DigLatch {
-    fn default() -> Self {
-        Self {
-            armed: true,
-            dig_y: f32::INFINITY,
+/// The drawn snow top at world `x` (physics y-down), or `None` where the column
+/// carries no snow. The terrain outline is the base the snow sits on; the
+/// visible thickness is the column depth above that base along its normal.
+fn visible_top(snow: &Snow, x: f32) -> Option<f32> {
+    for samples in snow.terrain().outlines() {
+        for w in samples.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            if x < a.p.x.min(b.p.x) || x > a.p.x.max(b.p.x) {
+                continue;
+            }
+            let dx = b.p.x - a.p.x;
+            let t = if dx.abs() < 1e-6 {
+                0.0
+            } else {
+                (x - a.p.x) / dx
+            };
+            let p = a.p.lerp(b.p, t);
+            let n = a.n.lerp(b.n, t);
+            let depth = snow.column_depth(p);
+            if depth > 0.0 {
+                return Some(p.y + n.y * depth);
+            }
+            // A column with no snow stays unknown so the reader falls back to
+            // the support grid.
+            return None;
         }
     }
+    None
 }
 
-impl DigLatch {
-    /// Should this hand dig now? Re-arms on a risen, out-of-snow hand.
-    fn wants_dig(&mut self, inside: bool, hand_y: f32) -> bool {
-        if !self.armed && !inside && hand_y <= self.dig_y - DIG_REARM_ABOVE {
-            self.armed = true;
+/// Publish the **visible** snow surface to each walker for the mocap actions
+/// (the pick aims its hand at what is seen, not at the compressed support the
+/// feet stand on). Runs after Observe and before Control, so the same tick's
+/// control step reads it; columns without snow stay unknown.
+fn fill_snow_surface(layer: Option<Res<SnowLayer>>, mut walkers: Query<&mut Walker>) {
+    let Some(layer) = layer else {
+        return;
+    };
+    for mut w in &mut walkers {
+        let hip_x = w.observer.fiction.hip.x;
+        let mut g = TerrainGrid::new(hip_x);
+        for i in 0..GRID_TRACES {
+            let x = TerrainGrid::column_x(g.trace_index(i));
+            let y = visible_top(&layer.snow, x);
+            g.sample(x, y);
         }
-        self.armed && inside
-    }
-
-    /// Consume the scoop and remember where it happened.
-    fn dug(&mut self, hand_y: f32) {
-        self.armed = false;
-        self.dig_y = hand_y;
+        w.observer.publish_surface(g);
     }
 }
 
-/// Ask for a scoop when the acting hand enters the drawn snow.
+/// Ask for a scoop when the pick controller fires its `Dig` event.
 ///
-/// The pickup clip has no clip event (its hand speed is below the release
-/// detector's threshold), so the action is recognised positionally: while the
-/// walker is in `LocoMode::Mocap`, the acting hand (right by default;
-/// `SNOW_DIG_HAND=left` for a mirrored clip) requests one brush where it is.
-///
-/// This system only decides *whether the hand is digging*. What the brush took is
-/// answered at the apply point, which is also where the scoop gets credited — before,
-/// the request assumed it would get the whole volume and simply hoped the dig
-/// delivered it. Hand positions are already physics y-down, the same frame as the
-/// grid.
-fn dig_hands(
-    layer: Option<Res<SnowLayer>>,
-    ops: Option<Res<GroundOps>>,
-    rigs: Query<(Entity, &WalkerRig, &Walker)>,
-    particles: Query<&VelloParticle>,
-    mut latches: Local<HashMap<(Entity, usize), DigLatch>>,
-) {
+/// The controller owns *when* (its measured hand reached the latched surface
+/// during the dig phase — contact is truth) and *where* (the event carries the
+/// measured hand); the layer owns what a scoop removes. One dig per pickup
+/// clip: the latch is the controller's, not a positional hysteresis here.
+/// Hand positions are already physics y-down, the same frame as the grid.
+fn dig_hands(layer: Option<Res<SnowLayer>>, ops: Option<Res<GroundOps>>, walkers: Query<&Walker>) {
     let (Some(layer), Some(ops)) = (layer, ops) else {
         return;
     };
     let (radius, volume) = (layer.dig_radius, layer.dig_volume);
-    for (entity, rig, walker) in &rigs {
-        if walker.state.mode != LocoMode::Mocap {
-            continue;
-        }
-        let Some((left, right)) = rig.arms else {
-            continue;
-        };
-        let slot = layer.dig_hand;
-        let arm = if slot == 0 { left } else { right };
-        let Ok(p) = particles.get(arm.parts[3]) else {
+    for walker in &walkers {
+        let Some(ev) = walker
+            .fired
+            .iter()
+            .find(|f| f.kind == walker_mocap::EventKind::Dig)
+        else {
             continue;
         };
-        let hand = p.particle.pos;
-        let inside = layer.snow.sample(hand).total() > DIG_ENTER_EPS;
-        let latch = latches.entry((entity, slot)).or_default();
-        if !latch.wants_dig(inside, hand.y) {
+        let hand = ev.hand_pos;
+        if !hand.is_finite() {
             continue;
         }
-        // `wants_dig` already requires the hand to be in drawn snow, judged on the
-        // field as the last tick left it. A fringe touch with nothing under the brush
-        // does not consume the latch, so the hand can dig on a later frame — the
-        // removal it turns out to have taken is answered at the apply point.
-        latch.dug(hand.y);
+        let slot = ev.limb.map(|l| l as usize).unwrap_or(layer.dig_hand);
         ops.push(
             GroundSource::Hand { slot },
             GroundOp::Dig {
@@ -1657,7 +1654,7 @@ fn smooth_open(points: &[Vec2], iterations: usize) -> Vec<Vec2> {
 
 #[cfg(test)]
 mod tests {
-    use super::{smooth_depths, smooth_open, DigLatch};
+    use super::{smooth_depths, smooth_open};
     use bevy::prelude::Vec2;
 
     #[test]
@@ -1811,33 +1808,5 @@ mod tests {
         // The square corner is cut: a sample crosses into the inside of it.
         assert!(s.iter().any(|p| p.x < 9.9 && p.y > 0.1), "{s:?}");
         assert!(s.iter().all(|p| p.x <= 10.0 + 1e-4 && p.y <= 10.0 + 1e-4));
-    }
-
-    #[test]
-    fn one_scoop_per_descent_and_a_risen_rearm() {
-        let mut latch = DigLatch::default();
-        assert!(latch.wants_dig(true, 300.0), "first entry digs");
-        latch.dug(300.0);
-
-        // Still inside (or in the hole it just made): no second scoop.
-        assert!(!latch.wants_dig(true, 305.0));
-        // Outside but only 19 px up: still disarmed.
-        assert!(!latch.wants_dig(false, 281.0));
-        // 20 px up and out: re-armed this tick, but not inside, so no dig.
-        assert!(!latch.wants_dig(false, 280.0));
-        // A new descent digs again.
-        assert!(latch.wants_dig(true, 280.0));
-    }
-
-    #[test]
-    fn a_rise_while_still_inside_does_not_rearm() {
-        let mut latch = DigLatch::default();
-        assert!(latch.wants_dig(true, 300.0));
-        latch.dug(300.0);
-
-        assert!(!latch.wants_dig(true, 270.0), "still buried");
-        // Once out at the same height, the rise counts and re-arms.
-        assert!(!latch.wants_dig(false, 270.0));
-        assert!(latch.wants_dig(true, 270.0));
     }
 }

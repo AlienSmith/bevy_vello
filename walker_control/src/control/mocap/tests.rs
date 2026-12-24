@@ -5,11 +5,11 @@ use crate::control::command::Command;
 use crate::control::config::ControlConfig;
 use crate::control::output::{ControlOut, Impulse};
 use crate::control::test_support::*;
-use crate::observe::Fiction;
+use crate::observe::{ArmSample, Fiction};
 use glam::Vec2;
 use std::sync::Arc;
 use walker_math::LowerBodyConfig;
-use walker_mocap::{Anim2d, Frame2d};
+use walker_mocap::{Anim2d, EventKind, Frame2d};
 
 fn clip() -> Arc<Anim2d> {
     let mut a = Frame2d::default();
@@ -629,7 +629,10 @@ fn the_pick_action_plays_the_authored_hands() {
     let plain = run(MocapAction::Clip);
     assert_eq!(
         plain,
-        run(MocapAction::Pick(PickSpec { hand: 1 })),
+        run(MocapAction::Pick(PickSpec {
+            hand: 1,
+            ..Default::default()
+        })),
         "the pick leaves the authored hand alone"
     );
     assert_eq!(
@@ -637,6 +640,168 @@ fn the_pick_action_plays_the_authored_hands() {
         run(MocapAction::Pitch(PitchSpec::default())),
         "no release event: the pitch steer is a no-op"
     );
+}
+
+/// A pickup-like clip: the body bends (lean peaks mid-clip) and the right hand
+/// key sits near the idle pose, so the world hand descends with the bend — the
+/// dig is the bottom of the bend, not a hand key. No clip events.
+fn pick_clip() -> Arc<Anim2d> {
+    let frames = (0..11)
+        .map(|i| {
+            let t = i as f32 / 10.0;
+            let mut a = Frame2d::default();
+            a.lean = (std::f32::consts::PI * t).sin();
+            a.hands = [[0.3, 0.6], [0.3, 0.6]];
+            a.feet = [[-0.3, 0.9], [0.35, 0.9]];
+            a
+        })
+        .collect();
+    Arc::new(Anim2d {
+        name: "pick".into(),
+        source: "test".into(),
+        fps: 10.0,
+        frames,
+        events: Vec::new(),
+    })
+}
+
+type HandTrace = Vec<(Vec2, Vec2)>;
+
+/// Run the pick action with a **perfect-tracking** arm: the measured shoulder
+/// is fixed and the measured hand is the commanded offset from it. Returns the
+/// hand trace `(left, right)` per tick, the hands at the dig tick(s), the
+/// events and the dig count.
+fn run_pick(
+    surface_y: f32,
+    spec: PickSpec,
+) -> (HandTrace, HandTrace, Vec<walker_mocap::Event>, usize) {
+    let cfg = cfg0();
+    let shoulder = Vec2::new(0.0, -120.0);
+    let mut f = mutual_fiction(&cfg);
+    f.surface = flat_terrain(f.hip.x, surface_y);
+    f.terrain = flat_terrain(f.hip.x, -50.0);
+    let mut c = MocapActionCtrl::new(
+        pick_clip(),
+        &LowerBodyConfig::default(),
+        &MocapAction::Pick(spec),
+    );
+    let mut hands = Vec::new();
+    let mut at_dig = Vec::new();
+    let mut events = Vec::new();
+    let mut digs = 0usize;
+    for _ in 0..140 {
+        let o = c.step(&Command::mocap_clip(), &f, &cfg, 1.0 / 90.0, 1.0);
+        let (lh, rh) = (
+            o.pose.left_hand.map(|h| h.offset).unwrap_or_default(),
+            o.pose.right_hand.map(|h| h.offset).unwrap_or_default(),
+        );
+        hands.push((shoulder + lh, shoulder + rh));
+        f.arms[0] = Some(ArmSample {
+            shoulder,
+            hand: shoulder + lh,
+        });
+        f.arms[1] = Some(ArmSample {
+            shoulder,
+            hand: shoulder + rh,
+        });
+        for ev in c.take_events() {
+            events.push(ev);
+            if ev.kind == EventKind::Dig {
+                digs += 1;
+                at_dig.push((shoulder + lh, shoulder + rh));
+            }
+        }
+    }
+    (hands, at_dig, events, digs)
+}
+
+#[test]
+fn the_pick_holds_a_deep_snow_hand_at_the_surface_and_fires_one_dig() {
+    // The snow top (-80) is above the authored hand (-54): the hand must be
+    // clamped to the snow surface + dig_depth instead of burying. (The fixture
+    // shoulder is at -120, so both targets sit inside the 110 px arm reach.)
+    let spec = PickSpec {
+        hand: 1,
+        dig_t: Some(0.5),
+        dig_depth: 6.0,
+        dig_in: 0.2,
+        dig_out: 0.2,
+    };
+    let surface = -80.0;
+    let (_hands, at_dig, events, digs) = run_pick(surface, spec);
+    assert_eq!(digs, 1, "exactly one Dig per pickup clip");
+    assert_eq!(events.len(), 1, "only the Dig event is synthesized");
+    assert_eq!(events[0].kind, EventKind::Dig);
+    assert_eq!(events[0].limb, Some(1), "the acting hand is the right one");
+    let (left, right) = at_dig[0];
+    assert!(
+        (right.y - (surface + spec.dig_depth)).abs() < 1.5,
+        "the dig hand is held at the snow surface + dig_depth: {right:?} vs {}",
+        surface + spec.dig_depth
+    );
+    // The other hand is the authored key, untouched.
+    let cfg = cfg0();
+    let authored_left_y = -120.0 + 0.6 * cfg.mocap_arm_len;
+    assert!(
+        (left.y - authored_left_y).abs() < 1.0,
+        "the non-dig hand keeps the authored key: {left:?} vs {authored_left_y}"
+    );
+}
+
+#[test]
+fn the_pick_pulls_a_thin_snow_hand_down_to_the_surface() {
+    // The snow top (-30) is below the authored hand (-54): during the dig phase
+    // the hand is pulled down to the surface + dig_depth.
+    let spec = PickSpec {
+        hand: 1,
+        dig_t: Some(0.5),
+        dig_depth: 6.0,
+        dig_in: 0.2,
+        dig_out: 0.2,
+    };
+    let surface = -30.0;
+    let (hands, _at_dig, _events, digs) = run_pick(surface, spec);
+    let deepest = hands
+        .iter()
+        .map(|h| h.1.y)
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        deepest >= surface,
+        "the hand reaches the thin snow surface: {deepest} vs {surface}"
+    );
+    assert!(
+        (deepest - (surface + spec.dig_depth)).abs() < 1.5,
+        "and stops at the surface + dig_depth: {deepest} vs {}",
+        surface + spec.dig_depth
+    );
+    assert_eq!(digs, 1, "the thin-snow dig fires once");
+}
+
+#[test]
+fn the_pick_without_measured_arms_leaves_the_clip_alone() {
+    // No arm samples: no hand adaptation and no Dig event.
+    let cfg = cfg0();
+    let f = mutual_fiction(&cfg);
+    let spec = PickSpec {
+        hand: 1,
+        dig_t: Some(0.5),
+        ..Default::default()
+    };
+    let mut c = MocapActionCtrl::new(
+        pick_clip(),
+        &LowerBodyConfig::default(),
+        &MocapAction::Pick(spec),
+    );
+    let mut digs = 0;
+    for _ in 0..140 {
+        c.step(&Command::mocap_clip(), &f, &cfg, 1.0 / 90.0, 1.0);
+        for ev in c.take_events() {
+            if ev.kind == EventKind::Dig {
+                digs += 1;
+            }
+        }
+    }
+    assert_eq!(digs, 0, "no measured hand, no dig");
 }
 
 #[test]

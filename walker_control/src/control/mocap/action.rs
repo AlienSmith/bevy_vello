@@ -45,11 +45,27 @@ pub enum MocapAction {
 pub struct PickSpec {
     /// Dig hand: `0` left, `1` right.
     pub hand: usize,
+    /// Clip time of the dig, seconds (the hand's deepest reach). `None` derives
+    /// it from the clip's deepest body lean (the bottom of the bend).
+    pub dig_t: Option<f32>,
+    /// How far the hand is driven below the surface at the dig, px (y-down;
+    /// small and positive so the hand enters the snow just enough to scoop).
+    pub dig_depth: f32,
+    /// The dig phase ramp, seconds: in before `dig_t`, out after it. The
+    /// wind-up and retract keys stay untouched.
+    pub dig_in: f32,
+    pub dig_out: f32,
 }
 
 impl Default for PickSpec {
     fn default() -> Self {
-        Self { hand: 1 }
+        Self {
+            hand: 1,
+            dig_t: None,
+            dig_depth: 6.0,
+            dig_in: 0.35,
+            dig_out: 0.30,
+        }
     }
 }
 

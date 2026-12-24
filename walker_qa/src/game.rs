@@ -433,7 +433,10 @@ fn game_step(
                     // release steer (the live `mocap_throw_rot`).
                     let kind = match action {
                         Action::Pick => walker_control::control::MocapAction::Pick(
-                            walker_control::control::PickSpec { hand: pick_hand() },
+                            walker_control::control::PickSpec {
+                                hand: pick_hand(),
+                                ..Default::default()
+                            },
                         ),
                         Action::Throw => walker_control::control::MocapAction::Pitch(
                             walker_control::control::PitchSpec::default(),

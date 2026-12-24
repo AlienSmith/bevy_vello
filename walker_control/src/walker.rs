@@ -202,6 +202,7 @@ pub fn set_command(w: &mut Walker, dir: Vec2, speed: f32, boost: bool) {
 pub fn observe_stage(
     w: &mut Walker,
     handles: &crate::observe::ObserveHandles,
+    arms: Option<&(crate::emit::ArmHandles, crate::emit::ArmHandles)>,
     character: Entity,
     p_q: &Query<&VelloParticle>,
     colliders: &Query<&bevy_vello::VelloCollider>,
@@ -221,7 +222,27 @@ pub fn observe_stage(
         &w.config.observe,
         dt,
     );
+    // The arm particles (shoulder + hand) are not part of the observe handles;
+    // sample them here so actions can aim a hand at the world. `None` rigs stay
+    // `None` (a fixture without arms is unchanged).
+    w.observer.publish_arms(arm_samples(arms, p_q));
     w.telemetry.write_reality(&w.observer);
+}
+
+/// Sample the live arm particles into the observe shape `[left, right]`.
+fn arm_samples(
+    arms: Option<&(crate::emit::ArmHandles, crate::emit::ArmHandles)>,
+    p_q: &Query<&VelloParticle>,
+) -> [Option<crate::observe::ArmSample>; 2] {
+    let Some((left, right)) = arms else {
+        return [None; 2];
+    };
+    [left, right].map(|a| {
+        a.live(p_q).map(|l| crate::observe::ArmSample {
+            shoulder: l.shoulder,
+            hand: l.hand,
+        })
+    })
 }
 
 /// **Terrain probe stage** — cast a line trace for every grid column the window

@@ -82,6 +82,9 @@ pub struct ScaledFrame {
 pub enum EventKind {
     /// A thrown object leaves the hand.
     Release,
+    /// The acting hand reaches the surface to scoop (the pick action; a clip
+    /// may place it, or an action controller synthesize it on contact).
+    Dig,
 }
 
 /// One marker on a clip's timeline.
