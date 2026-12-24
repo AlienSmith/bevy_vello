@@ -387,14 +387,7 @@ pub fn control_stage(w: &mut Walker) {
                 None => Controller::for_mode(mode, &w.config.lower, w.config.learned.clone()),
             }
         } else if let Some(entry) = settle_from {
-            // A mocap clip can end in a lunge: hold the clip's exit stance
-            // instead of easing to the hardcoded right-ahead rest (the standing
-            // handoff hop). Walk → stand keeps the existing settle-to-rest.
-            if prev_mode == LocoMode::Mocap {
-                Controller::Standing(StandingCtrl::holding_from(entry))
-            } else {
-                Controller::Standing(StandingCtrl::settling_from(entry))
-            }
+            Controller::Standing(StandingCtrl::settling_from(entry))
         } else {
             Controller::for_mode(mode, &w.config.lower, w.config.learned.clone())
         };

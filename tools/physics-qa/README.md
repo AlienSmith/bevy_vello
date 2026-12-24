@@ -298,6 +298,32 @@ line, every snow deposit, and the ball's outline roundness measured from
 `burst_rings.csv` (`1.000` is a perfect circle; `BALL_LUMP=0.22` lands near `0.82`).
 `--rings` also renders `tmp/walker_qa/burst_strip.png`.
 
+**Repeating the throw (`THROWS=n`).** `run_throw_scene.sh` writes its own command
+track next to the clips (`tmp/mocap/throw_script.json`, the same repo-relative
+`SCRIPT=` path the hand-written `tmp/mocap/mocap_script.json` uses) — stand
+`THROW_STAND` (1.0 s), then `THROWS` × (clip `THROW_HOLD` 4.0 s, stand
+`THROW_GAP` 1.5 s) — so it no longer needs the hand-written script; pass
+`SCRIPT=<path>` to use that instead. Every `mocap` cell after the first
+re-enters `LocoMode::Mocap`, and
+[`ball.rs`](../../walker_qa/src/ball.rs) re-arms the thrower there: if the last
+ball is spent (`Released`/`Burst`, `ball.character` set by the hand) the leftover
+body is despawned, `Burst::reset_shot` clears the once-per-ball latches, and a
+fresh ball spawns in the hand for the next clip. A held ball (the first throw) and
+a `BALL_SPAWN` free ball are left alone; `GAME=1` owns its own re-arm.
+
+```bash
+tools/physics-qa/run_throw_scene.sh repeat THROWS=3           # three throws, fresh ball each
+tools/physics-qa/run_throw_scene.sh repeat THROWS=4 THROW_GAP=2.0
+tools/physics-qa/run_throw_scene.sh repeat THROWS=3 --rings RINGS_BURST=3   # 3rd burst strip
+```
+
+The throw log carries one `ball: re-armed for the next throw` per repeat, and
+`ball.csv`, `burst_rings.csv` and the snow deposits keep every throw in one file
+(`rings.py --burst N` picks the N-th burst, 1-based). `THROWS=1` reproduces the
+single-throw scene (the old script, bit for bit). The harness only resets what a
+ball owns — the **body** is not reset between throws, which is the point: a lunge
+or a drift left by one throw shows up as a changed release/landing on the next.
+
 Drop `SNOW=1` for the burst on its own: pieces fly, and the splash paints the wall and
 floor from the particle effect's persistent buffer instead of becoming the layer.
 

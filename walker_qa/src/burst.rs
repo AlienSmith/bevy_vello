@@ -94,8 +94,10 @@ struct Watch {
 impl Burst {
     /// Forget the shot, so the next ball can burst too. Every field here is a
     /// once-per-ball latch: `done` gates `on_ball_hit`, `pieces`/`watch` name
-    /// entities of the last shot, and `started` suppresses the second "burst:"
-    /// log line.
+    /// entities of the last shot. `started` is the once-per-*run* latch for the
+    /// rings CSV (`record_rings`): it is left alone so a scene that throws more
+    /// than once keeps one continuous `burst_rings.csv` instead of truncating the
+    /// earlier shots away.
     ///
     /// `piece_area` is deliberately NOT cleared: the game reaps the ball the tick
     /// after the burst despawns it, while the pieces are still falling. Each entry
@@ -110,7 +112,6 @@ impl Burst {
         self.watch.clear();
         self.watch_ticks = 0;
         self.pieces.clear();
-        self.started = false;
     }
 }
 

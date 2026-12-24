@@ -28,7 +28,14 @@
 #   SNOW_ROUGH=0.5                 lumpy landings: each cell's rank and share are tilted
 #                                  per hit (0 = the smooth nearest-first dome)
 #   MOCAP_CLIP=tmp/mocap/pitch_124_01.anim2d.json
-#   SCRIPT=tmp/mocap/mocap_script.json   stand, play the clip, stand
+#   THROWS=1                       how many times the clip throws. Every throw after
+#                                  the first gets a fresh ball in hand (the ball is
+#                                  re-armed when the walker enters the clip again).
+#                                  The command track for it is generated below; pass
+#                                  SCRIPT=<path> to use a hand-written one instead.
+#   THROW_STAND=1.0                opening stand before the first clip, seconds
+#   THROW_HOLD=4.0                 each `mocap` cell, seconds (must cover the clip)
+#   THROW_GAP=1.5                  the stand between two throws, seconds
 #   MAP=flat, plus the tuned walk settings from the README
 #   CAM_FOLLOW=xy TERRAIN_DEBUG=0 SNOW_DEBUG=0
 #
@@ -41,6 +48,8 @@
 #   tools/physics-qa/run_throw_scene.sh smooth SNOW_ROUGH=0  # tidy domes instead of lumps
 #   tools/physics-qa/run_throw_scene.sh paint SNOW=0        # burst + paint, no snow layer
 #   tools/physics-qa/run_throw_scene.sh rings --rings       # also render the outline strip
+#   tools/physics-qa/run_throw_scene.sh repeat THROWS=3     # replay the throw three times
+#   tools/physics-qa/run_throw_scene.sh repeat --rings      # ...and inspect the first burst
 #
 #   tools/physics-qa/run_throw_scene.sh hit_player BALL_SPAWN=1 BALL_LAYER=enemy BALL_HIT_FORCE=3
 # --visible  captures frames with ffmpeg (x11grab) into tmp/walker_qa/<TAG>_frames/
@@ -48,6 +57,7 @@
 #            CAP_FPS / CAP_FRAMES / CAP_DELAY / CAP_SIZE override the capture.
 # --rings    runs tools/splash/rings.py afterwards: tmp/walker_qa/burst_strip.png draws
 #            the ball's live fine-particle outline and the pieces around the hit.
+#            RINGS_BURST=N picks the N-th throw's burst (default the first).
 #
 # Artifacts: everything run_walker_qa.sh writes (tmp/walker_qa/<TAG>.{csv,log,png}),
 # plus the fixed-path ball.csv / burst_rings.csv / burst_bits.csv of the ball itself.
@@ -59,11 +69,21 @@ TAG="throw"
 EXTRA=()
 VISIBLE=0
 WITH_RINGS=0
+THROWS=${THROWS:-1}
+THROW_STAND=${THROW_STAND:-1.0}
+THROW_HOLD=${THROW_HOLD:-4.0}
+THROW_GAP=${THROW_GAP:-1.5}
+HAVE_SCRIPT=0
 for a in "$@"; do
   case "$a" in
     --visible) VISIBLE=1 ;;
     --rings) WITH_RINGS=1 ;;
-    -h|--help) sed -n '2,40p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,52p' "$0"; exit 0 ;;
+    SCRIPT=*) HAVE_SCRIPT=1; EXTRA+=("$a") ;;
+    THROWS=*) THROWS="${a#THROWS=}" ;;
+    THROW_STAND=*) THROW_STAND="${a#THROW_STAND=}" ;;
+    THROW_HOLD=*) THROW_HOLD="${a#THROW_HOLD=}" ;;
+    THROW_GAP=*) THROW_GAP="${a#THROW_GAP=}" ;;
     [A-Za-z_][A-Za-z0-9_]*=*) EXTRA+=("$a") ;;
     *) TAG="$a" ;;
   esac
@@ -71,11 +91,14 @@ done
 
 OUTDIR=$REPO/tmp/walker_qa
 mkdir -p "$OUTDIR"
+# The command track lives with the mocap clips, next to tmp/mocap/mocap_script.json,
+# and is passed as the same repo-relative SCRIPT= path the other scripts use.
+MOCAP_DIR=tmp/mocap
+mkdir -p "$MOCAP_DIR"
 
 DEFAULTS=(
   # The tuned simple gait, same as the other QA scenes.
   "WALK_HIP_HEIGHT=88" "JOINT_GUARD=1" "KINEMATIC=0" "WALK_FORCE_KP=2000.0" "SWING_TS=0.28"
-  "SCRIPT=tmp/mocap/mocap_script.json"
   "MOCAP_CLIP=tmp/mocap/pitch_124_01.anim2d.json"
   "MAP=flat"
   "BALL=1" "BALL_BURST=1" "SNOW=1"
@@ -88,6 +111,27 @@ DEFAULTS=(
 ARGS=("${DEFAULTS[@]}" ${EXTRA[@]+"${EXTRA[@]}"})
 if [ "$VISIBLE" = 1 ]; then
   ARGS+=("WIN_HIDDEN=0")
+fi
+
+# The command track: stand, then THROWS x (clip, gap). One throw reproduces the old
+# hand-written tmp/mocap/mocap_script.json exactly (1.0 s stand, 4.0 s mocap, 1.5 s
+# stand); more than one replays it, and the harness re-arms a fresh ball each time the
+# walker enters the clip. An explicit SCRIPT=... is passed through untouched.
+if [ "$HAVE_SCRIPT" = 0 ]; then
+  SCRIPT_PATH=$MOCAP_DIR/throw_script.json
+  python3 - "$SCRIPT_PATH" "$THROWS" "$THROW_STAND" "$THROW_HOLD" "$THROW_GAP" <<'PY'
+import json, sys
+path, n, stand, hold, gap = sys.argv[1], max(1, int(float(sys.argv[2]))), float(sys.argv[3]), float(sys.argv[4]), float(sys.argv[5])
+cells = [{"stand": {"dur": stand}}]
+for _ in range(n):
+    cells.append({"mocap": {"dur": hold}})
+    cells.append({"stand": {"dur": gap}})
+with open(path, "w") as f:
+    json.dump({"script": cells}, f)
+    f.write("\n")
+print(f"== script: {path} ({n} throw(s): {stand}s stand, {hold}s clip, {gap}s gap)")
+PY
+  ARGS+=("SCRIPT=$SCRIPT_PATH")
 fi
 
 echo "== throw scene: tag=$TAG lump=$(printf '%s\n' ${ARGS[@]} | sed -n 's/^BALL_LUMP=//p' | tail -1) snow=$(printf '%s\n' ${ARGS[@]} | sed -n 's/^SNOW=//p' | tail -1)"
@@ -111,12 +155,13 @@ else
 fi
 
 if [ "$WITH_RINGS" = 1 ]; then
-  python3 tools/splash/rings.py --wall "$(printf '%s\n' ${ARGS[@]} | sed -n 's/^WALL_X=//p' | tail -1)" || true
+  python3 tools/splash/rings.py --wall "$(printf '%s\n' ${ARGS[@]} | sed -n 's/^WALL_X=//p' | tail -1)" \
+    --burst "${RINGS_BURST:-1}" || true
 fi
 
 echo "== what the ball did (tmp/walker_qa/$TAG.log)"
-grep -E "ball: spawned|ball: attached|released|burst: [0-9]+ px|burst: snow budget|snow: (deposited|piece deposited|splash deposited)" \
-  "$OUTDIR/$TAG.log" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | head -24 || true
+grep -E "ball: (spawned|attached|released|re-armed)|burst: [0-9]+ px|burst: snow budget|snow: (deposited|piece deposited|splash deposited)" \
+  "$OUTDIR/$TAG.log" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | head -80 || true
 
 # The ball's own roundness, straight from the fine-particle outline it flew with.
 python3 - "$OUTDIR/burst_rings.csv" <<'EOF' 2>/dev/null || true

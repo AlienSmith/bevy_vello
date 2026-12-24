@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Strip of snapshots of the snowball's burst from tmp/walker_qa/burst_rings.csv.
 
-    python3 tools/splash/rings.py [in.csv] [out.png] [--before S] [--after S] [--fps F] [--cols C] [--floor Y] [--wall X [--wall-h H]]
+    python3 tools/splash/rings.py [in.csv] [out.png] [--burst N] [--before S] [--after S] [--fps F] [--cols C] [--floor Y] [--wall X [--wall-h H]]
 
 The CSV (written by walker_qa with BALL_BURST=1) holds, every tick, the closed ring of fine
 particles of the ball (id 0) and of every piece (id 1..): control points 2i, 2i+1, 2i+2 are
 one quadratic Bezier. Frames are taken from --before seconds before the first piece appears
 to --after seconds after, F per second; each cell is centred on the burst, y is world (down).
+
+A run that throws more than once keeps all its shots in one CSV (`THROWS=n` in
+run_throw_scene.sh); `--burst N` picks the N-th burst (1-based, default 1).
 """
 import csv, sys
 from collections import defaultdict
@@ -17,7 +20,7 @@ from matplotlib.path import Path
 from matplotlib.patches import PathPatch
 
 a = [x for x in sys.argv[1:]]
-opt = {"--before": 0.05, "--after": 0.5, "--fps": 20.0, "--cols": 6, "--floor": 312.0, "--wall": None, "--wall-h": 220.0}
+opt = {"--before": 0.05, "--after": 0.5, "--fps": 20.0, "--cols": 6, "--floor": 312.0, "--wall": None, "--wall-h": 220.0, "--burst": 1.0}
 pos = []
 i = 0
 while i < len(a):
@@ -40,9 +43,20 @@ frames = defaultdict(lambda: defaultdict(list))
 for r in csv.DictReader(open(src)):
     frames[float(r["t"])][int(r["id"])].append((float(r["x"]), float(r["y"])))
 ts = sorted(frames)
-t_burst = next((t for t in ts if any(k > 0 for k in frames[t])), None)
-if t_burst is None:
+# Every stretch of frames that has pieces (id > 0) is one burst; the ball alone
+# (id 0) is the flight before it.
+bursts, seen = [], False
+for t in ts:
+    has = any(k > 0 for k in frames[t])
+    if has and not seen:
+        bursts.append(t)
+    seen = has
+if not bursts:
     sys.exit("no pieces in the file: the ball did not burst")
+which = int(opt["--burst"])
+if which < 1 or which > len(bursts):
+    sys.exit(f"--burst {which}: the file holds {len(bursts)} burst(s)")
+t_burst = bursts[which - 1]
 step = 1.0 / opt["--fps"]
 want, t = [], t_burst - opt["--before"]
 while t <= t_burst + opt["--after"]:

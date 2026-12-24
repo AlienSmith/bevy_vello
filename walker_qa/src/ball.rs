@@ -243,6 +243,12 @@ impl Plugin for BallPlugin {
         .add_systems(Startup, register_ball_assets)
         .add_systems(Last, flush_on_exit)
         .init_resource::<crate::burst::Burst>()
+        .add_systems(
+            FixedUpdate,
+            rearm_for_next_clip
+                .after(WalkerControlSet::Control)
+                .before(WalkerControlSet::Actuate),
+        )
         .add_systems(FixedUpdate, crate::burst::burst_ball.after(record_ball))
         .add_systems(
             FixedUpdate,
@@ -481,6 +487,52 @@ fn arm_particles(
     } else {
         l.map(|c| [c.particles[2], c.particles[3]])
     }
+}
+
+/// A **scripted** scene that plays the clip more than once replays the throw: a
+/// `{ "mocap": { "dur": N } }` cell after a stand gap enters `LocoMode::Mocap`
+/// again, and the thrower needs a fresh ball in hand for it. The first clip still
+/// has the startup ball (`Held`), so only a spent one (released or burst) asks
+/// for the next — `ball.character` is `Some` for a hand-thrown ball and `None`
+/// for a `BALL_SPAWN` free one, which is left alone.
+///
+/// A ball that never burst (it missed the wall and is still flying, or rolled
+/// to rest) is despawned here: it has already left the hand, so killing it at the
+/// next throw leaves the hand free and only one ball live at a time. The game
+/// scene owns its own re-arm (`game::game_step`), so this is skipped there.
+fn rearm_for_next_clip(
+    mut commands: Commands,
+    mut ball: ResMut<Ball>,
+    mut burst: ResMut<crate::burst::Burst>,
+    walkers: Query<&Walker>,
+    alive: Query<Entity>,
+    mut was_mocap: Local<bool>,
+) {
+    if crate::game::enabled() {
+        return;
+    }
+    let in_mocap = walkers
+        .iter()
+        .any(|w| w.state.mode == walker_control::control::LocoMode::Mocap);
+    let entered = in_mocap && !*was_mocap;
+    *was_mocap = in_mocap;
+    if !entered {
+        return;
+    }
+    if ball.character.is_none() || !matches!(ball.phase, Phase::Released | Phase::Burst) {
+        return;
+    }
+    if let Some(entity) = ball.entity {
+        if alive.get(entity).is_ok() {
+            commands.entity(entity).despawn();
+        }
+    }
+    // The next throw is a new shot: the burst's once-per-ball latches (including
+    // the "already split" gate) must be clean or the second hit is ignored.
+    burst.reset_shot();
+    ball.snow_area = 0.0;
+    ball.rearm_for_next_throw();
+    info!("ball: re-armed for the next throw");
 }
 
 /// Spawn the ball on the hand once the rig and the assets are ready. Vello is y-down,
