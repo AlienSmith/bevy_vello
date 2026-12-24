@@ -560,6 +560,85 @@ fn the_throw_steer_rotates_only_the_releasing_hand_and_only_around_the_release()
     assert!((plain[0].1 - steered[0].1).length() < 1e-3);
 }
 
+/// The action dispatch is a zero-behaviour-change split: the pitch controller
+/// plays exactly the plain clip (the release steer and the events included).
+#[test]
+fn the_pitch_action_matches_the_plain_clip() {
+    let mut clip = (*stride_clip()).clone();
+    clip.events.push(walker_mocap::Event {
+        t: 0.15,
+        kind: walker_mocap::EventKind::Release,
+        limb: Some(1),
+        speed: 9.0,
+    });
+    for fr in clip.frames.iter_mut() {
+        fr.hands = [[0.5, 0.2], [0.4, 0.3]];
+    }
+    let clip = Arc::new(clip);
+    let mut cfg = cfg0();
+    cfg.mocap_throw_rot = 15.0f32.to_radians();
+    cfg.mocap_throw_in = 0.1;
+    cfg.mocap_throw_out = 0.1;
+    let f = standing_fiction();
+
+    let run = |action: MocapAction| -> Vec<(Vec2, Vec2, Vec2, Vec2, Vec<walker_mocap::Event>)> {
+        let mut c = MocapActionCtrl::new(clip.clone(), &LowerBodyConfig::default(), &action);
+        (0..40)
+            .map(|_| {
+                let o = c.step(&Command::mocap_clip(), &f, &cfg, 1.0 / 90.0, 1.0);
+                (
+                    o.pose.hip,
+                    o.pose.left_hand.map(|h| h.offset).unwrap_or_default(),
+                    o.pose.right_hand.map(|h| h.offset).unwrap_or_default(),
+                    o.pose.left_foot.pos,
+                    c.take_events(),
+                )
+            })
+            .collect()
+    };
+    let plain = run(MocapAction::Clip);
+    let pitch = run(MocapAction::Pitch(PitchSpec::default()));
+    for (a, b) in plain.iter().zip(&pitch) {
+        assert_eq!(a.0, b.0, "the hip is the shared core's");
+        assert_eq!(a.1, b.1, "the steer leaves the other hand untouched");
+        assert_eq!(a.2, b.2, "the pitch steer matches the plain clip's");
+        assert_eq!(a.3, b.3, "the feet are the shared lower body's");
+        assert_eq!(a.4, b.4, "the events match");
+    }
+    assert!(plain.iter().any(|t| !t.4.is_empty()), "the release fired");
+}
+
+/// The pick controller keeps the authored hands: a pickup clip has no release
+/// event, so the plain clip and the pitch are identical too.
+#[test]
+fn the_pick_action_plays_the_authored_hands() {
+    let clip = stride_clip();
+    let mut cfg = cfg0();
+    cfg.mocap_throw_rot = 20.0f32.to_radians();
+    let f = standing_fiction();
+
+    let run = |action: MocapAction| -> Vec<Vec2> {
+        let mut c = MocapActionCtrl::new(clip.clone(), &LowerBodyConfig::default(), &action);
+        (0..40)
+            .map(|_| {
+                let o = c.step(&Command::mocap_clip(), &f, &cfg, 1.0 / 90.0, 1.0);
+                o.pose.right_hand.map(|h| h.offset).unwrap_or_default()
+            })
+            .collect()
+    };
+    let plain = run(MocapAction::Clip);
+    assert_eq!(
+        plain,
+        run(MocapAction::Pick(PickSpec { hand: 1 })),
+        "the pick leaves the authored hand alone"
+    );
+    assert_eq!(
+        plain,
+        run(MocapAction::Pitch(PitchSpec::default())),
+        "no release event: the pitch steer is a no-op"
+    );
+}
+
 #[test]
 fn playback_speed_moves_the_firing_time_but_not_the_event() {
     let mut clip = (*stride_clip()).clone();

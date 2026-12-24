@@ -56,7 +56,9 @@ pub use config::ControlConfig;
 pub use hop::{HopCtrl, HopPhase};
 pub use jump_gait::SimpleJumpCtrl;
 pub use machine::{Controller, LocoState};
-pub use mocap::MocapCtrl;
+pub use mocap::{
+    MocapAction, MocapActionCtrl, MocapCtrl, PickCtrl, PickSpec, PitchCtrl, PitchSpec,
+};
 pub use output::{ControlOut, Impulse};
 pub use recover::RecoverCtrl;
 pub use standing::StandingCtrl;

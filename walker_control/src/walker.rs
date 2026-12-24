@@ -61,6 +61,9 @@ pub struct WalkerConfig {
     /// The mocap clip played by [`LocoMode::Mocap`] (`Command::mocap`). `None`
     /// leaves `control.mocap_available` meaningless; set both together.
     pub mocap: Option<std::sync::Arc<walker_mocap::Anim2d>>,
+    /// Which action owns the clip: the plain clip (scripted scenes), the pick
+    /// or the pitch. Set alongside [`Self::mocap`] by the host at launch.
+    pub mocap_action: crate::control::MocapAction,
 }
 
 /// The actuator's mailbox: the last [`ControlOut`] the controller produced.
@@ -384,9 +387,11 @@ pub fn control_stage(w: &mut Walker) {
         // jump residual when one is injected and the machine enters `Jumping`.
         w.controller = if mode == LocoMode::Mocap {
             match w.config.mocap.clone() {
-                Some(clip) => {
-                    Controller::Mocap(crate::control::MocapCtrl::new(clip, &w.config.lower))
-                }
+                Some(clip) => Controller::Mocap(crate::control::MocapActionCtrl::new(
+                    clip,
+                    &w.config.lower,
+                    &w.config.mocap_action,
+                )),
                 None => Controller::for_mode(mode, &w.config.lower, None),
             }
         } else if mode == LocoMode::Jumping {

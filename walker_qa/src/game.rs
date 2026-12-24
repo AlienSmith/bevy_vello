@@ -428,9 +428,21 @@ fn game_step(
             };
             match clip {
                 Some(clip) => {
+                    // Which action owns the clip: the pick's dig hand (the env
+                    // override still wins, for a mirrored clip) or the pitch's
+                    // release steer (the live `mocap_throw_rot`).
+                    let kind = match action {
+                        Action::Pick => walker_control::control::MocapAction::Pick(
+                            walker_control::control::PickSpec { hand: pick_hand() },
+                        ),
+                        Action::Throw => walker_control::control::MocapAction::Pitch(
+                            walker_control::control::PitchSpec::default(),
+                        ),
+                    };
                     for mut walker in &mut walkers {
                         // Read by the machine the moment it enters `LocoMode::Mocap`.
                         walker.config.mocap = Some(clip.clone());
+                        walker.config.mocap_action = kind.clone();
                         // The game loads its own clips, so it does not depend on the
                         // `MOCAP_CLIP` gate the scripted scenes use.
                         walker.config.control.mocap_available = true;
@@ -541,6 +553,19 @@ fn game_step(
                 );
             }
         }
+    }
+}
+
+/// Which arm digs: the pickup's acting hand is the right; `SNOW_DIG_HAND=left`
+/// switches it for a mirrored clip (the same env the snow layer reads).
+fn pick_hand() -> usize {
+    if std::env::var("SNOW_DIG_HAND")
+        .map(|v| v.trim().eq_ignore_ascii_case("left"))
+        .unwrap_or(false)
+    {
+        0
+    } else {
+        1
     }
 }
 

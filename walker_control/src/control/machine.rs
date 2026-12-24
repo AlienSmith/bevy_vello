@@ -39,9 +39,11 @@ pub enum Controller {
     /// the polar action space (`plans/jump-ppo-residual-polar-action.md`). Only
     /// built when a residual policy is injected (`WalkerConfig::jump_residual`).
     JumpResidual(crate::jump_residual::JumpResidual),
-    /// A mocap clip played through the pose seam ([`MocapCtrl`](super::MocapCtrl)).
-    /// Built by `control_stage` (it needs the clip); `for_mode` has none.
-    Mocap(super::mocap::MocapCtrl),
+    /// A mocap action played through the pose seam
+    /// ([`MocapActionCtrl`](super::mocap::MocapActionCtrl): the plain clip, the
+    /// pick or the pitch). Built by `control_stage` (it needs the clip and the
+    /// launch kind); `for_mode` has none.
+    Mocap(super::mocap::MocapActionCtrl),
     /// The recovery to the mutual pose ([`RecoverCtrl`](super::RecoverCtrl)):
     /// one support-preserving step at a time after a clip that ended elsewhere.
     Recover(RecoverCtrl),

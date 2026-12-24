@@ -8,13 +8,26 @@
 //!
 //! - [`timeline`]: the shared playback clock, the blend weights and the events.
 //! - [`lower`]: the hip, the feet and the hip hold.
-//! - [`upper`]: the torso lean, the hands and the throw steer.
+//! - [`upper`]: the torso lean, the hands and the shared release steer helper.
 //!
 //! `step` advances the timeline, builds the [`Ctx`] the parts read, and assembles the
 //! parts' outputs into one [`Pose`]. The controller reports [`MocapCtrl::done`] once
 //! the clip and the end hold have played out; the control stage hands back to standing.
+//!
+//! # Shared clip, action hooks
+//! The clip playback is shared by every action: [`MocapCtrl`] is the plain
+//! `Clip` action (what the scripted QA scenes play), and [`pick`]/[`pitch`] are
+//! thin action controllers over the same [`MocapCtrl::step_with_hooks`]. An
+//! action only supplies [`ActionHooks`]: the hand target (the authored clip key
+//! turned by the action, e.g. the pitch's release steer or the pick's reach to
+//! the surface) and any events it synthesizes (merged with the clip's own).
+//! [`MocapActionCtrl`] is the enum the state machine holds, selected from the
+//! [`MocapAction`] launch kind on the walker config.
 
+mod action;
 mod lower;
+mod pick;
+mod pitch;
 #[cfg(test)]
 mod tests;
 mod timeline;
@@ -33,9 +46,13 @@ use super::config::ControlConfig;
 use super::output::{ControlOut, Impulse};
 use super::step::Step;
 
+pub use action::{MocapAction, MocapActionCtrl, PickSpec, PitchSpec};
+pub use pick::PickCtrl;
+pub use pitch::PitchCtrl;
+
 use lower::LowerPart;
 use timeline::{Playhead, Timeline};
-use upper::UpperPart;
+use upper::{release_steer, UpperPart};
 
 /// What every part reads on a tick: the measured world, the config, the playhead, the
 /// clip's frame now and at its start (raw and scaled for this rig), and the facing sign.
@@ -51,6 +68,49 @@ pub(self) struct Ctx<'a> {
     pub s: ScaledFrame,
     pub s0: ScaledFrame,
 }
+
+/// What an action controller adds on top of the shared clip playback.
+///
+/// The clip core owns the timeline, the lower source and the authored hands; an
+/// action owns only the **hand target** and the **events** it synthesizes. Every
+/// method has a default that keeps the plain clip behaviour, so a new action
+/// implements just what it changes.
+trait ActionHooks {
+    /// Turn the authored hand target for `limb`: shoulder-relative, px, in the
+    /// character's own frame (`+x` toward the facing, y-down). The clip core
+    /// mirrors for facing afterwards, so an action never thinks about the facing.
+    ///
+    /// The default is the shared release steer: rotate about the shoulder by
+    /// `ControlConfig::mocap_throw_rot`, weighted around the clip's `release`
+    /// event (`mocap_throw_in` / `mocap_throw_out`). A clip with no release on
+    /// that limb is untouched.
+    fn hand_offset(
+        &mut self,
+        clip: &Anim2d,
+        c: &Ctx,
+        limb: usize,
+        authored: glam::Vec2,
+    ) -> glam::Vec2 {
+        let a = release_steer(clip, c, limb, c.cfg.mocap_throw_rot);
+        let (sa, ca) = a.sin_cos();
+        glam::Vec2::new(
+            authored.x * ca - authored.y * sa,
+            authored.x * sa + authored.y * ca,
+        )
+    }
+
+    /// Events the action synthesizes this tick (e.g. the pick's `Dig`). They are
+    /// merged into the clip's own event list and drained by `take_events`.
+    fn action_events(&mut self, _c: &Ctx) -> Vec<walker_mocap::Event> {
+        Vec::new()
+    }
+}
+
+/// The plain clip's hooks: no change to the hands, no extra events (the default
+/// hook's release steer is what a scripted `MOCAP_CLIP` throw plays).
+struct ClipHooks;
+
+impl ActionHooks for ClipHooks {}
 
 #[derive(Debug, Clone)]
 pub struct MocapCtrl {
@@ -93,16 +153,19 @@ impl MocapCtrl {
     pub fn time(&self) -> f32 {
         self.timeline.time()
     }
-}
 
-impl Step for MocapCtrl {
-    fn step(
+    /// One tick of the shared clip with an action's [`ActionHooks`]. The plain
+    /// [`Step`] impl calls this with [`ClipHooks`]; the action controllers call
+    /// it with their own hook so they share every bit of playback, lower body
+    /// and hand framing.
+    fn step_with_hooks(
         &mut self,
         _cmd: &Command,
         fiction: &Fiction,
         cfg: &ControlConfig,
         dt: f32,
         facing: f32,
+        hooks: &mut dyn ActionHooks,
     ) -> ControlOut {
         let ph = self.timeline.advance(&self.clip, cfg, dt);
         let f = self.clip.sample(ph.t.min(ph.dur)).unwrap_or(self.f0);
@@ -122,7 +185,10 @@ impl Step for MocapCtrl {
             s0: self.f0.scaled(&rig),
         };
         let lo = self.lower.step(&c);
-        let up = self.upper.step(&self.clip, &c);
+        let up = self.upper.step(&self.clip, &c, hooks);
+        for ev in hooks.action_events(&c) {
+            self.timeline.push_event(ev);
+        }
 
         ControlOut {
             pose: Pose {
@@ -151,6 +217,19 @@ impl Step for MocapCtrl {
             mode: LocoMode::Mocap,
             debug: None,
         }
+    }
+}
+
+impl Step for MocapCtrl {
+    fn step(
+        &mut self,
+        cmd: &Command,
+        fiction: &Fiction,
+        cfg: &ControlConfig,
+        dt: f32,
+        facing: f32,
+    ) -> ControlOut {
+        self.step_with_hooks(cmd, fiction, cfg, dt, facing, &mut ClipHooks)
     }
 
     fn mode(&self) -> LocoMode {

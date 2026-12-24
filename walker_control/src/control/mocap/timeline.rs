@@ -56,7 +56,13 @@ pub(super) struct Timeline {
 
 impl Timeline {
     pub fn new() -> Self {
-        Self { since: 0.0, t: 0.0, prev_t: -1.0, fired: Vec::new(), done: false }
+        Self {
+            since: 0.0,
+            t: 0.0,
+            prev_t: -1.0,
+            fired: Vec::new(),
+            done: false,
+        }
     }
 
     /// Timeline (real seconds): ease in to the ready pose and the clip's first frame,
@@ -70,7 +76,8 @@ impl Timeline {
         let t_out = cfg.mocap_blend_out.max(0.0);
         let speed = cfg.mocap_speed.max(1e-3);
         self.t = ((self.since - t_in).max(0.0) * speed).min(dur);
-        self.fired.extend(clip.events_between(self.prev_t, self.t).copied());
+        self.fired
+            .extend(clip.events_between(self.prev_t, self.t).copied());
         self.prev_t = self.t;
         let t_end = t_in + dur / speed + cfg.mocap_hold_end.max(0.0);
         if self.since >= t_end + t_out {
@@ -90,6 +97,12 @@ impl Timeline {
     /// The clip events that fired since the last call.
     pub fn take_events(&mut self) -> Vec<walker_mocap::Event> {
         std::mem::take(&mut self.fired)
+    }
+
+    /// Append an event an action synthesized this tick (e.g. the pick's `Dig`):
+    /// it fires with the clip's own events and is drained by [`Self::take_events`].
+    pub fn push_event(&mut self, ev: walker_mocap::Event) {
+        self.fired.push(ev);
     }
 
     pub fn done(&self) -> bool {

@@ -97,12 +97,16 @@ clip or action is playing.
   ```rust
   pub enum MocapAction {
       Clip,                      // plain display (default; scripted QA scenes)
-      Pick(PickSpec),            // hand: 0|1, plus adaptive-pick params (step 4)
+      Pick(PickSpec),            // hand: 0|1, plus adaptive-pick params (step 3)
       Pitch(PitchSpec),          // release steer (+ future hold/size adaptation)
   }
   pub struct PickSpec { pub hand: usize, /* adaptive: hand_radius, phase window, ... */ }
-  pub struct PitchSpec { pub steer: f32, /* == cfg.mocap_throw_rot for now */ }
+  pub struct PitchSpec { pub steer: Option<f32>, /* None = read cfg.mocap_throw_rot live */ }
   ```
+
+  `PitchSpec::steer = None` keeps `ControlConfig::mocap_throw_rot` live (the game's
+  mouse aim updates it every tick; `GAME_AIM=fix`/`BALL_TARGET` set it at startup), so
+  the split cannot snapshot it stale.
 
 - `Controller::Mocap(MocapActionCtrl)`, an enum of `Clip(MocapCtrl)` /
   `Pick(PickCtrl)` / `Pitch(PitchCtrl)` that delegates `step`, `mode`, `done`,
@@ -126,6 +130,11 @@ Move the pitch-specific hand logic out of `ClipUpper` into `PitchCtrl::hand_offs
 // hand offset about the shoulder by weight * steer.
 ```
 
+- The steer math lives in one shared helper (`upper::release_steer`). The clip
+  core's **default** hook applies it with `ControlConfig::mocap_throw_rot`, so the
+  plain `Clip` action still steers — the scripted `MOCAP_CLIP` throw scene has no
+  `MocapAction` and must stay bit-identical. `PitchCtrl` implements the same hook
+  explicitly (`spec.steer` or the live config), leaving room for per-launch options.
 - Identical math, identical weights → zero visual change from the split.
 - The release timing stays the clip's `Release` event; `ball.rs` keeps the ballistic
   launch/aim (`aim_ball`, `steer_for` is the ball-side trim) and reacts to the
