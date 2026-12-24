@@ -2,8 +2,9 @@
 //!
 //! Every controller that owns the legs (standing, a mocap clip, the gait, the
 //! recovery to the mutual pose) is a *source*: it only says, per tick, what the
-//! hip is asked to hold and, per leg, [`LegRequest::Stance`] or
-//! [`LegRequest::Swing`]. The driver owns everything physical:
+//! hip is asked to hold and, per leg, a [`LegRequest`] — settle into stance at a
+//! world ground point, swing along the source's own trajectory, or swing on the
+//! driver's arc to a world plant. The driver owns everything physical:
 //!
 //! - **stance** is a world pin: latched on contact at the measured position, its
 //!   support surface read from the terrain grid; a stance foot never moves, and a
@@ -61,9 +62,6 @@ const LAND_TOL_X: f32 = 6.0;
 pub(super) enum HipIntent {
     /// The mutual depth over the stance pins: `low_surface - depth(cfg)`.
     Mutual,
-    /// The mutual depth plus a signed drop (`+` lowers the hip, y-down), e.g. a
-    /// clip's squat.
-    Drop(f32),
     /// An explicit world y (still reach-clamped and rate-limited).
     World(f32),
 }
@@ -71,11 +69,17 @@ pub(super) enum HipIntent {
 /// What the source asks of one leg this tick.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum LegRequest {
-    /// Be stance: hold the pin if already latched, else settle at the plant and
-    /// latch the pin on contact.
-    Stance,
-    /// Swing to a world plant (latched once, on the tick the swing starts).
-    Swing(Vec2),
+    /// Be stance: hold the pin if already latched; else drive the foot to the
+    /// **world ground point** `at` (a support, not reach-clamped — the hip's
+    /// feasibility clamp keeps the chord legal) and latch the pin on contact at
+    /// the measured position.
+    Settle(Vec2),
+    /// Swing at `hip + offset` (the source's own trajectory, e.g. clip keys):
+    /// reach-clamped, no arc, no latched plant — the source shapes the motion.
+    Track(Vec2),
+    /// Swing to a latched world plant on the driver's own arc (the recovery):
+    /// landed on contact within [`LAND_TOL_X`] of the plant.
+    Plant(Vec2),
 }
 
 /// One tick's request from a source.
@@ -132,6 +136,12 @@ pub(super) struct LowerDriver {
     swing_plant: [Option<Vec2>; 2],
     /// Seconds into the current swing.
     swing_t: [f32; 2],
+    /// The latest world ground point asked of a leg (`Settle`): the foot target
+    /// while the leg settles into stance.
+    settle: [Vec2; 2],
+    /// The latest hip-relative offset asked of a leg (`Track`): the foot target
+    /// while a source-driven swing is in the air.
+    track: [Option<Vec2>; 2],
     prev_hip: Vec2,
 }
 
@@ -150,6 +160,8 @@ impl LowerDriver {
             swing_from: [Vec2::ZERO; 2],
             swing_plant: [None; 2],
             swing_t: [0.0; 2],
+            settle: [Vec2::ZERO; 2],
+            track: [None; 2],
             prev_hip: Vec2::ZERO,
         }
     }
@@ -175,16 +187,6 @@ impl LowerDriver {
         self.stance[i].then_some(self.surface[i])
     }
 
-    /// Is leg `i` swinging toward a latched plant?
-    pub fn swinging(&self, i: usize) -> bool {
-        !self.stance[i] && self.swing_plant[i].is_some()
-    }
-
-    /// The plant a swinging leg is heading for.
-    pub fn plant(&self, i: usize) -> Option<Vec2> {
-        self.swing_plant[i]
-    }
-
     /// One fixed tick: apply the request, resolve the stance pins, the hip and
     /// the feet.
     pub fn step(
@@ -208,8 +210,13 @@ impl LowerDriver {
         // ---- stance set first: pins are latched on contact and never move ----
         for i in 0..2 {
             let other = 1 - i;
+            // Only swing with support: the other leg in stance, or a real flight
+            // (neither foot touching).
+            let can_swing = self.stance[other] || (!contact[0] && !contact[1]);
             match targets.legs[i] {
-                LegRequest::Stance => {
+                LegRequest::Settle(at) => {
+                    self.settle[i] = at;
+                    self.track[i] = None;
                     if self.stance[i] {
                         // Held: a stance pin does not move (a new request is ignored).
                     } else if contact[i] && self.at_plant(i, fiction) {
@@ -229,12 +236,20 @@ impl LowerDriver {
                         self.swing_t[i] = 0.0;
                     }
                 }
-                LegRequest::Swing(plant) => {
+                LegRequest::Track(off) => {
+                    self.track[i] = Some(off);
+                    if self.stance[i] && can_swing {
+                        self.stance[i] = false;
+                        self.swing_from[i] = self.pin[i];
+                        self.swing_plant[i] = None;
+                        self.swing_t[i] = 0.0;
+                    }
+                    // Else vetoed: the leg stays the support (one-stance invariant).
+                }
+                LegRequest::Plant(plant) => {
+                    self.track[i] = None;
                     if self.stance[i] {
-                        // Only swing with support: the other leg in stance, or a
-                        // real flight (neither foot touching).
-                        let real_flight = !contact[0] && !contact[1];
-                        if self.stance[other] || real_flight {
+                        if can_swing {
                             self.stance[i] = false;
                             self.swing_from[i] = self.pin[i];
                             self.swing_plant[i] = Some(plant);
@@ -261,7 +276,6 @@ impl LowerDriver {
         if !planted.is_empty() {
             hip_t.y = match targets.hip_y {
                 HipIntent::Mutual => support::ready_hip_y(low, cfg),
-                HipIntent::Drop(d) => support::ready_hip_y(low, cfg) + d,
                 HipIntent::World(y) => y,
             };
             // The hip cannot be higher than the stance legs' reach allows.
@@ -324,10 +338,19 @@ impl LowerDriver {
                 );
                 feet[i] = self.clamp_reach(hip_t, p);
                 plan[i] = plant;
+            } else if let Some(off) = self.track[i] {
+                // A source-driven swing (`Track`): the target is the hip plus
+                // the source's latest hip-relative offset, reach-clamped.
+                let p = self.clamp_reach(hip_t, hip_t + off);
+                feet[i] = p;
+                plan[i] = p;
             } else {
-                // No plant yet: hold the measured foot (no push, no phantom target).
-                feet[i] = fiction.feet[i].pos;
-                plan[i] = feet[i];
+                // A foot settling into stance at the source's world ground
+                // point: a support target, not reach-clamped (the hip's
+                // feasibility clamp keeps the chord legal, and contact latches
+                // the pin where the foot actually is).
+                feet[i] = self.settle[i];
+                plan[i] = self.settle[i];
             }
         }
         self.prev_hip = hip_t;
@@ -424,7 +447,7 @@ mod tests {
         LowerTargets {
             hip_x: 0.0,
             hip_y: HipIntent::Mutual,
-            legs: [LegRequest::Stance; 2],
+            legs: [LegRequest::Settle(Vec2::ZERO); 2],
         }
     }
 
@@ -470,13 +493,13 @@ mod tests {
 
         // One leg may lift while the other supports.
         let mut t = both_stance();
-        t.legs[0] = LegRequest::Swing(Vec2::new(-60.0, -52.0));
+        t.legs[0] = LegRequest::Plant(Vec2::new(-60.0, -52.0));
         let out = d.step(&t, &f, &cfg, dt);
         assert_eq!(out.stance, [false, true], "leg 0 swings on leg 1");
 
         // Now the support leg asks to lift too, while the body is grounded: vetoed.
         let mut t2 = t;
-        t2.legs[1] = LegRequest::Swing(Vec2::new(70.0, -52.0));
+        t2.legs[1] = LegRequest::Plant(Vec2::new(70.0, -52.0));
         let out = d.step(&t2, &f, &cfg, dt);
         assert_eq!(
             out.stance,
@@ -495,7 +518,7 @@ mod tests {
         d.step(&both_stance(), &f, &cfg, dt);
         let plant = Vec2::new(-60.0, -52.0);
         let mut t = both_stance();
-        t.legs[0] = LegRequest::Swing(plant);
+        t.legs[0] = LegRequest::Plant(plant);
         d.step(&t, &f, &cfg, dt);
 
         // Let the swing play out in the air (foot 0 not touching).
@@ -509,7 +532,7 @@ mod tests {
 
         // Ask for it to be stance, still no contact: it waits.
         let mut land = t;
-        land.legs[0] = LegRequest::Stance;
+        land.legs[0] = LegRequest::Settle(Vec2::ZERO);
         out = d.step(&land, &f, &cfg, dt);
         assert!(!out.stance[0], "no stance before contact");
 
@@ -534,14 +557,14 @@ mod tests {
         d.step(&both_stance(), &f, &cfg, dt);
         let plant = Vec2::new(-80.0, -52.0);
         let mut swing = both_stance();
-        swing.legs[0] = LegRequest::Swing(plant);
+        swing.legs[0] = LegRequest::Plant(plant);
         d.step(&swing, &f, &cfg, dt);
 
         // The foot grazes the floor mid-swing, well short of the plant.
         f.feet[0].pos = Vec2::new(-55.0, -52.0);
         f.feet[0].touching = true;
         let mut land = swing;
-        land.legs[0] = LegRequest::Stance;
+        land.legs[0] = LegRequest::Settle(Vec2::ZERO);
         let out = d.step(&land, &f, &cfg, dt);
         assert!(
             !out.stance[0],
@@ -553,6 +576,54 @@ mod tests {
         let out = d.step(&land, &f, &cfg, dt);
         assert!(out.stance[0], "contact at the plant latches");
         assert_eq!(d.pin(0), Some(Vec2::new(-78.0, -52.0)));
+    }
+
+    #[test]
+    fn a_track_swing_follows_the_source_offset_and_settles_on_contact() {
+        let cfg = ControlConfig::default();
+        let dt = 1.0 / 90.0;
+        let mut d = driver();
+        let mut f = flat();
+        d.step(&both_stance(), &f, &cfg, dt);
+
+        // A source-driven swing: the foot target is the hip plus the offset.
+        let off = Vec2::new(30.0, -30.0);
+        let mut t = both_stance();
+        t.legs[0] = LegRequest::Track(off);
+        f.feet[0].touching = false;
+        let out = d.step(&t, &f, &cfg, dt);
+        assert!(!out.stance[0], "the tracked leg lifts off stance");
+        assert_eq!(out.stance[1], true, "the other leg stays the support");
+        let want = out.hip + off;
+        assert!(
+            (out.feet[0] - want).length() < 1e-3,
+            "the foot follows the source offset: {:?} vs {want:?}",
+            out.feet[0]
+        );
+
+        // A second track offset moves the target (no latched plant).
+        t.legs[0] = LegRequest::Track(Vec2::new(40.0, -60.0));
+        let out = d.step(&t, &f, &cfg, dt);
+        assert!((out.feet[0] - (out.hip + Vec2::new(40.0, -60.0))).length() < 1e-3);
+
+        // Settle at a world ground point: still not in contact -> stays swing
+        // and drives to the world target (not reach-clamped).
+        let at = out.hip + Vec2::new(40.0, 60.0);
+        t.legs[0] = LegRequest::Settle(at);
+        let out = d.step(&t, &f, &cfg, dt);
+        assert!(!out.stance[0], "no contact, no stance");
+        assert!(
+            (out.feet[0] - at).length() < 1e-3,
+            "the foot settles at the world point: {:?} vs {at:?}",
+            out.feet[0]
+        );
+
+        // Contact at the settled position latches the pin there.
+        f.feet[0].pos = out.feet[0];
+        f.feet[0].touching = true;
+        let out = d.step(&t, &f, &cfg, dt);
+        assert!(out.stance[0], "contact latches the settle into stance");
+        assert_eq!(d.pin(0), Some(f.feet[0].pos));
     }
 
     #[test]
@@ -627,11 +698,11 @@ mod tests {
         d.step(&both_stance(), &f, &cfg, dt);
         let plant = Vec2::new(-80.0, -52.0);
         let mut t = both_stance();
-        t.legs[0] = LegRequest::Swing(plant);
+        t.legs[0] = LegRequest::Plant(plant);
         let out0 = d.step(&t, &f, &cfg, dt);
         // A different plant requested mid-swing must not move the latched one.
         let mut t2 = t;
-        t2.legs[0] = LegRequest::Swing(Vec2::new(0.0, -52.0));
+        t2.legs[0] = LegRequest::Plant(Vec2::new(0.0, -52.0));
         let out1 = d.step(&t2, &f, &cfg, dt);
         assert_eq!(out0.plan[0], plant);
         assert_eq!(out1.plan[0], plant, "the plant is latched at swing start");
@@ -657,7 +728,7 @@ mod tests {
         let t = LowerTargets {
             hip_x: 30.0,
             hip_y: HipIntent::Mutual,
-            legs: [LegRequest::Stance; 2],
+            legs: [LegRequest::Settle(Vec2::ZERO); 2],
         };
         let out0 = d.step(&t, &f, &cfg, dt);
         assert!(out0.root_v.x > 0.0, "the root drive points at the anchor");
@@ -673,27 +744,29 @@ mod tests {
     }
 
     #[test]
-    fn a_drop_lowers_the_hip_by_the_squat() {
+    fn a_world_hip_target_lowers_the_hip_by_the_squat() {
         let cfg = ControlConfig::default();
         let dt = 1.0 / 90.0;
         let mut d = driver();
         let f = flat();
-        let t = |drop: f32| LowerTargets {
+        let base = support::ready_hip_y(-52.0, &cfg);
+        let t = |y: f32| LowerTargets {
             hip_x: 0.0,
-            hip_y: HipIntent::Drop(drop),
-            legs: [LegRequest::Stance; 2],
+            hip_y: HipIntent::World(y),
+            legs: [LegRequest::Settle(Vec2::ZERO); 2],
         };
-        let mut up = d.step(&t(0.0), &f, &cfg, dt);
+        let mut up = d.step(&t(base), &f, &cfg, dt);
         for _ in 0..20 {
-            up = d.step(&t(0.0), &f, &cfg, dt);
+            up = d.step(&t(up.hip.y), &f, &cfg, dt);
         }
-        let mut down = d.step(&t(15.0), &f, &cfg, dt);
+        let sag = up.hip.y + 15.0;
+        let mut down = d.step(&t(sag), &f, &cfg, dt);
         for _ in 0..20 {
-            down = d.step(&t(15.0), &f, &cfg, dt);
+            down = d.step(&t(sag), &f, &cfg, dt);
         }
         assert!(
             (down.hip.y - (up.hip.y + 15.0)).abs() < 0.5,
-            "a 15 px drop lowers the hip 15 px: {} vs {}",
+            "a 15 px lower world target lowers the hip 15 px: {} vs {}",
             down.hip.y,
             up.hip.y + 15.0
         );

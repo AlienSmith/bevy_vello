@@ -175,13 +175,18 @@ impl Step for RecoverCtrl {
         }
 
         // ---- the request: one leg swings, the other holds stance ----
-        let mut legs = [LegRequest::Stance; 2];
+        // A leg with no step in flight settles where it is (its latched pin, or
+        // the measured foot before the first contact). The landing leg swings
+        // on the driver's arc to the plant, then settles on the plant once the
+        // arc has played out so the driver can latch the contact.
+        let hold = [0, 1].map(|i| self.driver.pin(i).unwrap_or(fiction.feet[i].pos));
+        let mut legs = [LegRequest::Settle(hold[0]), LegRequest::Settle(hold[1])];
         if let Some(s) = self.swing {
-            legs[1 - s] = LegRequest::Stance;
+            legs[1 - s] = LegRequest::Settle(hold[1 - s]);
             legs[s] = if self.landing {
-                LegRequest::Stance
+                LegRequest::Settle(self.plant)
             } else {
-                LegRequest::Swing(self.plant)
+                LegRequest::Plant(self.plant)
             };
         }
         let targets = LowerTargets {

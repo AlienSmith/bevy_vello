@@ -15,7 +15,6 @@
 //! the clip and the end hold have played out; the control stage hands back to standing.
 
 mod lower;
-mod terrain;
 #[cfg(test)]
 mod tests;
 mod timeline;
@@ -74,7 +73,7 @@ impl MocapCtrl {
             f0,
             reach,
             timeline: Timeline::new(),
-            lower: LowerPart::new(reach),
+            lower: LowerPart::new(lower),
             upper: UpperPart::new(),
         }
     }
@@ -148,7 +147,7 @@ impl Step for MocapCtrl {
             // waist P2): the same velocity target on both translates them
             // together, so the upright couple sees no relative error.
             impulse: cfg.mocap_hold.then_some(Impulse::TorsoVel(lo.root_v)),
-            plan: lo.feet,
+            plan: lo.plan,
             mode: LocoMode::Mocap,
             debug: None,
         }

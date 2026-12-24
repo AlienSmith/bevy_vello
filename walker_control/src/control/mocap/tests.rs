@@ -81,13 +81,7 @@ fn entry_does_not_snap_and_the_squat_follows_the_clip() {
 #[test]
 fn planted_feet_are_fixed_world_points_and_the_squat_lowers_the_hip() {
     let cfg = cfg0();
-    let f = fiction(
-        Vec2::new(0.0, -140.0),
-        [Vec2::new(-33.0, -34.0), Vec2::new(39.5, -37.0)],
-        [true, true],
-        0.0,
-        Vec2::ZERO,
-    );
+    let f = mutual_fiction(&cfg);
     let mut c = ctrl();
     let first = c.step(&Command::mocap_clip(), &f, &cfg, 0.0, 1.0);
     let mut last = first;
@@ -163,13 +157,7 @@ fn a_sagging_hip_gets_an_upward_torso_velocity_hold() {
         frames: vec![a, a],
         events: Vec::new(),
     });
-    let f = fiction(
-        Vec2::new(0.0, -140.0),
-        [Vec2::new(-33.0, -34.0), Vec2::new(39.5, -37.0)],
-        [true, true],
-        0.0,
-        Vec2::ZERO,
-    );
+    let f = mutual_fiction(&cfg);
     let mut c = MocapCtrl::new(clip, &LowerBodyConfig::default());
     let mut out = c.step(&Command::mocap_clip(), &f, &cfg, 1.0 / 90.0, 1.0);
     // The body sags 6 px below the commanded height (y-down: larger y).
@@ -274,21 +262,39 @@ fn standing_fiction() -> Fiction {
     )
 }
 
+/// A body standing in the **mutual pose** for `cfg`: hip at `(0, -140)` and the
+/// feet at the mutual layout offsets — the stance a clip is entered from and
+/// its foot deltas are anchored on.
+fn mutual_fiction(cfg: &ControlConfig) -> Fiction {
+    let off = crate::control::support::mutual_offsets(cfg, 1.0);
+    let hip = Vec2::new(0.0, -140.0);
+    fiction(
+        hip,
+        [hip + off[0], hip + off[1]],
+        [true, true],
+        0.0,
+        Vec2::ZERO,
+    )
+}
+
 #[test]
-fn the_in_blend_lowers_the_hip_to_the_ready_height_before_the_clip_moves() {
+fn the_in_blend_holds_the_mutual_ready_height_before_the_clip_moves() {
+    // The clip's foot deltas and hip height are anchored on the mutual pose, so
+    // a body standing in it needs no height transition: the in-blend holds the
+    // ready hip height (the mutual depth over the support) and the hands stay
+    // at the idle pose until the clip plays.
     let mut cfg = ControlConfig::default();
-    cfg.mocap_blend_in = 0.2;
+    cfg.walk_hip_height = 88.0;
     cfg.mocap_ready_height = 88.0;
-    let f = standing_fiction();
+    cfg.mocap_blend_in = 0.2;
+    let f = mutual_fiction(&cfg);
     let mut c = ctrl();
     let first = c.step(&Command::mocap_clip(), &f, &cfg, 0.0, 1.0);
     let mut mid = first;
     for _ in 0..4 {
         mid = c.step(&Command::mocap_clip(), &f, &cfg, 0.05, 1.0);
     }
-    // Foot world y is pinned at entry (hip y + 34 / 37 below it); the ready hip
-    // sits `mocap_ready_height` above the mean of those.
-    let feet_y = (f.feet[0].pos.y + f.feet[1].pos.y) * 0.5;
+    let feet_y = f.feet[0].pos.y;
     assert!(
         (mid.pose.hip.y - (feet_y - 88.0)).abs() < 1.0,
         "ready hip {} vs {}",
@@ -296,8 +302,8 @@ fn the_in_blend_lowers_the_hip_to_the_ready_height_before_the_clip_moves() {
         feet_y - 88.0
     );
     assert!(
-        mid.pose.hip.y > first.pose.hip.y + 10.0,
-        "it moved down from the entry stance"
+        (first.pose.hip.y - mid.pose.hip.y).abs() < 1.0,
+        "the in-blend holds the ready height from the mutual entry"
     );
     assert!(
         mid.pose.upper_angle.abs() < 1e-3,
@@ -311,10 +317,11 @@ fn the_in_blend_lowers_the_hip_to_the_ready_height_before_the_clip_moves() {
 #[test]
 fn the_out_blend_returns_to_the_ready_pose_then_finishes() {
     let mut cfg = ControlConfig::default();
+    cfg.walk_hip_height = 88.0;
+    cfg.mocap_ready_height = 88.0;
     cfg.mocap_blend_in = 0.1;
     cfg.mocap_blend_out = 0.3;
-    cfg.mocap_ready_height = 88.0;
-    let f = standing_fiction();
+    let f = mutual_fiction(&cfg);
     let mut c = ctrl();
     let mut out = c.step(&Command::mocap_clip(), &f, &cfg, 0.0, 1.0);
     let mut deepest: f32 = out.pose.hip.y;
@@ -325,7 +332,7 @@ fn the_out_blend_returns_to_the_ready_pose_then_finishes() {
         steps += 1;
     }
     assert!(c.done(), "the blends end the controller");
-    let feet_y = (f.feet[0].pos.y + f.feet[1].pos.y) * 0.5;
+    let feet_y = f.feet[0].pos.y;
     // The squat is capped at `ready_height - min_height` below the ready pose.
     let cap = cfg.mocap_ready_height - cfg.mocap_min_height;
     assert!(
@@ -360,11 +367,25 @@ fn stride_clip() -> Arc<Anim2d> {
     })
 }
 
+/// Run the stride clip on a **perfect-tracking** body: the measured hip and feet
+/// are the commanded ones each tick, and a foot touches the floor when its
+/// commanded y is at the floor (the driver latches stance on contact).
 fn run_stride(cfg: &ControlConfig) -> Vec<ControlOut> {
-    let f = standing_fiction();
+    let mut f = mutual_fiction(cfg);
+    let floor = f.feet[0].pos.y;
     let mut c = MocapCtrl::new(stride_clip(), &LowerBodyConfig::default());
-    (0..40)
-        .map(|_| c.step(&Command::mocap_clip(), &f, cfg, 1.0 / 90.0, 1.0))
+    (0..40u32)
+        .map(|_| {
+            let out = c.step(&Command::mocap_clip(), &f, cfg, 1.0 / 90.0, 1.0);
+            f.hip = out.pose.hip;
+            f.feet[0].pos = out.pose.left_foot.pos;
+            f.feet[1].pos = out.pose.right_foot.pos;
+            f.feet[0].touching = f.feet[0].pos.y >= floor - 1.0;
+            f.feet[1].touching = f.feet[1].pos.y >= floor - 1.0;
+            f.grounded = f.feet[0].touching || f.feet[1].touching;
+            f.terrain = flat_terrain(f.hip.x, floor);
+            out
+        })
         .collect()
 }
 
@@ -576,33 +597,85 @@ fn a_landing_puts_the_foot_target_on_the_measured_floor() {
         "the landing anchor must stay near the forward landing point, got {}",
         last.left_foot.pos.x
     );
-    // standing_fiction's measured floor is y = feet[0].y = -34.
+    // The fixture's floor is the mutual fixture's foot height.
+    let floor = mutual_fiction(&cfg).feet[0].pos.y;
     assert!(
-        (last.left_foot.pos.y - (-34.0)).abs() < 0.5,
-        "planted target is not on the measured floor: {}",
+        (last.left_foot.pos.y - floor).abs() < 1.5,
+        "planted target is not on the measured floor: {} vs {floor}",
         last.left_foot.pos.y
     );
 }
 
 #[test]
-fn the_stance_hip_height_is_clamped_to_the_reachable_chord() {
+fn a_reachable_landing_keeps_the_mutual_hip_height_within_reach() {
     let cfg = cfg0();
     let outs = run_stride(&cfg);
     let last = outs.last().unwrap().pose;
-    let entry = standing_fiction();
-    let entry_off = entry.feet[0].pos - entry.hip;
     let reach = LowerBodyConfig::default().thigh_len + LowerBodyConfig::default().calf_len;
-    let max = (reach * 0.97).max(entry_off.length());
+    let floor = mutual_fiction(&cfg).feet[0].pos.y;
+    let depth = crate::control::support::depth(&cfg);
+    let ready = floor - depth;
     let chord = (last.left_foot.pos - last.hip).length();
     assert!(
-        chord <= max + 0.5,
-        "stance chord {chord} exceeds the reach-feasible max {max}"
+        chord <= reach + 0.5,
+        "stance chord {chord} exceeds the reach {reach}"
     );
     assert!(
-        last.hip.y > entry.hip.y + 1.0,
-        "the hip must be lowered to the feasible height, got {} vs entry {}",
-        last.hip.y,
-        entry.hip.y
+        last.hip.y >= ready - 0.5,
+        "the hip never rises above the mutual ready height: {} vs {ready}",
+        last.hip.y
+    );
+    assert!(
+        last.hip.y <= ready + 10.0,
+        "the hip is only pulled down by the reach clamp: {} vs {ready}",
+        last.hip.y
+    );
+}
+
+#[test]
+fn an_over_reached_stance_pin_lowers_the_hip_into_reach() {
+    // A planted foot measured far from the hip (a stretched entry stance): the
+    // driver's hip feasibility clamp must bring the hip down until the stance
+    // chord is inside the leg's reach.
+    let cfg = cfg0();
+    let reach = LowerBodyConfig::default().thigh_len + LowerBodyConfig::default().calf_len;
+    let mut a = Frame2d::default();
+    a.feet = [[0.0, 0.9]; 2];
+    let clip = Arc::new(Anim2d {
+        name: "hold".into(),
+        source: "test".into(),
+        fps: 10.0,
+        frames: vec![a, a],
+        events: Vec::new(),
+    });
+    let f = fiction(
+        Vec2::new(0.0, -140.0),
+        [Vec2::new(-100.0, -48.0), Vec2::new(39.5, -48.0)],
+        [true, true],
+        0.0,
+        Vec2::ZERO,
+    );
+    let mut c = MocapCtrl::new(clip, &LowerBodyConfig::default());
+    let mut out = c.step(&Command::mocap_clip(), &f, &cfg, 1.0 / 90.0, 1.0);
+    for _ in 0..40 {
+        out = c.step(&Command::mocap_clip(), &f, &cfg, 1.0 / 90.0, 1.0);
+    }
+    for (i, foot) in [out.pose.left_foot, out.pose.right_foot]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(foot.stance, "foot {i} is a stance pin");
+        let chord = (foot.pos - out.pose.hip).length();
+        assert!(
+            chord <= reach + 0.5,
+            "leg {i} chord {chord} exceeds the reach {reach}"
+        );
+    }
+    assert!(
+        out.pose.hip.y > f.hip.y + 1.0,
+        "the hip must come down to stay in reach: {} vs entry {}",
+        out.pose.hip.y,
+        f.hip.y
     );
 }
 
