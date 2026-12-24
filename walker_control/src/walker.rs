@@ -719,8 +719,9 @@ mod tests {
         }
         let out = w.out().expect("control must produce an output");
         assert_eq!(out.mode, LocoMode::Standing);
-        // The stand frame is anchored at the measured hip and emits the quiet
-        // rest offsets under it (the gait's walk depth, blueprint x spread).
+        // No traced column under the stance feet in this fixture, so the rest is
+        // the flat kinematic shape: anchored at the measured hip and emitting the
+        // quiet rest offsets under it (gait depth, blueprint x spread).
         let hip = w.observer.fiction.hip;
         assert_eq!(out.pose.hip, hip);
         let depth = w.config.control.walk_hip_height;

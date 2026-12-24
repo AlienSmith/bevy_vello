@@ -8,8 +8,9 @@ use super::config::ControlConfig;
 use super::math::smoothstep01;
 use super::output::ControlOut;
 use super::step::Step;
+use super::support;
 
-/// Balanced quiet stance: the **v10 rest pose**, hardcoded.
+/// Balanced quiet stance: the **mutual rest pose** on the local ground.
 ///
 /// # The pose is translation-invariant, so only offsets matter
 /// The actuate layer never reads a world position: it consumes only the
@@ -19,9 +20,18 @@ use super::step::Step;
 /// space changes *nothing*. What actuates the legs is the **shape**: the two
 /// hip→foot offset vectors and the lean.
 ///
-/// That is why this controller feeds **no physics feedback**: every value it
-/// emits is a constant offset from the blueprint's rest pose. Reading the
-/// measured hip or feet here would close a loop and let a sag walk away.
+/// # Ground-referenced rest
+/// The shape is the authored x spread at the gait's depth, but its **y is
+/// referenced to the measured support** under each foot's column: each foot
+/// sits on its own surface and the hip sits the rest depth above the LOWER
+/// support ([`super::support::surface_ref`], [`super::support::ready_hip_y`]).
+/// On flat ground both supports agree and the emitted offsets are exactly the
+/// rest offsets; on a step the upper leg folds (its y offset shrinks) instead of
+/// the foot being commanded into the tread. An unknown column falls back to the
+/// measured foot height; `walk_hip_height <= 0` keeps the hardcoded v10 rest
+/// kinematic (the safety net). The support is the only feedback: the measured
+/// hip still anchors x, and the hip's emitted world y is the rest height (it
+/// does not change the actuation, which reads offsets only).
 ///
 /// # The constants
 /// Taken from `v10.character.json` (SVG units, then × 0.5 spawn scale), all
@@ -65,11 +75,6 @@ pub struct StandingCtrl {
     /// grounded 0.95 → 0.79 while the body drops). With the hardcoded rest this
     /// stays `true` from construction and the pose is bit-identical.
     seeded: bool,
-    /// Persistent leg offsets to hold instead of the rest stance
-    /// ([`StandingCtrl::holding_from`]). Used for a mocap → standing handoff so
-    /// the clip's exit stance is preserved instead of easing to the hardcoded
-    /// right-ahead rest.
-    hold: Option<[Vec2; 2]>,
 }
 
 /// v10 rest offsets under `P3`, px at spawn scale 0.5 (y-down: +y is below).
@@ -118,6 +123,12 @@ pub(super) fn rest_offsets(cfg: &ControlConfig) -> [Vec2; 2] {
 /// when the config field is `<= 0`.
 const STAND_SETTLE_TS: f32 = 0.15;
 
+/// Shortest hip→foot vertical offset the ground-referenced rest will command
+/// for a leg whose support is far above the lower one (the chord floor used by
+/// the leg IK elsewhere). A taller step than this is left to the physics to
+/// land — the offset is not used to drive a foot through a riser.
+const REST_CHORD_FLOOR: f32 = 20.0;
+
 impl StandingCtrl {
     pub fn new(_lower: &walker_math::LowerBodyConfig) -> Self {
         Self {
@@ -125,7 +136,6 @@ impl StandingCtrl {
             entry: None,
             settle_t: 0.0,
             seeded: false,
-            hold: None,
         }
     }
 
@@ -142,21 +152,6 @@ impl StandingCtrl {
             entry: Some(entry),
             settle_t: 0.0,
             seeded: true,
-            hold: None,
-        }
-    }
-
-    /// A standing controller that holds the previous mode's last commanded leg
-    /// offsets instead of easing into the rest stance. Used after a mocap clip:
-    /// the clip can end in a lunge or staggered stance, and easing both feet to
-    /// the hardcoded right-ahead rest while they are loaded produces a hop.
-    pub fn holding_from(offsets: [Vec2; 2]) -> Self {
-        Self {
-            since: 0.0,
-            entry: None,
-            settle_t: 0.0,
-            seeded: true,
-            hold: Some(offsets),
         }
     }
 }
@@ -173,10 +168,39 @@ impl Step for StandingCtrl {
         if dt > 0.0 {
             self.since += dt;
         }
-        // The rest stance is the hardcoded v10 pose, or the squashed neutral the
-        // config asks for (see `rest_offsets`), unless a previous mode handed off
-        // an explicit stance to hold (`holding_from`).
-        let [rest_left, rest_right] = self.hold.unwrap_or_else(|| rest_offsets(cfg));
+        // The rest layout: the authored x spread at the gait's depth (the
+        // hardcoded v10 offsets when no depth is configured — the safety net).
+        let rest = rest_offsets(cfg);
+        // Ground-referenced rest: each foot sits on the measured support under
+        // its column and the hip sits the rest depth above the LOWER support,
+        // so on a step the upper leg folds (its y offset shrinks) instead of
+        // the foot being commanded into the tread. Flat ground: both supports
+        // agree and the target offsets ARE the rest offsets (bit-identical).
+        // With no depth configured, or a stance column not measured yet, hold
+        // the flat rest shape kinematically as before — never mix a traced
+        // surface with a hovered measured foot.
+        let surf = if cfg.walk_hip_height > 0.0 {
+            let s = [0, 1].map(|i| fiction.terrain.surface_near(fiction.hip.x + rest[i].x));
+            match s {
+                [Some(sl), Some(sr)] => Some([sl, sr]),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let (hip, target) = match surf {
+            Some([sl, sr]) => {
+                let hip_y = support::ready_hip_y(sl.max(sr), cfg);
+                let target = [
+                    // The foot stays on its own surface; the offset only stops
+                    // at the chord floor for an absurd step (physics lands it).
+                    Vec2::new(rest[0].x, (sl - hip_y).max(REST_CHORD_FLOOR)),
+                    Vec2::new(rest[1].x, (sr - hip_y).max(REST_CHORD_FLOOR)),
+                ];
+                (Vec2::new(fiction.hip.x, hip_y), target)
+            }
+            None => (fiction.hip, rest),
+        };
         // On the first tick of a squashed rest, start from the measured feet so
         // the spawn eases into the shorter stance instead of commanding the fold
         // in one step (`StandingCtrl::new` is also reached on a mode fallback, so
@@ -184,7 +208,7 @@ impl Step for StandingCtrl {
         if !self.seeded {
             self.seeded = true;
             let eps = 1e-3;
-            let squashed = (rest_left != REST_LEFT_FOOT) || (rest_right != REST_RIGHT_FOOT);
+            let squashed = (rest[0] != REST_LEFT_FOOT) || (rest[1] != REST_RIGHT_FOOT);
             if squashed && self.entry.is_none() {
                 let entry = [
                     fiction.feet[0].pos - fiction.hip,
@@ -193,21 +217,20 @@ impl Step for StandingCtrl {
                 // Only if the measured stance actually differs from the target;
                 // an already-squashed body (a second clip falling back to Standing
                 // through `new`) should not schedule a no-op settle.
-                if (entry[0] - rest_left).length() > eps || (entry[1] - rest_right).length() > eps {
+                if (entry[0] - target[0]).length() > eps || (entry[1] - target[1]).length() > eps {
                     self.entry = Some(entry);
                 }
             }
         }
-        // Anchor the frame at the measured hip so the *world* pose is right, but
-        // emit only offsets: the shape is the v10 rest pose (or eases into it
-        // for a handoff settle), so the emitted joint rests coincide with the
-        // rest pose and land in actuate's dead zone. The body then stands on its
-        // own rigid bones, exactly as it does with no actuation at all.
+        // The emitted leg shape is the target offsets (or eases into them for a
+        // handoff settle), so the emitted joint rests coincide with the rest
+        // pose and land in actuate's dead zone. The body then stands on its own
+        // rigid bones, exactly as it does with no actuation at all.
         //
         // A handoff starts at the previous mode's last commanded offsets and
         // eases to the rest shape over `STAND_SETTLE_TS`. The entry is captured
         // ONCE, so this is a scheduled stand-up, not a feedback loop: after the
-        // settle the controller is the constant rest pose again.
+        // settle the controller is the constant rest shape again.
         // The settle window: the config's `stand_settle_ts` when set, else the
         // measured `STAND_SETTLE_TS`. `<= 0` steps instantly (the old pop).
         let settle_ts = if cfg.stand_settle_ts > 0.0 {
@@ -216,17 +239,16 @@ impl Step for StandingCtrl {
             STAND_SETTLE_TS
         };
         let (left_off, right_off) = match self.entry {
-            None => (rest_left, rest_right),
+            None => (target[0], target[1]),
             Some(entry) => {
                 let e = smoothstep01(self.settle_t / settle_ts);
                 self.settle_t += dt.max(0.0);
                 if e >= 1.0 {
                     self.entry = None;
                 }
-                (entry[0].lerp(rest_left, e), entry[1].lerp(rest_right, e))
+                (entry[0].lerp(target[0], e), entry[1].lerp(target[1], e))
             }
         };
-        let hip = fiction.hip;
         let left_foot = hip + left_off;
         let right_foot = hip + right_off;
 
@@ -267,6 +289,7 @@ impl Step for StandingCtrl {
 mod tests {
     use super::*;
     use crate::control::test_support::*;
+    use crate::terrain_grid::{TerrainGrid, GRID_TRACES};
     #[test]
     fn standing_emits_the_hardcoded_v10_rest_offsets() {
         // The frame is the v10 rest pose: constant offsets under the measured
@@ -422,36 +445,128 @@ mod tests {
         assert!((last[1] - rest[1]).length() < 1e-3);
     }
 
-    #[test]
-    fn holding_from_preserves_the_exit_stance_instead_of_splaying_to_rest() {
-        let cfg = ControlConfig::default();
+    /// A terrain window with one step at `split_x`: `left_y` below it, `right_y`
+    /// above it.
+    fn step_terrain(hip_x: f32, left_y: f32, right_y: f32, split_x: f32) -> TerrainGrid {
+        let mut g = TerrainGrid::new(hip_x);
+        for i in 0..GRID_TRACES {
+            let x = TerrainGrid::column_x(g.trace_index(i));
+            let y = if x < split_x { left_y } else { right_y };
+            g.sample(x, Some(y));
+        }
+        g
+    }
+
+    fn settle(c: &mut StandingCtrl, f: &Fiction, cfg: &ControlConfig) -> ControlOut {
         let dt = 1.0 / 90.0;
-        let entry = [Vec2::new(52.0, 88.0), Vec2::new(-18.0, 88.0)];
-        assert_ne!(
-            entry,
-            rest_offsets(&cfg),
-            "the fixture must differ from the hardcoded rest"
-        );
+        let mut out = c.step(&Command::default(), f, cfg, dt, 1.0);
+        for _ in 0..(STAND_SETTLE_TS / dt).ceil() as usize + 2 {
+            out = c.step(&Command::default(), f, cfg, dt, 1.0);
+        }
+        out
+    }
+
+    #[test]
+    fn the_flat_rest_puts_both_feet_on_the_support_at_the_rest_depth() {
+        let cfg = ControlConfig::default();
         let f = fiction(
             Vec2::new(0.0, -140.0),
-            [Vec2::new(52.0, -52.0), Vec2::new(-18.0, -52.0)],
+            [Vec2::new(-33.0, -52.0), Vec2::new(39.5, -52.0)],
             [true, true],
             0.0,
             Vec2::ZERO,
         );
-        let mut c = StandingCtrl::holding_from(entry);
-        for _ in 0..30 {
-            let out = c.step(&Command::default(), &f, &cfg, dt, 1.0);
-            let offs = [
+        let mut c = StandingCtrl::new(&walker_math::LowerBodyConfig::default());
+        let out = settle(&mut c, &f, &cfg);
+        let depth = rest_offsets(&cfg)[0].y;
+        assert!(
+            (out.pose.hip.y - (-52.0 - depth)).abs() < 1e-3,
+            "hip at the rest depth above the floor: {:?}",
+            out.pose.hip
+        );
+        assert_eq!(out.pose.left_foot.pos.y, -52.0, "left foot on the floor");
+        assert_eq!(out.pose.right_foot.pos.y, -52.0, "right foot on the floor");
+        assert_eq!(
+            [
                 out.pose.left_foot.pos - out.pose.hip,
-                out.pose.right_foot.pos - out.pose.hip,
-            ];
-            assert_eq!(
-                offs, entry,
-                "the handed-off stance is held, not splayed to rest"
-            );
-            assert!(out.pose.left_foot.stance && out.pose.right_foot.stance);
-        }
+                out.pose.right_foot.pos - out.pose.hip
+            ],
+            rest_offsets(&cfg),
+            "on flat ground the emitted shape is the rest offsets"
+        );
+    }
+
+    #[test]
+    fn the_rest_folds_the_upper_leg_on_a_step() {
+        // The left foot is on a tread 40 px above the right one. The rest must
+        // keep each foot on its own surface and only fold the upper leg — never
+        // command the left foot into the floor at `hip + depth`.
+        let cfg = ControlConfig::default();
+        let mut f = fiction(
+            Vec2::new(0.0, -140.0),
+            [Vec2::new(-33.0, -92.0), Vec2::new(39.5, -52.0)],
+            [true, true],
+            0.0,
+            Vec2::ZERO,
+        );
+        f.terrain = step_terrain(0.0, -92.0, -52.0, 0.0);
+        let mut c = StandingCtrl::new(&walker_math::LowerBodyConfig::default());
+        let out = settle(&mut c, &f, &cfg);
+        let depth = rest_offsets(&cfg)[0].y;
+        assert!(
+            (out.pose.hip.y - (-52.0 - depth)).abs() < 1e-3,
+            "hip is the rest depth above the LOWER support: {:?}",
+            out.pose.hip
+        );
+        assert!(
+            (out.pose.left_foot.pos.y - (-92.0)).abs() < 1e-3,
+            "upper foot on its own tread: {:?}",
+            out.pose.left_foot.pos
+        );
+        assert!(
+            (out.pose.right_foot.pos.y - (-52.0)).abs() < 1e-3,
+            "lower foot on the floor: {:?}",
+            out.pose.right_foot.pos
+        );
+        let l = out.pose.left_foot.pos - out.pose.hip;
+        let r = out.pose.right_foot.pos - out.pose.hip;
+        assert_eq!(l.x, -33.0, "the x spread is untouched");
+        assert_eq!(r.x, 39.5, "the x spread is untouched");
+        assert!(
+            (l.y - (depth - 40.0)).abs() < 1e-3,
+            "upper leg folded: {l:?}"
+        );
+        assert!(
+            (r.y - depth).abs() < 1e-3,
+            "lower leg at the rest depth: {r:?}"
+        );
+    }
+
+    #[test]
+    fn an_unmeasured_support_keeps_the_flat_rest_shape() {
+        // No traced column under a stance foot: no ground reference yet, so the
+        // controller holds the flat rest shape anchored at the measured hip
+        // (exactly the pre-ground-reference behaviour).
+        let cfg = ControlConfig::default();
+        let mut f = fiction(
+            Vec2::new(0.0, -140.0),
+            [Vec2::new(-33.0, -52.0), Vec2::new(39.5, -52.0)],
+            [true, true],
+            0.0,
+            Vec2::ZERO,
+        );
+        f.terrain = TerrainGrid::new(f.hip.x);
+        let mut c = StandingCtrl::new(&walker_math::LowerBodyConfig::default());
+        let out = settle(&mut c, &f, &cfg);
+        assert_eq!(out.pose.hip, f.hip, "anchored at the measured hip");
+        assert_eq!(
+            [
+                out.pose.left_foot.pos - out.pose.hip,
+                out.pose.right_foot.pos - out.pose.hip
+            ],
+            rest_offsets(&cfg),
+            "the flat rest shape"
+        );
     }
 
     #[test]

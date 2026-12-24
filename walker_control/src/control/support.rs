@@ -36,16 +36,17 @@ const REACH_SLACK: f32 = GRID_SPACING;
 /// The **mutual pose**'s hip depth: the one height walking, standing and clips
 /// share, px (Vello y-down — how far below the hip the support sits).
 ///
-/// `mocap_ready_height` is the documented mutual height and the height the
-/// authored clips are retargeted against; `walk_hip_height` is the gait's and
-/// the standing rest's depth. They agree in the QA scenes (`WALK_HIP_HEIGHT=88`);
-/// when both are set the clip's ready height wins, because the clips' motion
-/// assumes it. Both `<= 0` falls back to the hardcoded v10 rest depth.
+/// `walk_hip_height` is the gait's depth and the standing rest's depth (and the
+/// host's `WALK_HIP_HEIGHT` sweep knob), so it wins when set;
+/// `mocap_ready_height` is the clips' ready pose height and is the fallback.
+/// The two are documented to be the same posture (the QA scenes set
+/// `WALK_HIP_HEIGHT=88` against the 88 default) and collapse into one value
+/// later. Both `<= 0` falls back to the hardcoded v10 rest depth.
 pub(super) fn depth(cfg: &ControlConfig) -> f32 {
-    if cfg.mocap_ready_height > 0.0 {
-        cfg.mocap_ready_height
-    } else if cfg.walk_hip_height > 0.0 {
+    if cfg.walk_hip_height > 0.0 {
         cfg.walk_hip_height
+    } else if cfg.mocap_ready_height > 0.0 {
+        cfg.mocap_ready_height
     } else {
         0.5 * (REST_LEFT_FOOT.y + REST_RIGHT_FOOT.y)
     }
@@ -54,15 +55,15 @@ pub(super) fn depth(cfg: &ControlConfig) -> f32 {
 /// The mutual pose's foot offsets from the hip, mirrored by `facing`
 /// (`+1` faces `+x`, `-1` faces `-x`): the resting stance on flat ground.
 ///
-/// The x spread is the v10 rest layout (left behind, right ahead, the layout
-/// the clips were authored against) and the y is [`depth`]. With both heights
-/// unset the hardcoded v10 offsets (fully extended) are returned unchanged, so
-/// the `walk_hip_height <= 0` fallback stays bit-identical to
+/// The x spread is the v10 rest layout (left behind, right ahead — the layout
+/// the clips were authored against) and the y is the rest depth: [`depth`] when
+/// a depth is configured, else the hardcoded v10 offsets (fully extended)
+/// unchanged, so the `walk_hip_height <= 0` safety net stays bit-identical to
 /// [`rest_offsets`].
 pub(super) fn mutual_offsets(cfg: &ControlConfig, facing: f32) -> [Vec2; 2] {
     let [l, r] = rest_offsets(cfg);
     let fwd = if facing < 0.0 { -1.0 } else { 1.0 };
-    if cfg.mocap_ready_height > 0.0 || cfg.walk_hip_height > 0.0 {
+    if cfg.walk_hip_height > 0.0 || cfg.mocap_ready_height > 0.0 {
         let d = depth(cfg);
         [Vec2::new(l.x * fwd, d), Vec2::new(r.x * fwd, d)]
     } else {
@@ -172,14 +173,14 @@ mod tests {
     }
 
     #[test]
-    fn the_depth_prefers_the_clip_ready_height_then_the_walk_depth() {
+    fn the_depth_prefers_the_walk_depth_then_the_clip_ready_height() {
         let mut cfg = ControlConfig::default();
         cfg.mocap_ready_height = 88.0;
         cfg.walk_hip_height = 92.0;
-        assert_eq!(depth(&cfg), 88.0, "the clips' ready height wins");
-        cfg.mocap_ready_height = 0.0;
-        assert_eq!(depth(&cfg), 92.0, "the gait's depth is the fallback");
+        assert_eq!(depth(&cfg), 92.0, "the standing rest / gait depth wins");
         cfg.walk_hip_height = 0.0;
+        assert_eq!(depth(&cfg), 88.0, "the clip's ready height is the fallback");
+        cfg.mocap_ready_height = 0.0;
         assert_eq!(depth(&cfg), 0.5 * (REST_LEFT_FOOT.y + REST_RIGHT_FOOT.y));
     }
 
