@@ -1,23 +1,15 @@
 //! Terrain support selection for the mocap lower body.
 //!
-//! The clip is hip-relative and in-place: it says where each foot should be
-//! *relative to the hip*, not which world point to plant on. This module picks
-//! a stance support sample from the measured terrain grid by comparing the
-//! candidate hip→foot vector with the mocap hip→foot vector (distance and
-//! direction in one error term), with slope and reach preferences.
+//! The scoring lives in [`crate::control::support::choose_plant`], shared with
+//! the rest of the lower body: the clip is hip-relative and in-place, so it
+//! says where a foot should be *relative to the hip*, not which world point to
+//! plant on. This wrapper is the mocap lower body's call site until it is
+//! ported onto the shared driver.
 
 use glam::Vec2;
 
-use crate::terrain_grid::{TerrainGrid, GRID_SPACING};
-
-/// Penalty on a cell whose two bounding traces disagree (a riser face).
-const SLOPE_WEIGHT: f32 = 4.0;
-/// Penalty per squared pixel a candidate chord exceeds the leg's safe reach.
-/// Strong enough that a modest reach overshoot loses to a farther but legal cell.
-const REACH_WEIGHT: f32 = 20.0;
-/// Slack on the reachability gate: one grid cell, covering the cell-centre
-/// quantization and the few px between the desired foot y and the cell surface.
-const REACH_SLACK: f32 = GRID_SPACING;
+use crate::control::support::choose_plant;
+use crate::terrain_grid::TerrainGrid;
 
 /// Pick the terrain support point whose hip→foot distance/direction is closest
 /// to the mocap-implied `desired` foot, preferring flat cells and reachable
@@ -34,36 +26,7 @@ pub(super) fn choose_stance_support(
     max_chord: f32,
     flat_eps: f32,
 ) -> Option<Vec2> {
-    if !hip.is_finite() || !desired.is_finite() || !max_chord.is_finite() {
-        return None;
-    }
-    let want = desired - hip;
-    let mut best: Option<(f32, Vec2)> = None;
-    for cell in terrain.cells() {
-        let Some(y) = cell.surface() else {
-            continue;
-        };
-        let p = Vec2::new(cell.x_mid(), y);
-        let cand = p - hip;
-        // A support the leg cannot reach is not a candidate at all. Without this
-        // a sparse/partially-measured grid can return a cell far outside reach
-        // as the "closest" one (measured: a 66 px pin jump on landing).
-        if cand.length() > max_chord + REACH_SLACK {
-            continue;
-        }
-        // One term covers both distance and direction: the vector difference.
-        let mut score = (cand - want).length_squared();
-        let slope = cell.slope().unwrap_or(0.0);
-        if slope.abs() > flat_eps {
-            score += SLOPE_WEIGHT * slope * slope;
-        }
-        let over = (cand.length() - max_chord).max(0.0);
-        score += REACH_WEIGHT * over * over;
-        if best.map_or(true, |(b, _)| score < b) {
-            best = Some((score, p));
-        }
-    }
-    best.map(|(_, p)| p)
+    choose_plant(terrain, hip, desired, max_chord, flat_eps)
 }
 
 #[cfg(test)]

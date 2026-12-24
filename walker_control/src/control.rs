@@ -41,6 +41,7 @@ mod mocap;
 mod output;
 mod standing;
 mod step;
+mod support;
 mod walk;
 
 #[cfg(test)]
