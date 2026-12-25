@@ -100,6 +100,21 @@ impl Impulse {
     }
 }
 
+/// A controller's request to hand the body to another mode after this tick.
+///
+/// The gait (which has the terrain grid and the travel direction) owns the cliff
+/// decision: when the hip has crossed a cliff lip it hands the body to the fall
+/// controller. `control_stage` consumes this from `Controller::take_handoff`
+/// and puts the mode machine into the requested mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Handoff {
+    /// The mode to hand over to.
+    pub mode: LocoMode,
+    /// True when the handover is a **step-off** — feet may still touch the lip,
+    /// so the fall must be held until contact is actually lost.
+    pub stepping_off: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ControlOut {
     /// Exactly what actuate consumes this tick.

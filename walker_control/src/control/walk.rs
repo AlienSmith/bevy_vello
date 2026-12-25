@@ -8,7 +8,7 @@ use crate::pose_score::{self, ScoreInput};
 use super::command::{Command, LocoMode};
 use super::config::ControlConfig;
 use super::math::{smootherstep01, smoothstep01};
-use super::output::ControlOut;
+use super::output::{ControlOut, Handoff};
 use super::step::Step;
 
 /// Settling time of the height servo's vertical velocity target, seconds. The
@@ -146,6 +146,12 @@ const LAND_Y_TOLERANCE: f32 = 8.0;
 /// rejects those gap jumps.
 const AIM_MAX_PRED_ERR: f32 = 2.0 * crate::terrain_grid::GRID_SPACING;
 
+/// How far past a cliff lip (in the travel direction) the hip must travel
+/// before the walk hands the body to the fall controller, px. The margin keeps
+/// the body committed to the drop before the tuck takes over and gives the
+/// handover one tick of slack (~7 ticks at 120 px/s).
+const CLIFF_HANDOFF_MARGIN: f32 = 10.0;
+
 /// Simple gait phase. Only the feet are scheduled; the body is driven by
 /// [`ControlOut::torso_accel`], and the stance legs hold it up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -263,6 +269,14 @@ pub struct WalkingCtrl {
     swing_has_aim: bool,
     /// Completed swings; the first lift-off also waits out the squat ramp.
     steps: u32,
+    /// Travel sign the current step / stride was planned with. A command
+    /// direction flip (forward step interrupted by a backward walk, or the
+    /// reverse) is detected against this and the gait re-seeds its pins/step
+    /// for the new direction (see [`Self::reseed_direction`]).
+    step_dir: f32,
+    /// Set once the walk has crossed a cliff lip and wants the body handed to the
+    /// fall controller; consumed by `Controller::take_handoff`.
+    handoff: Option<Handoff>,
 }
 
 impl WalkingCtrl {
@@ -288,6 +302,8 @@ impl WalkingCtrl {
             swing_aim_y: 0.0,
             swing_has_aim: false,
             steps: 0,
+            step_dir: 1.0,
+            handoff: None,
         }
     }
 
@@ -427,38 +443,151 @@ impl WalkingCtrl {
         }
     }
 
-    /// First tick: latch the measured plants and pick the trailing foot to
-    /// swing first (the front foot supports the first step).
+    /// Clamp the predicted plant `2·pred − pin` into the leg's reachable band
+    /// ahead of the stance pin, onto the near side of a cliff lip (if any), AND
+    /// into the terrain columns the grid can see this tick. The gap guard
+    /// (`within`) then measures from a plant the leg can make and the grid
+    /// actually holds; without this a body displaced from the pin predicts a
+    /// plant beyond reach / beyond the visible window / past a cliff, and the
+    /// guard rejects every column — the gait holds in double support.
+    fn clamp_ideal_x(
+        ideal_x: f32,
+        pin_x: f32,
+        s: f32,
+        max_dx: f32,
+        win_lo: f32,
+        win_hi: f32,
+        lip_x: Option<f32>,
+    ) -> f32 {
+        let span = 2.0 * max_dx.max(0.0);
+        let reach = if s >= 0.0 {
+            ideal_x.clamp(pin_x, pin_x + span)
+        } else {
+            ideal_x.clamp(pin_x - span, pin_x)
+        };
+        let near_side = match lip_x {
+            Some(lip) if s >= 0.0 => reach.min(lip),
+            Some(lip) => reach.max(lip),
+            None => reach,
+        };
+        near_side.clamp(win_lo, win_hi)
+    }
+
+    /// The world x span of the terrain columns visible in the grid window.
+    fn visible_span(terrain: &crate::terrain_grid::TerrainGrid) -> (f32, f32) {
+        use crate::terrain_grid::{TerrainGrid, GRID_TRACES};
+        let lo = TerrainGrid::column_x(terrain.trace_index(0));
+        let hi = TerrainGrid::column_x(terrain.trace_index(GRID_TRACES - 1));
+        (lo.min(hi), lo.max(hi))
+    }
+
+    /// Latch the world pins and pick the swing leg from the measured feet,
+    /// aware of which feet are actually TOUCHING.
+    ///
+    /// A still-airborne foot — the jump's leap leg at the landing handover —
+    /// must NOT become a floor stance pin: latching `pin_y` from the terrain
+    /// for it commanded it ~60 px down in one tick and kicked it forward, then
+    /// the pin yanked it back. Instead a non-touching foot becomes the swing
+    /// leg, and while it is still in the double-support tick its pin keeps its
+    /// MEASURED y so the stance target does not drag it to the floor.
+    ///
+    /// With both feet grounded (or neither) the swing leg stays the trailing
+    /// foot in the travel direction, as before. Returns the entry hip→foot depth
+    /// from the grounded foot when there is one.
+    fn latch_feet(&mut self, s: f32, fiction: &Fiction) -> f32 {
+        let touching = [fiction.feet[0].touching, fiction.feet[1].touching];
+        for i in 0..2 {
+            self.pin_x[i] = fiction.feet[i].pos.x;
+            self.pin_y[i] = if touching[i] {
+                // Latch the ground, not the (possibly lagging) foot particle.
+                fiction
+                    .terrain
+                    .surface_near(fiction.feet[i].pos.x)
+                    .unwrap_or(fiction.feet[i].pos.y)
+            } else {
+                // Not on the ground: never invent a floor surface under it.
+                fiction.feet[i].pos.y
+            };
+        }
+        self.swing_leg = match touching {
+            [true, false] => 1,
+            [false, true] => 0,
+            _ => {
+                let behind = |i: usize| (fiction.feet[i].pos.x - fiction.hip.x) * s;
+                if behind(0) <= behind(1) {
+                    0
+                } else {
+                    1
+                }
+            }
+        };
+        self.swing_from_dx = 0.0;
+        self.swing_from_x = fiction.feet[self.swing_leg].pos.x;
+        self.swing_aim_x = fiction.feet[self.swing_leg].pos.x;
+        self.swing_aim_y = self.pin_y[self.swing_leg];
+        self.step_dir = s;
+
+        // Entry depth from the grounded foot if there is one (an airborne foot's
+        // height is not a hip→support depth); both feet when neither touches.
+        let any_touch = touching[0] || touching[1];
+        let mut depth = 0.0;
+        let mut n = 0u32;
+        for i in 0..2 {
+            if any_touch && !touching[i] {
+                continue;
+            }
+            depth += fiction.feet[i].pos.y - fiction.hip.y;
+            n += 1;
+        }
+        if n == 0 {
+            depth = fiction.feet[0].pos.y - fiction.hip.y;
+            n = 1;
+        }
+        depth / n as f32
+    }
+
+    /// First tick: latch the measured plants and pick the foot to swing first
+    /// (contact-aware; see [`Self::latch_feet`]).
     fn seed(&mut self, cmd: &Command, fiction: &Fiction, facing: f32) {
         self.seeded = true;
         self.since = 0.0;
         self.phase = WalkPhase::DoubleSupport;
         self.timer = 0.0;
         self.steps = 0;
+        self.swing_has_aim = false;
 
-        let mut depth = 0.0;
-        for i in 0..2 {
-            self.pin_x[i] = fiction.feet[i].pos.x;
-            // Latch the ground, not the (possibly lagging) foot particle.
-            self.pin_y[i] = fiction
-                .terrain
-                .surface_near(fiction.feet[i].pos.x)
-                .unwrap_or(fiction.feet[i].pos.y);
-            depth += (fiction.feet[i].pos.y - fiction.hip.y) * 0.5;
-        }
+        let s = Self::travel_sign(cmd, facing);
+        let depth = self.latch_feet(s, fiction);
         self.entry_depth = depth.clamp(20.0, self.reach);
         // The height ease starts from the MEASURED hip, not the standing rig:
         // the entry pose is wherever the body actually is, and the first swing
         // eases to the law's `low_y − depth` from here.
         self.pose_y = fiction.hip.y;
         self.pose_y_from = fiction.hip.y;
+    }
 
-        let s = Self::travel_sign(cmd, facing);
-        let behind = |i: usize| (fiction.feet[i].pos.x - fiction.hip.x) * s;
-        self.swing_leg = if behind(0) <= behind(1) { 0 } else { 1 };
-        self.swing_from_dx = 0.0;
-        self.swing_from_x = fiction.feet[self.swing_leg].pos.x;
-        self.swing_aim_x = fiction.feet[self.swing_leg].pos.x;
+    /// Re-latch the world pins and the step from the MEASURED feet when the
+    /// commanded travel direction flips mid-walk (a forward step interrupted by
+    /// a backward walk, or the reverse). This is `seed()`'s pin/step part
+    /// WITHOUT the entry squat/pose reset, so the squat depth and the `since`
+    /// clock carry on and the next swing waits only the normal double support.
+    ///
+    /// Erasing the old pins is the point: a stance pin is a world anchor, and
+    /// after a reversal the old anchor sits on the wrong side of the body — the
+    /// reach gate and the gap guard then reject every candidate and the gait
+    /// would otherwise freeze in double support re-submitting that stale world
+    /// position. Re-latching on the measured feet makes the first plant in the
+    /// new direction reachable again.
+    fn reseed_direction(&mut self, s: f32, fiction: &Fiction) {
+        self.latch_feet(s, fiction);
+        self.phase = WalkPhase::DoubleSupport;
+        self.timer = 0.0;
+        self.swing_has_aim = false;
+    }
+
+    /// Take the cliff handoff the last `step` requested, if any.
+    pub fn take_handoff(&mut self) -> Option<Handoff> {
+        self.handoff.take()
     }
 }
 
@@ -489,6 +618,42 @@ impl Step for WalkingCtrl {
 
         let v_cmd = cmd.vx();
         let s = Self::travel_sign(cmd, facing);
+
+        // ---- Direction flip: interrupt the step and re-latch the pins ----
+        // Only a commanded direction counts (a released/zero command braking
+        // to a stop must not flip the step). A forward step interrupted by a
+        // backward walk (or the reverse) drops the step in progress and
+        // re-seeds the pins from the measured feet for the new direction, so
+        // the next plant is reachable instead of freezing in double support.
+        let cmd_dir = if v_cmd.abs() > 1e-3 {
+            v_cmd.signum()
+        } else {
+            self.step_dir
+        };
+        if self.seeded && fiction.grounded && cmd_dir != self.step_dir {
+            self.reseed_direction(cmd_dir, fiction);
+        }
+
+        // ---- Cliff lip in the travel direction: limit the plant, hand over ----
+        // One threshold (`airborne_min_drop`) decides walkable step vs cliff for
+        // both the placement and the handover. While approaching, the plan may
+        // not plant past the lip; once the hip is `CLIFF_HANDOFF_MARGIN` past it
+        // the walk hands the body to the fall controller, which tucks both feet
+        // under the hip.
+        let cliff_lip = fiction.terrain.cliff_lip_ahead(
+            fiction.hip.x,
+            s,
+            cfg.airborne_min_drop,
+            CLIFF_HANDOFF_MARGIN + crate::terrain_grid::GRID_SPACING,
+        );
+        if let Some(lip) = cliff_lip {
+            if (fiction.hip.x - lip) * s >= CLIFF_HANDOFF_MARGIN {
+                self.handoff = Some(Handoff {
+                    mode: LocoMode::Airborne,
+                    stepping_off: fiction.grounded,
+                });
+            }
+        }
 
         // ---- Leaving the ground is NOT this controller's problem ----
         // The gait's stance pins are world GROUND points; past a ledge there is
@@ -633,21 +798,31 @@ impl Step for WalkingCtrl {
                     // So the window is widened to accept anything a stride plan
                     // could produce, and the gap guard is kept at its original
                     // strictness only when there is no stride target.
-                    let ideal_x = 2.0 * pred_x - pin_x;
+                    let (win_lo, win_hi) = Self::visible_span(&fiction.terrain);
+                    let ideal_x = Self::clamp_ideal_x(
+                        2.0 * pred_x - pin_x,
+                        pin_x,
+                        s,
+                        max_dx,
+                        win_lo,
+                        win_hi,
+                        cliff_lip,
+                    );
                     let window = match base.stride_len {
                         Some(s) => AIM_MAX_PRED_ERR + s,
                         None => AIM_MAX_PRED_ERR,
                     };
                     let within = |a: &pose_score::PoseScore| (a.x - ideal_x).abs() <= window;
-                    let aim = pose_score::choose(&fiction.terrain, &base)
+                    let aim = pose_score::choose_before(&fiction.terrain, &base, cliff_lip)
                         .filter(&within)
                         .or_else(|| {
-                            pose_score::choose(
+                            pose_score::choose_before(
                                 &fiction.terrain,
                                 &ScoreInput {
                                     prefer_corners: false,
                                     ..base
                                 },
+                                cliff_lip,
                             )
                             .filter(&within)
                         });
@@ -836,7 +1011,16 @@ impl Step for WalkingCtrl {
             let t_rem = (swing_ts - self.timer).max(0.0);
             let pred_x =
                 fiction.hip.x + (fiction.v_hip.x * v_blend_w + v_cmd_x * (1.0 - v_blend_w)) * t_rem;
-            let ideal_x = 2.0 * pred_x - pin_x;
+            let (win_lo, win_hi) = Self::visible_span(&fiction.terrain);
+            let ideal_x = Self::clamp_ideal_x(
+                2.0 * pred_x - pin_x,
+                pin_x,
+                s,
+                max_dx,
+                win_lo,
+                win_hi,
+                cliff_lip,
+            );
             let rescore = ScoreInput {
                 pin_x,
                 pin_y: self.pin_y[1 - self.swing_leg],
@@ -870,15 +1054,16 @@ impl Step for WalkingCtrl {
                 Some(s) => AIM_MAX_PRED_ERR + s,
                 None => AIM_MAX_PRED_ERR,
             };
-            let chosen = pose_score::choose(&fiction.terrain, &rescore)
+            let chosen = pose_score::choose_before(&fiction.terrain, &rescore, cliff_lip)
                 .filter(|a| (a.x - ideal_x).abs() <= window)
                 .or_else(|| {
-                    pose_score::choose(
+                    pose_score::choose_before(
                         &fiction.terrain,
                         &ScoreInput {
                             prefer_corners: false,
                             ..rescore
                         },
+                        cliff_lip,
                     )
                     .filter(|a| (a.x - ideal_x).abs() <= window)
                 });
@@ -1283,6 +1468,367 @@ mod tests {
             0.5 * (plant - pin) <= max_dx + 1.5,
             "half-stride {} exceeds the reach {max_dx}",
             0.5 * (plant - pin)
+        );
+    }
+
+    #[test]
+    fn a_command_reversal_reseeds_the_pins_and_steps_backward() {
+        // The QA reversal: walk forward, then flip the command backward. The
+        // old world pins sit on the wrong side of the body, so without the
+        // re-seed the reach gate and gap guard reject every candidate and the
+        // gait freezes in double support re-submitting the stale world targets.
+        // The flip must erase the pins (re-latch on the measured feet) and
+        // start a step in the new (negative) direction.
+        let low = LowerBodyConfig::default();
+        let cfg = ControlConfig::default();
+        let mut c = WalkingCtrl::new(&low);
+
+        // Measured stance from the reversal frame: left (on the stair) ahead,
+        // right behind, hip between them.
+        let measured = [Vec2::new(502.0, 311.0), Vec2::new(443.0, 311.0)];
+        let hip = Vec2::new(463.0, 220.0);
+        let back = Command::Walk {
+            dir: -1.0,
+            speed: 120.0,
+        };
+
+        // Seed as a forward walker.
+        let f_fwd = fiction(hip, measured, [true, true], 0.0, Vec2::new(120.0, 0.0));
+        let _ = c.step(&Command::walk(120.0), &f_fwd, &cfg, DT, 1.0);
+        assert_eq!(c.step_dir, 1.0, "seeded forward");
+
+        // The reversal: the step direction flips, the old pins are erased and
+        // re-latched from the measured feet, and the swing leg is re-picked
+        // for the new travel direction.
+        let f_back = fiction(hip, measured, [true, true], 0.0, Vec2::new(-120.0, 0.0));
+        let mut out = c.step(&back, &f_back, &cfg, DT, 1.0);
+        assert_eq!(
+            c.step_dir, -1.0,
+            "the step direction flipped with the command"
+        );
+        assert_eq!(
+            c.pin_x[0], measured[0].x,
+            "left pin re-latched on the measured foot"
+        );
+        assert_eq!(
+            c.pin_x[1], measured[1].x,
+            "right pin re-latched on the measured foot"
+        );
+
+        // Keep walking backward: the gait must leave double support (a swing
+        // starts) with its aim BEHIND the stance pin in the new direction.
+        let mut hip_x = hip.x;
+        let mut swung = !foot_is_stance(&out, c.swing_leg);
+        for _ in 0..300 {
+            if swung {
+                break;
+            }
+            hip_x -= 120.0 * DT;
+            let fi = fiction(
+                Vec2::new(hip_x, hip.y),
+                measured,
+                [true, true],
+                0.0,
+                Vec2::new(-120.0, 0.0),
+            );
+            out = c.step(&back, &fi, &cfg, DT, 1.0);
+            if !foot_is_stance(&out, c.swing_leg) {
+                swung = true;
+            }
+        }
+        assert!(
+            swung,
+            "the gait must leave double support and step after the flip"
+        );
+        let stance_pin = c.pin_x[1 - c.swing_leg];
+        assert!(
+            (c.swing_aim_x - stance_pin) < 0.0,
+            "the backward aim must be behind the stance pin: aim {} pin {}",
+            c.swing_aim_x,
+            stance_pin
+        );
+    }
+
+    #[test]
+    fn the_second_step_back_takes_a_visible_column_not_an_out_of_window_hold() {
+        // The QA reversal's second step: the left foot has landed back at 410
+        // and the body walked on to ~398 while the right stance pin is still at
+        // 448. Travelling backward, the predicted plant (`2·pred − pin`) lands
+        // more than GRID_BEHIND cells (60 px) behind the hip — the visible grid
+        // window on hip 398 only reaches x = 330 — so the gap guard rejected
+        // every visible column and the gait held in double support while the
+        // stance pin stretched past the leg's reach (measured 131 px against a
+        // 110 px reach). The liftoff must take the nearest visible reachable
+        // column instead of holding.
+        let low = LowerBodyConfig::default();
+        let mut cfg = ControlConfig::default();
+        cfg.walk_hip_height = 88.0;
+        let mut c = WalkingCtrl::new(&low);
+        c.seeded = true;
+        c.step_dir = -1.0;
+        c.since = 10.0;
+        c.entry_depth = 88.0;
+        c.pose_y = 220.0;
+        c.pose_y_from = 220.0;
+        c.phase = WalkPhase::DoubleSupport;
+        c.timer = 0.0;
+        c.steps = 5;
+        c.swing_leg = 1;
+        c.pin_x = [410.0, 448.0];
+        c.pin_y = [308.0, 308.0];
+        c.swing_has_aim = false;
+        c.swing_from_dx = 0.0;
+        c.swing_from_x = 448.0;
+        c.swing_aim_x = 448.0;
+        c.swing_aim_y = 308.0;
+        c.swing_ts = low.swing_duration_ts.max(0.05);
+        c.swing_ts_eff = c.swing_ts;
+        c.reach = low.thigh_len + low.calf_len;
+
+        let hip = Vec2::new(398.0, 220.0);
+        let mut f = fiction(
+            hip,
+            [Vec2::new(401.0, 308.0), Vec2::new(448.0, 307.0)],
+            [true, true],
+            0.0,
+            Vec2::new(-120.0, 0.0),
+        );
+        f.terrain = flat_terrain(hip.x, 308.0);
+        let back_edge = crate::terrain_grid::TerrainGrid::column_x(f.terrain.trace_index(0));
+        assert_eq!(back_edge, 330.0, "the grid's visible back edge");
+
+        let back = Command::Walk {
+            dir: -1.0,
+            speed: 120.0,
+        };
+        let out = c.step(&back, &f, &cfg, DT, 1.0);
+        assert!(
+            !foot_is_stance(&out, 1),
+            "the right leg must lift instead of holding in double support"
+        );
+        assert!(
+            c.swing_aim_x >= back_edge,
+            "the plant must be a column the grid can see: aim {} back edge {back_edge}",
+            c.swing_aim_x
+        );
+    }
+
+    /// A terrain grid with a step at `step_x`: `lower_y` on the `lower_right`
+    /// side of the step, `upper_y` on the other side.
+    fn drop_terrain(
+        hip_x: f32,
+        step_x: f32,
+        upper_y: f32,
+        lower_y: f32,
+        lower_right: bool,
+    ) -> crate::terrain_grid::TerrainGrid {
+        use crate::terrain_grid::{TerrainGrid, GRID_TRACES};
+        let mut g = TerrainGrid::new(hip_x);
+        for i in 0..GRID_TRACES {
+            let x = TerrainGrid::column_x(g.trace_index(i));
+            let lower = if lower_right {
+                x >= step_x
+            } else {
+                x <= step_x
+            };
+            g.sample(x, Some(if lower { lower_y } else { upper_y }));
+        }
+        g
+    }
+
+    /// A `WalkingCtrl` placed in a cruising double-support state (cliff tests).
+    fn cruise_ctrl(
+        low: &LowerBodyConfig,
+        cfg: &ControlConfig,
+        hip: Vec2,
+        pins: [Vec2; 2],
+        swing_leg: usize,
+        dir: f32,
+    ) -> WalkingCtrl {
+        let mut c = WalkingCtrl::new(low);
+        c.seeded = true;
+        c.step_dir = dir;
+        c.since = 10.0;
+        c.entry_depth = cfg.walk_hip_height;
+        c.pose_y = hip.y;
+        c.pose_y_from = hip.y;
+        c.phase = WalkPhase::DoubleSupport;
+        c.timer = 0.0;
+        c.steps = 5;
+        c.swing_leg = swing_leg;
+        c.pin_x = [pins[0].x, pins[1].x];
+        c.pin_y = [pins[0].y, pins[1].y];
+        c.swing_has_aim = false;
+        c.swing_from_dx = 0.0;
+        c.swing_from_x = pins[swing_leg].x;
+        c.swing_aim_x = pins[swing_leg].x;
+        c.swing_aim_y = pins[swing_leg].y;
+        c.swing_ts = low.swing_duration_ts.max(0.05);
+        c.swing_ts_eff = c.swing_ts;
+        c.reach = low.thigh_len + low.calf_len;
+        c
+    }
+
+    #[test]
+    fn a_cliff_ahead_is_not_planted_past_and_hands_off_at_the_margin() {
+        let low = LowerBodyConfig::default();
+        let mut cfg = ControlConfig::default();
+        cfg.walk_hip_height = 88.0;
+        let (upper, lower) = (300.0, 360.0); // drop 60 > airborne_min_drop (48)
+        let step_x = 100.0; // lower flat starts at 100 -> lip at column 90
+        let depth = cfg.walk_hip_height;
+        let pins = [Vec2::new(10.0, upper), Vec2::new(50.0, upper)];
+        let hip = Vec2::new(40.0, upper - depth);
+        let mut c = cruise_ctrl(&low, &cfg, hip, pins, 1, 1.0);
+        let mut f = fiction(hip, pins, [true, true], 0.0, Vec2::new(120.0, 0.0));
+        f.terrain = drop_terrain(hip.x, step_x, upper, lower, true);
+
+        let out = c.step(&Command::walk(120.0), &f, &cfg, DT, 1.0);
+        assert!(
+            c.take_handoff().is_none(),
+            "far from the lip: no handoff yet"
+        );
+        assert!(
+            !foot_is_stance(&out, 1),
+            "the gait keeps stepping toward the cliff"
+        );
+        assert!(
+            c.swing_aim_x <= 90.0,
+            "the plant must stay on the near side of the lip (90), got {}",
+            c.swing_aim_x
+        );
+
+        // The hip is now 10 px past the lip (x = 100): hand over to the fall.
+        let hip2 = Vec2::new(100.0, upper - depth);
+        let mut f2 = fiction(
+            hip2,
+            [Vec2::new(70.0, upper), Vec2::new(110.0, lower)],
+            [true, true],
+            0.0,
+            Vec2::new(120.0, 0.0),
+        );
+        f2.terrain = drop_terrain(hip2.x, step_x, upper, lower, true);
+        let _ = c.step(&Command::walk(120.0), &f2, &cfg, DT, 1.0);
+        assert_eq!(
+            c.take_handoff(),
+            Some(Handoff {
+                mode: LocoMode::Airborne,
+                stepping_off: true,
+            }),
+            "the hip 10 px past the lip hands over to the fall"
+        );
+    }
+
+    #[test]
+    fn a_cliff_behind_is_not_planted_past_and_hands_off_symmetrically() {
+        let low = LowerBodyConfig::default();
+        let mut cfg = ControlConfig::default();
+        cfg.walk_hip_height = 88.0;
+        let (upper, lower) = (300.0, 360.0);
+        let step_x = 0.0; // lower flat on the -x side -> lip at column 10
+        let depth = cfg.walk_hip_height;
+        let pins = [Vec2::new(90.0, upper), Vec2::new(70.0, upper)];
+        let hip = Vec2::new(60.0, upper - depth);
+        let mut c = cruise_ctrl(&low, &cfg, hip, pins, 1, -1.0);
+        let back = Command::Walk {
+            dir: -1.0,
+            speed: 120.0,
+        };
+        let mut f = fiction(hip, pins, [true, true], 0.0, Vec2::new(-120.0, 0.0));
+        f.terrain = drop_terrain(hip.x, step_x, upper, lower, false);
+
+        let out = c.step(&back, &f, &cfg, DT, 1.0);
+        assert!(c.take_handoff().is_none());
+        assert!(!foot_is_stance(&out, 1));
+        assert!(
+            c.swing_aim_x >= 10.0 - 1e-3,
+            "the backward plant must stay on the near side of the lip (10), got {}",
+            c.swing_aim_x
+        );
+
+        // Hip 10 px past the lip going -x (x = 0): hand over.
+        let hip2 = Vec2::new(0.0, upper - depth);
+        let mut f2 = fiction(
+            hip2,
+            [Vec2::new(10.0, upper), Vec2::new(-10.0, lower)],
+            [true, true],
+            0.0,
+            Vec2::new(-120.0, 0.0),
+        );
+        f2.terrain = drop_terrain(hip2.x, step_x, upper, lower, false);
+        let _ = c.step(&back, &f2, &cfg, DT, 1.0);
+        assert_eq!(
+            c.take_handoff(),
+            Some(Handoff {
+                mode: LocoMode::Airborne,
+                stepping_off: true,
+            }),
+            "the backward hip 10 px past the lip hands over to the fall"
+        );
+    }
+
+    #[test]
+    fn a_walkable_step_down_still_plants_on_the_lower_tread() {
+        let low = LowerBodyConfig::default();
+        let mut cfg = ControlConfig::default();
+        cfg.walk_hip_height = 88.0;
+        let (upper, lower) = (300.0, 330.0); // drop 30 <= 48: walkable
+        let step_x = 100.0;
+        let depth = cfg.walk_hip_height;
+        let pins = [Vec2::new(10.0, upper), Vec2::new(50.0, upper)];
+        let hip = Vec2::new(40.0, upper - depth);
+        let mut c = cruise_ctrl(&low, &cfg, hip, pins, 1, 1.0);
+        let mut f = fiction(hip, pins, [true, true], 0.0, Vec2::new(120.0, 0.0));
+        f.terrain = drop_terrain(hip.x, step_x, upper, lower, true);
+
+        let out = c.step(&Command::walk(120.0), &f, &cfg, DT, 1.0);
+        assert!(c.take_handoff().is_none(), "a walkable step is not a cliff");
+        assert!(!foot_is_stance(&out, 1));
+        assert!(
+            c.swing_aim_x > step_x,
+            "the aim may land on the lower tread past the step, got {}",
+            c.swing_aim_x
+        );
+        assert_eq!(
+            c.swing_aim_y, lower,
+            "the lower tread is the landing surface"
+        );
+    }
+
+    #[test]
+    fn a_landing_handover_swings_the_airborne_foot_instead_of_pinning_it_to_the_floor() {
+        // The jump landing handover (jump.csv): the left foot is grounded
+        // (y 306) and the right foot is the jump's leap leg still ~56 px above
+        // the floor (y 252, ahead of the hip). The old seed pinned BOTH feet to
+        // the floor and swung the grounded left, commanding the airborne right
+        // foot ~60 px down in one tick (the forward kick, then the pin yanked it
+        // back). The airborne foot must become the swing leg and never be
+        // commanded to a floor surface.
+        let low = LowerBodyConfig::default();
+        let cfg = ControlConfig::default();
+        let hip = Vec2::new(619.0, 196.0);
+        let feet = [Vec2::new(604.0, 306.0), Vec2::new(665.0, 252.0)];
+        let mut f = fiction(hip, feet, [true, false], 0.0, Vec2::new(120.0, 0.0));
+        f.terrain = flat_terrain(hip.x, 308.0);
+        let mut c = WalkingCtrl::new(&low);
+        let out = c.step(&Command::walk(120.0), &f, &cfg, DT, 1.0);
+
+        assert_eq!(
+            c.swing_leg, 1,
+            "the airborne right foot must be the swing leg"
+        );
+        assert_eq!(
+            c.pin_y[1], feet[1].y,
+            "the airborne foot's pin keeps its measured y, not the floor"
+        );
+        assert_eq!(
+            c.pin_y[0], 308.0,
+            "the grounded left foot pins on the floor"
+        );
+        assert!(
+            (out.pose.right_foot.pos.y - feet[1].y).abs() < 1e-3,
+            "the airborne foot is not commanded to the floor: got {}",
+            out.pose.right_foot.pos.y
         );
     }
 

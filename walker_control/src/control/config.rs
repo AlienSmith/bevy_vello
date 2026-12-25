@@ -525,10 +525,12 @@ impl Default for ControlConfig {
             // from the expected stance line, so the climb path stays inert and
             // flat is bit-identical.
             climb_flat_eps: 2.0,
-            // 20 px — five times the fbm map's largest adjacent step (4 px), and
-            // far below the stairs' 40 px risers and 280 px cliff. A contact blip
-            // over a bump must not hand the body to the fall controller.
-            airborne_min_drop: 20.0,
+            // One threshold for both the walk's cliff/step decision and the
+            // fall's ledge check: above a walkable stair riser (40 px) so the
+            // gait can still step down a stair by squashing, below the ramp-end
+            // cliff (~58 px) so that one is a cliff. A contact blip over a bump
+            // (fbm adjacent step 4 px) must not hand the body to the fall.
+            airborne_min_drop: 48.0,
             mocap_available: false,
             // Off by default: the gate is a gameplay-feel choice (a rapid re-press
             // waits for the stand to settle) and the squashed stand already

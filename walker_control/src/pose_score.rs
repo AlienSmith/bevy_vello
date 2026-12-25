@@ -212,20 +212,35 @@ pub const CORNER_STEP_THRESHOLD: f32 = 10.0;
 /// candidate's cost is exactly the velocity divergence the old inline
 /// expression produced.
 pub fn choose(grid: &TerrainGrid, input: &ScoreInput) -> Option<PoseScore> {
-    let scorers = [
+    choose_impl(grid, input, &default_scorers(input), None)
+}
+
+/// As [`choose`], but never plants past a cliff lip at `lip_x` (in the travel
+/// direction). A column beyond the lip is the drop, not a foothold for this
+/// gait: the walk may keep stepping up to the lip, but the plan cannot reach
+/// across it. `None` = no lip seen, identical to [`choose`].
+pub fn choose_before(
+    grid: &TerrainGrid,
+    input: &ScoreInput,
+    lip_x: Option<f32>,
+) -> Option<PoseScore> {
+    choose_impl(grid, input, &default_scorers(input), lip_x)
+}
+
+fn default_scorers(input: &ScoreInput) -> [Scorer; 2] {
+    [
         Scorer::FeetReach(FeetReach {
             limit: input.reach * REACH_SAFE_FRACTION,
         }),
         Scorer::HipVelocityDivergence,
-    ];
-    choose_with_scorers(grid, input, &scorers)
+    ]
 }
 
 /// As [`choose`], but with a single explicit scoring rule. Candidate
 /// generation, the imagined midpoint pose and the tie-break (strict `<`, so the
 /// incumbent wins ties) are shared; the rule only returns a cost per candidate.
 pub fn choose_with(grid: &TerrainGrid, input: &ScoreInput, scorer: Scorer) -> Option<PoseScore> {
-    choose_with_scorers(grid, input, std::slice::from_ref(&scorer))
+    choose_impl(grid, input, std::slice::from_ref(&scorer), None)
 }
 
 /// As [`choose`], but with an explicit list of scoring rules. Costs are summed;
@@ -234,6 +249,15 @@ pub fn choose_with_scorers(
     grid: &TerrainGrid,
     input: &ScoreInput,
     scorers: &[Scorer],
+) -> Option<PoseScore> {
+    choose_impl(grid, input, scorers, None)
+}
+
+fn choose_impl(
+    grid: &TerrainGrid,
+    input: &ScoreInput,
+    scorers: &[Scorer],
+    lip_x: Option<f32>,
 ) -> Option<PoseScore> {
     let s = if input.travel_sign < 0.0 { -1.0 } else { 1.0 };
 
@@ -267,6 +291,14 @@ pub fn choose_with_scorers(
             continue;
         };
         let x_p = TerrainGrid::column_x(k);
+
+        // Never plant past a cliff lip in the travel direction: the ground
+        // beyond the lip is the drop, not a foothold for this gait.
+        if let Some(lip) = lip_x {
+            if (x_p - lip) * s > 0.0 {
+                continue;
+            }
+        }
 
         // Ahead of the planted foot, in the direction of travel. `0` would land
         // both feet in the same place.

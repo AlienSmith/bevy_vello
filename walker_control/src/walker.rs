@@ -452,6 +452,12 @@ pub fn control_stage(w: &mut Walker) {
     // The same `out` the actuator will read, so the command block can never
     // describe a different pose than the one being actuated.
     w.telemetry.write_control(&out, &command);
+    // A controller-requested mode handoff (the walk owns the cliff decision and
+    // asks for the fall just past the lip): apply it to the mode machine so the
+    // next tick rebuilds into that controller.
+    if let Some(h) = w.controller.take_handoff() {
+        w.state.hand_off(h.mode, h.stepping_off);
+    }
 }
 
 /// Actuate stage (runs after control, before the physics chain): turn the

@@ -8,7 +8,7 @@ use super::command::{Command, LocoMode};
 use super::config::ControlConfig;
 use super::hop::HopCtrl;
 use super::jump_gait::SimpleJumpCtrl;
-use super::output::ControlOut;
+use super::output::{ControlOut, Handoff};
 use super::recover::RecoverCtrl;
 use super::standing::StandingCtrl;
 use super::step::Step;
@@ -201,6 +201,16 @@ impl Controller {
         match self {
             Controller::Airborne(c) => c.finished(),
             _ => false,
+        }
+    }
+
+    /// A controller's request to hand the body to another mode (the walk owns
+    /// the cliff decision and hands over to the fall just past the lip). Taken
+    /// once; `None` for every controller that never asks.
+    pub fn take_handoff(&mut self) -> Option<Handoff> {
+        match self {
+            Controller::Walking(c) => c.take_handoff(),
+            _ => None,
         }
     }
 
@@ -418,27 +428,6 @@ pub fn cliff_lip_x(fiction: &Fiction, drop_min: f32) -> Option<f32> {
     None
 }
 
-/// Does the grid STILL show a cliff at the latched lip `lip_x`? The lip is
-/// behind the hip by the time it matters, so it is re-checked against the live
-/// grid every tick instead of being trusted: a stale latch (the grid re-sampled
-/// into flat ground since) must never hand a walking body to the fall.
-fn lip_still_valid(fiction: &Fiction, lip_x: f32, drop_min: f32) -> bool {
-    use crate::terrain_grid::{CellState, TerrainGrid};
-    let grid = &fiction.terrain;
-    let k = TerrainGrid::anchor_of(lip_x + 0.5 * crate::terrain_grid::GRID_SPACING);
-    let (Some(lip), Some(next)) = (grid.trace(k), grid.trace(k + 1)) else {
-        // Outside the window: nothing contradicts it.
-        return true;
-    };
-    if lip.state == CellState::Miss {
-        return false;
-    }
-    match next.state {
-        CellState::Miss | CellState::Unknown => true,
-        CellState::Solid => lip.state == CellState::Solid && next.y - lip.y > drop_min,
-    }
-}
-
 fn jump_aligned(fiction: &Fiction) -> bool {
     fiction
         .feet
@@ -469,10 +458,6 @@ pub struct LocoState {
     /// (`mocap_launch_gate`). Latched on the press and consumed by the launch, so
     /// a quick tap is not lost while the body finishes settling.
     mocap_armed: bool,
-    /// x of the cliff lip last seen ahead while walking. Latched because the
-    /// terrain window is hip-centred and the lip is behind the hip by the time
-    /// it matters.
-    cliff_lip: Option<f32>,
     /// The current [`LocoMode::Airborne`] began as a STEP-OFF: the hip crossed a
     /// cliff lip while a foot still touched. The fall is held until contact has
     /// actually been lost once (or [`STEP_OFF_MAX`]), because the first ticks are
@@ -495,7 +480,6 @@ impl Default for LocoState {
             jump_prev: false,
             mocap_prev: false,
             mocap_armed: false,
-            cliff_lip: None,
             stepping_off: false,
             left_ground: false,
             step_off_air: 0.0,
@@ -513,6 +497,20 @@ impl LocoState {
         self.stepping_off && !self.left_ground
     }
 
+    /// Put the machine into `mode` on a controller's handoff request (the walk
+    /// owns the cliff decision and hands the body to the fall just past the
+    /// lip). Sets up the step-off debounce exactly as the old machine-side
+    /// handover did.
+    pub fn hand_off(&mut self, mode: LocoMode, stepping_off: bool) {
+        self.stepping_off = stepping_off;
+        self.left_ground = !stepping_off;
+        self.step_off_air = 0.0;
+        if mode != self.mode {
+            self.mode = mode;
+            self.since = 0.0;
+        }
+    }
+
     /// Decide the mode for this tick.
     pub fn decide(
         &mut self,
@@ -528,27 +526,8 @@ impl LocoState {
         } else {
             self.ungrounded_for += dt.max(0.0);
         }
-        // Remember where the cliff lip is while walking toward it.
-        match (self.mode, cliff_lip_x(fiction, cfg.airborne_min_drop)) {
-            (LocoMode::Walking, Some(x)) => self.cliff_lip = Some(x),
-            (LocoMode::Walking, None) => {
-                // Forget a lip we are no longer near (stopped, turned round).
-                if self
-                    .cliff_lip
-                    .map_or(false, |x| fiction.hip.x < x - LEDGE_LOOKAHEAD)
-                {
-                    self.cliff_lip = None;
-                }
-            }
-            _ => {}
-        }
-        if self.mode == LocoMode::Walking {
-            if let Some(x) = self.cliff_lip {
-                if !lip_still_valid(fiction, x, cfg.airborne_min_drop) {
-                    self.cliff_lip = None;
-                }
-            }
-        }
+        // Cliff lips are the walk controller's job now: it limits the plant to
+        // the near side and signals the handover once the hip is past the lip.
         // Contact must stay lost for the debounce, not blip: the tucking feet
         // brush the lip for a few ticks after the step-off begins.
         if self.mode == LocoMode::Airborne {
@@ -718,19 +697,9 @@ impl LocoState {
             (LocoMode::Walking, Some(_)) if jump_ready && !cfg.use_learned && !cfg.kinematic => {
                 LocoMode::SimpleJump
             }
-            // The hip has crossed a CLIFF LIP: the ground it is walking on ends
-            // and the body is committed to the drop, whatever the feet say. The
-            // gait cannot plan a plant past the lip (every column is empty or
-            // out of reach), so it parks both feet in double support on the lip
-            // while the hip travels on. Hand over now; the fall tucks both feet
-            // under the hip and the machine returns to the gait on landing.
-            (LocoMode::Walking, Some(_)) if self.cliff_lip.map_or(false, |x| fiction.hip.x > x) => {
-                self.stepping_off = fiction.grounded;
-                self.left_ground = !fiction.grounded;
-                self.step_off_air = 0.0;
-                self.cliff_lip = None;
-                LocoMode::Airborne
-            }
+            // (The cliff-lip handover is owned by the walk controller now; it
+            // requests `LocoMode::Airborne` through `Controller::take_handoff`
+            // once the hip is past the lip.)
             // Losing the ground mid-walk (stepping off a ledge) is a ballistic
             // fall, not a gait phase: the stance pins are world ground points
             // and there is no ground under them any more. Hand over to the
@@ -888,49 +857,40 @@ mod tests {
     }
 
     #[test]
-    fn the_hip_crossing_a_cliff_lip_hands_over_while_the_feet_still_touch() {
-        // The ramp-top stall: both feet planted on the lip (so `grounded`), the
-        // gait finds no plant over the gap, and the hip walks on past the edge.
-        // Crossing the lip must hand over to the fall regardless of contact, and
-        // the fall must be held until contact is actually lost.
+    fn a_walk_requested_cliff_handoff_holds_airborne_until_contact_is_lost_and_regained() {
+        // The walk owns the cliff decision now: it requests the handover via
+        // `hand_off` once the hip is past the lip. The machine must hold the
+        // step-off fall while the feet still touch the lip, ignore a brief
+        // contact blip, and only hand back to the walk after contact is lost
+        // and regained below.
         let cfg = ControlConfig::default();
         let mut st = LocoState::new();
         let dt = 1.0 / 90.0;
         let v = Vec2::new(120.0, 0.0);
         let feet = [Vec2::new(-30.0, -90.0), Vec2::new(20.0, -90.0)];
-        // Lip at x = 30 (last solid column); hip approaches from the left.
+        // Lip at x = 40 (last solid column); hip crossed it to x = 44.
         let at = |hip_x: f32, touching: [bool; 2]| Fiction {
             terrain: cliff_terrain(hip_x, -90.0, 40.0),
             ..fiction(Vec2::new(hip_x, -140.0), feet, touching, 0.0, v)
         };
-        for hip_x in [0.0, 10.0, 20.0, 29.0] {
-            assert_eq!(
-                st.decide(
-                    Some(Command::walk(120.0)),
-                    &at(hip_x, [true, true]),
-                    &cfg,
-                    dt
-                ),
-                LocoMode::Walking,
-                "before the lip the gait keeps walking"
-            );
-        }
+        // The walk crossed the lip while a foot still touched: it hands over.
+        st.hand_off(LocoMode::Airborne, true);
+        assert!(st.stepping_off());
         assert_eq!(
             st.decide(
                 Some(Command::walk(120.0)),
-                &at(33.0, [true, true]),
+                &at(44.0, [true, true]),
                 &cfg,
                 dt
             ),
             LocoMode::Airborne,
             "hip past the lip, feet still touching: step off"
         );
-        assert!(st.stepping_off());
         // Still grounded through the lip: the fall holds, it does not bounce back.
         assert_eq!(
             st.decide(
                 Some(Command::walk(120.0)),
-                &at(36.0, [true, true]),
+                &at(46.0, [true, true]),
                 &cfg,
                 dt
             ),
@@ -941,7 +901,7 @@ mod tests {
             assert_eq!(
                 st.decide(
                     Some(Command::walk(120.0)),
-                    &at(40.0, [false, false]),
+                    &at(48.0, [false, false]),
                     &cfg,
                     dt
                 ),
@@ -951,7 +911,7 @@ mod tests {
         assert_eq!(
             st.decide(
                 Some(Command::walk(120.0)),
-                &at(42.0, [true, true]),
+                &at(50.0, [true, true]),
                 &cfg,
                 dt
             ),
@@ -962,7 +922,7 @@ mod tests {
         for _ in 0..8 {
             st.decide(
                 Some(Command::walk(120.0)),
-                &at(44.0, [false, false]),
+                &at(52.0, [false, false]),
                 &cfg,
                 dt,
             );
@@ -971,7 +931,7 @@ mod tests {
         assert_eq!(
             st.decide(
                 Some(Command::walk(120.0)),
-                &at(46.0, [true, true]),
+                &at(54.0, [true, true]),
                 &cfg,
                 dt
             ),

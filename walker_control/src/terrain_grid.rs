@@ -416,6 +416,60 @@ impl TerrainGrid {
         self.surface(k)
     }
 
+    /// World x of the nearest **cliff lip** in the direction of travel
+    /// (`travel_sign`, `>0` = +x, `<0` = −x): the last solid column before the
+    /// surface drops by more than `drop_min` (y-down, so a larger y is lower) or
+    /// a traced `Miss`.
+    ///
+    /// The visible window is scanned in travel order, so it works for both
+    /// travel directions. A lip behind the hip by more than `past_margin` is
+    /// ignored, so a caller that hands off just *past* the lip can still see it.
+    /// Returns `None` when the ground ahead is continuous.
+    pub fn cliff_lip_ahead(
+        &self,
+        hip_x: f32,
+        travel_sign: f32,
+        drop_min: f32,
+        past_margin: f32,
+    ) -> Option<f32> {
+        let s = if travel_sign < 0.0 { -1.0 } else { 1.0 };
+        let mut order = [0usize; GRID_TRACES];
+        for (i, slot) in order.iter_mut().enumerate() {
+            *slot = i;
+        }
+        if s < 0.0 {
+            order.reverse();
+        }
+        let mut prev: Option<(f32, f32)> = None; // (x, y) of the last solid
+        for i in order {
+            let k = self.trace_index(i);
+            let x = Self::column_x(k);
+            let Some(cell) = self.trace(k) else {
+                continue;
+            };
+            match cell.state {
+                CellState::Solid => {
+                    if let Some((lx, ly)) = prev {
+                        if cell.y - ly > drop_min && (lx - hip_x) * s >= -past_margin {
+                            return Some(lx);
+                        }
+                    }
+                    prev = Some((x, cell.y));
+                }
+                CellState::Miss => {
+                    if let Some((lx, _)) = prev {
+                        if (lx - hip_x) * s >= -past_margin {
+                            return Some(lx);
+                        }
+                    }
+                    prev = None;
+                }
+                CellState::Unknown => {}
+            }
+        }
+        None
+    }
+
     /// The scored cell at grid index `c`, with both bounding traces.
     pub fn cell(&self, c: i32) -> Option<Cell> {
         let i = self.cell_slot(c)?;
