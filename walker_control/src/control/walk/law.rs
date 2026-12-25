@@ -1,12 +1,14 @@
 //! **The walk law** — rule 1 (a stride for the floor), rule 2 (the hip height)
 //! and the per-frame pose grade.
 //!
-//! - **Rule 1 — stride.** Two modes, chosen by whether the terrain measures a
-//!   repeatable *tread* ([`TerrainGrid::nose_spacing`](crate::terrain_grid::TerrainGrid::nose_spacing)):
-//!   on continuous ground the stride is `v_cmd · T` (the swing clock times the
-//!   command speed); on a staircase it is one tread, so both feet land on the
-//!   noses. The swing clock follows the same choice: the configured `swing_ts`
-//!   on continuous ground, `tread / v_cmd` on stairs.
+//! - **Rule 1 — stride.** The stride is a LENGTH in both modes, chosen by whether
+//!   the terrain measures a repeatable *tread*
+//!   ([`TerrainGrid::nose_spacing`](crate::terrain_grid::TerrainGrid::nose_spacing)):
+//!   on continuous ground it is `|v_plan| · swing_ts` (the nominal slow-walk
+//!   clock times the plan speed); on a staircase it is one tread, so both feet
+//!   land on the noses. Both are clamped to the reach bound
+//!   `2 · SWING_STRIDE_SAFE · reach_dx`, and the CLOCK is derived from the
+//!   length: `T = stride / |v_plan|`.
 //! - **Rule 2 — hip height.** The hip sits `depth` above the LOWER of the
 //!   stance pin and the candidate's tread (`max` in this y-down frame), so both
 //!   feet stay inside the reach envelope. The grader's imagined end pose uses
@@ -25,80 +27,84 @@ use super::super::config::ControlConfig;
 use super::super::math::smootherstep01;
 use super::{WalkPhase, WalkingCtrl, MIN_SWING_TS, SWING_STRIDE_SAFE};
 
-/// Rule 2's two outputs for one tick: the stance pin's surface and the hip
-/// height the law wants (`depth` above the lower of the two plants).
+/// Rule 2's output for one tick: the hip height the law wants (`depth` above
+/// the lower of the two plants).
 pub(super) struct HeightLaw {
-    /// Traced surface of the stance pin, y-down.
-    pub stance_line: f32,
     /// The height law's target for the pose hip.
     pub hip_target_y: f32,
 }
 
-impl WalkingCtrl {
-    /// The swing duration to use for a swing starting now.
-    ///
-    /// A swing of `T` at commanded speed `v` implies a half-stride `v·T/2`
-    /// (the hip sits midway between the two feet at touchdown). That must fit
-    /// `reach_dx` — the horizontal leg of the reach grader's own chord,
-    /// `√((0.96·reach)² − depth²)` — or the pose score has no reach-feasible
-    /// plant. With a long fixed `T` at high speed the implied stride is longer
-    /// than that, so the duration is shortened to `T_max = 2·SAFE·reach_dx / v`.
-    /// Never lengthens the configured swing.
-    pub(super) fn swing_ts_for(&self, v_cmd: f32, reach_dx: f32) -> f32 {
-        let v = v_cmd.abs().max(1.0);
-        let t_reach = 2.0 * SWING_STRIDE_SAFE * reach_dx / v;
-        t_reach.clamp(MIN_SWING_TS, self.swing_ts)
-    }
+/// Rule 1's answer for a swing starting now: the stride length, the plan speed
+/// that carries it, and the clock derived from it.
+pub(super) struct StrideLaw {
+    /// Plan speed, px/s (signed): the command, capped at what the cadence can
+    /// play (`stride / MIN_SWING_TS`).
+    pub v_plan: f32,
+    /// Stride length, px (signed): the path advance of one swing, clamped to
+    /// `2 * SWING_STRIDE_SAFE * reach_dx`.
+    pub stride: f32,
+    /// Clock that plays the stride out, seconds: `stride / |v_plan|`, floored at
+    /// [`MIN_SWING_TS`].
+    pub t: f32,
+}
 
-    /// Swing duration that makes the body advance **one tread** per swing, or
-    /// `None` when the terrain shows no repeatable tread.
+impl WalkingCtrl {
+    /// Rule 1 — the stride LENGTH for a swing starting now, the plan speed that
+    /// carries it, and the clock derived from it.
     ///
-    /// # The law
+    /// # The length is the law
     ///
-    /// A swing advances the body by `v · T` (path speed × swing time). To put the
-    /// next foot on the next nose, that advance must equal the tread:
+    /// A step runs from a both-feet-down pose to the next one, and the hip
+    /// travels from the midpoint of the old pair to the midpoint of the new
+    /// one. So the stance pin sits `stride/2` horizontally from the hip at both
+    /// ends of the step, and the worst chord to it is
+    /// `sqrt((stride/2)^2 + depth^2)`. Staying inside the grader's reach chord
+    /// (`0.96 * reach`) is therefore the LENGTH bound
     ///
     /// ```text
-    /// T = tread / v
+    /// stride <= 2 * SWING_STRIDE_SAFE * reach_dx,
+    /// reach_dx = sqrt((0.96 * reach)^2 - depth^2)
     /// ```
     ///
-    /// With a tread of `40 px` at `v = 120 px/s` that is `T = 0.333 s`; on flat
-    /// ground a stride of `67 px` would ask for `0.56 s`, which is why the law is
-    /// gated on a *measured* tread and never applied there.
+    /// Time does not appear in it, so a plan inside the bound is legal at any
+    /// speed. The stride comes from rule 1's two modes:
     ///
-    /// # Why this is a correction, not a preference
+    /// - a measured tread on a staircase — one tread, so both feet land on the
+    ///   noses;
+    /// - continuous ground — `|v_cmd| * swing_ts`, the nominal slow-walk clock
+    ///   times the command speed.
     ///
-    /// Measured on the 40 px flight with a fixed `T = 0.28` (`v·T = 33.6 px`), the
-    /// per-plant advance was `30.7 px` and each leg's own stride `60 px` — i.e.
-    /// **1.5 treads per swing**. A half tread cannot be split between two legs,
-    /// so the gait alternates "two treads, then one": the foot lands `nose + δ`,
-    /// `δ` accumulates, and when it reaches a tread the leg skips one. That is the
-    /// pattern this law removes — not by tuning the staircase, but by letting the
-    /// swing clock read the staircase it is walking on.
+    /// Both are clamped to the length bound above.
     ///
-    /// # Bounds
+    /// # The clock is derived
     ///
-    /// The duration is the law's own `tread / v` — it is NOT clamped to the
-    /// configured `swing_ts`, because that value is only a default for terrain
-    /// with no tread to read. Capping it there would make the law fire only when
-    /// the staircase happened to be short enough to fit a constant, which is the
-    /// original "staircase must fit the swing time" coupling in disguise.
-    ///
-    /// The real bound is physical: the step must still be within the leg's
-    /// half-stride, `0.5 · v · T · SWING_STRIDE_SAFE <= reach_dx`. A tread that
-    /// fails that is simply too long for the leg at this speed, so `None` is
-    /// returned and the caller keeps the reach-budgeted clock.
-    pub(super) fn tread_swing_ts(&self, v_cmd: f32, reach_dx: f32, tread: f32) -> Option<f32> {
-        let v = v_cmd.abs();
-        if v < 1.0 || !tread.is_finite() || tread <= 0.0 {
-            return None;
+    /// `T = stride / |v_plan|`. A fast command therefore shortens the swing
+    /// (same stride, faster cadence) instead of outrunning a fixed timer, so
+    /// the feet walk as fast as the command needs. The plan speed is capped at
+    /// `stride / MIN_SWING_TS` (the cadence floor), which keeps
+    /// `|v_plan| * T == stride` exactly and stops the hip being asked to
+    /// advance faster than the legs can replant.
+    pub(super) fn stride_law(&self, v_cmd: f32, reach_dx: f32, tread: Option<f32>) -> StrideLaw {
+        let stride_max = 2.0 * SWING_STRIDE_SAFE * reach_dx;
+        let stride = match tread {
+            Some(tread) if tread.is_finite() && tread > 0.0 => tread.min(stride_max),
+            _ => (v_cmd.abs() * self.swing_ts).min(stride_max),
+        };
+        // The cadence floor (`T >= MIN_SWING_TS`) is what caps the plan speed:
+        // the command is a request, the plan is what the legs can play.
+        let v_cap = (stride / MIN_SWING_TS).max(0.0);
+        let v_plan = v_cmd.clamp(-v_cap, v_cap);
+        let v = v_plan.abs();
+        let t = if v > 1e-3 {
+            (stride / v).max(MIN_SWING_TS)
+        } else {
+            self.swing_ts.max(MIN_SWING_TS)
+        };
+        StrideLaw {
+            v_plan,
+            stride: if v_plan < 0.0 { -stride } else { stride },
+            t,
         }
-        let t = tread / v;
-        // Half the advance must fit the leg.
-        if 0.5 * tread * SWING_STRIDE_SAFE > reach_dx {
-            return None;
-        }
-        Some(t.max(MIN_SWING_TS))
     }
 
     /// Rule 2 — the hip's target height: `depth` above the LOWER of the stance
@@ -130,7 +136,6 @@ impl WalkingCtrl {
             self.pin_y[0].max(self.pin_y[1])
         };
         HeightLaw {
-            stance_line,
             hip_target_y: low_y - depth,
         }
     }
@@ -146,8 +151,8 @@ impl WalkingCtrl {
     /// plan) or swing → double support (the pin latch).
     pub(super) fn advance_phase(
         &mut self,
-        v_cmd: f32,
-        reach_dx: f32,
+        law: &StrideLaw,
+        tread: Option<f32>,
         depth: f32,
         s: f32,
         cliff_lip: Option<f32>,
@@ -165,33 +170,12 @@ impl WalkingCtrl {
                     cfg.walk_double_ts.max(0.0)
                 };
                 if self.timer >= wait {
-                    // Reach-budget this swing: a long swing at a high command
-                    // would ask for a half-stride the leg cannot span, so the
-                    // duration is shortened until `v_cmd·T/2` fits `reach_dx`.
-                    self.swing_ts_eff = self.swing_ts_for(v_cmd, reach_dx);
-                    // TERRAIN-FIRST CLOCK: if the ground in view has a repeatable
-                    // tread, the swing lasts exactly long enough for the body to
-                    // advance one tread (`T = tread / v`). This is what keeps the
-                    // plants on the noses; see [`Self::tread_swing_ts`]. On flat,
-                    // ramp and FBM there is no tread measured, so the configured
-                    // clock above stands unchanged.
-                    if let Some(tread) = fiction
-                        .terrain
-                        .nose_spacing(pose_score::CORNER_STEP_THRESHOLD)
-                    {
-                        // Fitted to the COMMANDED speed, deliberately. The
-                        // landing prediction in `pose_score` is
-                        // `2·(hip + v_cmd·T) − pin`, so the clock has to be the
-                        // inverse of that same `v` or the two disagree and the
-                        // plant is scored against a hip position the stride never
-                        // delivers. (Fitting the measured `v_hip` instead was
-                        // tried and measurably worse: per-plant 33.8 → 35.8 px,
-                        // shin-inside-solid 0 → 25 ticks. The terrain's speed loss
-                        // is real, but it belongs in the prediction, not here.)
-                        if let Some(t) = self.tread_swing_ts(v_cmd, reach_dx, tread) {
-                            self.swing_ts_eff = t;
-                        }
-                    }
+                    // Rule 1: latch the swing's clock, the stride it plays out
+                    // and the grader's mode (the length law when the terrain
+                    // measured a tread, the velocity law on continuous ground).
+                    self.swing_ts_eff = law.t;
+                    self.swing_stride = law.stride;
+                    self.swing_stride_len = tread.map(|_| law.stride.abs());
                     // Lift-off stride budget, projected on the ground. There is
                     // no chosen plant yet, so the height law's `low_y` at this
                     // instant is the lower of the two STANCE pins (both feet are
@@ -201,11 +185,11 @@ impl WalkingCtrl {
                     // second" behaviour — see the projected-stride block below.
                     let stance_low = self.pin_y[0].max(self.pin_y[1]);
                     let dy_liftoff = (stance_low - depth) - self.pose_y;
-                    let path_len = (v_cmd * self.swing_ts_eff).abs();
+                    let path_len = law.stride.abs();
                     let dx_liftoff = (path_len * path_len - dy_liftoff * dy_liftoff)
                         .max(0.0)
                         .sqrt()
-                        * if v_cmd < 0.0 { -1.0 } else { 1.0 };
+                        * if law.v_plan < 0.0 { -1.0 } else { 1.0 };
                     // Ask the pose score where the swing foot should land.
                     // Only the traced columns are candidates, so a window that
                     // has not been measured yet yields no plant and the gait
@@ -218,7 +202,6 @@ impl WalkingCtrl {
                     // stride does. On flat this is `v_cmd` identically.
                     let v_cmd_x = dx_liftoff / self.swing_ts_eff.max(1e-3);
                     let pin_x = self.pin_x[1 - self.swing_leg];
-                    let pred_x = fiction.hip.x + v_cmd_x * self.swing_ts_eff;
                     let base = ScoreInput {
                         pin_x,
                         pin_y: self.pin_y[1 - self.swing_leg],
@@ -247,9 +230,7 @@ impl WalkingCtrl {
                         //
                         // Time-based scoring is retained for reactive recovery (a
                         // hit must find a support step NOW, not a stride ahead).
-                        stride_len: fiction
-                            .terrain
-                            .nose_spacing(pose_score::CORNER_STEP_THRESHOLD),
+                        stride_len: self.swing_stride_len,
                     };
                     // Score once: the reach rule is the only hard gate (`∞` above
                     // the chord); the cost terms rank what is left.
@@ -339,9 +320,7 @@ impl WalkingCtrl {
             hip_advance,
             // Same contract as liftoff: a measured tread makes the plant a
             // length; continuous ground keeps the time law.
-            stride_len: fiction
-                .terrain
-                .nose_spacing(pose_score::CORNER_STEP_THRESHOLD),
+            stride_len: self.swing_stride_len,
         };
         if let Some(aim) = pose_score::choose_before(&fiction.terrain, &rescore, cliff_lip) {
             self.swing_aim_x = aim.x;
@@ -374,4 +353,39 @@ impl WalkingCtrl {
         // absorb, and it never fights the position (no steady-state error).
         self.pose_y += (y_target - self.pose_y).clamp(-cfg.climb_v_max * dt, cfg.climb_v_max * dt);
     }
+}
+
+/// The lowest pose-hip height (largest y, y-down) that still keeps `hip_x`
+/// inside the reach discs of both anchors:
+/// `a.y - sqrt(reach_safe^2 - (hip_x - a.x)^2)`.
+///
+/// Rule 2's reach law made explicit: the hip sits `depth` above the lower
+/// plant, but never so high (small y) that either plant leaves the leg's reach.
+/// The `FeetReach` gate already keeps the *planned* end pose legal; this is the
+/// mid-step version for the hip the body actually has.
+pub(super) fn reach_floor_y(anchors: &[Vec2], reach_safe: f32, hip_x: f32) -> f32 {
+    let mut y = f32::NEG_INFINITY;
+    for &a in anchors {
+        let dx = hip_x - a.x;
+        let room = (reach_safe * reach_safe - dx * dx).max(0.0).sqrt();
+        y = y.max(a.y - room);
+    }
+    y
+}
+
+/// Clamp a hip point into the intersection of the reach discs around the
+/// anchors: lower it until the vertical room is there, then pull its x inside
+/// the horizontal room that height leaves.
+pub(super) fn clamp_hip_corridor(mut hip: Vec2, anchors: &[Vec2], reach_safe: f32) -> Vec2 {
+    for &a in anchors {
+        let dx = hip.x - a.x;
+        let room_y = (reach_safe * reach_safe - dx * dx).max(0.0).sqrt();
+        hip.y = hip.y.max(a.y - room_y);
+    }
+    for &a in anchors {
+        let dy = hip.y - a.y;
+        let room_x = (reach_safe * reach_safe - dy * dy).max(0.0).sqrt();
+        hip.x = hip.x.clamp(a.x - room_x, a.x + room_x);
+    }
+    hip
 }

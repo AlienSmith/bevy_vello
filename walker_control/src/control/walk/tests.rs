@@ -1011,71 +1011,250 @@ fn the_swing_plan_is_locked_at_lift_off_and_sweeps_forward() {
 }
 
 #[test]
-fn a_high_command_shortens_the_swing_to_fit_the_reach() {
-    // The 240 px/s / 0.5 s case: a 60 px half-stride does not fit a ~55 px
-    // horizontal reach, so the swing must be shortened, not the command
-    // silently capped by the pose score.
+fn the_stride_law_clamps_the_length_and_derives_the_clock() {
+    // Rule 1 is a LENGTH: `|v_plan| · swing_ts` on continuous ground, clamped to
+    // `2·SWING_STRIDE_SAFE·reach_dx` so the whole step fits the reach envelope.
+    // The clock is derived (`T = stride / |v_plan|`), so a fast command shortens
+    // the swing instead of outrunning a fixed timer.
     let mut low = LowerBodyConfig::default();
     low.swing_duration_ts = 0.5;
     let c = WalkingCtrl::new(&low);
-    let max_dx = 55.0;
-    let t = c.swing_ts_for(240.0, max_dx);
-    assert!(t < 0.5, "a high command must shorten the configured swing");
+    let reach_dx = 55.0;
+    let stride_max = 2.0 * SWING_STRIDE_SAFE * reach_dx;
+
+    // Slow command: the stride is speed × the nominal clock, and so is the clock.
+    let slow = c.stride_law(30.0, reach_dx, None);
+    assert!((slow.stride - 15.0).abs() < 1e-4, "stride {}", slow.stride);
+    assert!((slow.v_plan - 30.0).abs() < 1e-4, "v {}", slow.v_plan);
+    assert!((slow.t - 0.5).abs() < 1e-4, "t {}", slow.t);
+
+    // Fast command: the stride saturates at the reach bound; the clock shortens
+    // so `|v_plan| · T` is still exactly the stride.
+    let fast = c.stride_law(400.0, reach_dx, None);
     assert!(
-        240.0 * t * 0.5 <= SWING_STRIDE_SAFE * max_dx + 1e-3,
-        "budgeted half-stride exceeds reach: t={t}"
+        (fast.stride - stride_max).abs() < 1e-3,
+        "stride {}",
+        fast.stride
     );
-    // A slow command keeps the configured swing.
-    assert!((c.swing_ts_for(30.0, max_dx) - 0.5).abs() < 1e-6);
-    // Hold / reverse-free stop keeps it too (division guard).
-    assert!((c.swing_ts_for(0.0, max_dx) - 0.5).abs() < 1e-6);
+    assert!(
+        fast.t < 0.5,
+        "a fast command must shorten the swing: t {}",
+        fast.t
+    );
+    assert!(
+        (fast.v_plan * fast.t - fast.stride).abs() < 1e-2,
+        "|v_plan| · T must be the stride: v {} t {} stride {}",
+        fast.v_plan,
+        fast.t,
+        fast.stride
+    );
+
+    // A command past the cadence floor is capped: the hip may not advance
+    // faster than the legs can replant.
+    let capped = c.stride_law(5000.0, reach_dx, None);
+    assert!(
+        capped.v_plan < 5000.0,
+        "the plan speed must be capped: {}",
+        capped.v_plan
+    );
+    assert!(capped.t >= MIN_SWING_TS - 1e-6, "t {}", capped.t);
+    assert!(
+        (capped.v_plan * capped.t - capped.stride).abs() < 1e-2,
+        "the cap keeps |v_plan| · T == stride: v {} t {} stride {}",
+        capped.v_plan,
+        capped.t,
+        capped.stride
+    );
+
+    // A zero command is the division guard, not a stride.
+    let stop = c.stride_law(0.0, reach_dx, None);
+    assert_eq!(stop.stride, 0.0);
+    assert!((stop.t - 0.5).abs() < 1e-6, "t {}", stop.t);
 }
 
-/// The swing ends on the POSE, not the clock: earlier and later than the
 #[test]
-fn the_swing_clock_fits_the_measured_tread() {
+fn a_measured_tread_is_the_stride_and_the_clock_follows() {
     let c = WalkingCtrl::new(&LowerBodyConfig::default());
-    let max_dx = 55.0;
+    let reach_dx = 55.0;
+    let stride_max = 2.0 * SWING_STRIDE_SAFE * reach_dx;
 
-    // A 40 px tread at 120 px/s ⇒ 0.333 s per swing, which is what puts the
-    // next foot on the next nose.
-    let t = c
-        .tread_swing_ts(120.0, max_dx, 40.0)
-        .expect("a 40 px tread fits");
-    assert!((t - 40.0 / 120.0).abs() < 1e-5, "T {t}");
+    // A 40 px tread at 120 px/s ⇒ T = 40/120 = 0.333 s per swing: the body
+    // advances exactly one tread, which puts the next foot on the nose.
+    let law = c.stride_law(120.0, reach_dx, Some(40.0));
+    assert!((law.stride - 40.0).abs() < 1e-4, "stride {}", law.stride);
+    assert!((law.t - 40.0 / 120.0).abs() < 1e-5, "T {}", law.t);
 
-    // Direction does not matter — the law is on the path speed.
-    assert_eq!(c.tread_swing_ts(-120.0, max_dx, 40.0), Some(t));
+    // Direction does not matter — the stride carries the sign of the command.
+    let back = c.stride_law(-120.0, reach_dx, Some(40.0));
+    assert!((back.stride + 40.0).abs() < 1e-4, "stride {}", back.stride);
+    assert!((back.t - law.t).abs() < 1e-5, "T {}", back.t);
 
-    // The law is not capped by the configured swing time: a 60 px tread needs
-    // 0.5 s and that IS the correct answer at 120 px/s.
-    let long = c
-        .tread_swing_ts(120.0, max_dx, 60.0)
-        .expect("60 px fits at 120");
-    assert!((long - 0.5).abs() < 1e-5, "T {long}");
+    // A tread longer than the reach bound is clamped to what the leg can span.
+    let long = c.stride_law(120.0, reach_dx, Some(200.0));
+    assert!(
+        (long.stride - stride_max).abs() < 1e-3,
+        "stride {}",
+        long.stride
+    );
 
-    // A tread too long for the leg's half-stride is refused outright.
-    assert_eq!(c.tread_swing_ts(120.0, max_dx, 200.0), None);
+    // Nothing measured / a zero tread ⇒ the continuous-floor law stands.
+    let none = c.stride_law(120.0, reach_dx, None);
+    assert!(
+        (none.stride - 120.0 * c.swing_ts).abs() < 1e-4,
+        "stride {}",
+        none.stride
+    );
+    let zero = c.stride_law(120.0, reach_dx, Some(0.0));
+    assert!(
+        (zero.stride - none.stride).abs() < 1e-4,
+        "stride {}",
+        zero.stride
+    );
 
-    // Nothing measured / no motion ⇒ no override.
-    assert_eq!(c.tread_swing_ts(0.0, max_dx, 40.0), None);
-    assert_eq!(c.tread_swing_ts(120.0, max_dx, 0.0), None);
-    assert_eq!(c.tread_swing_ts(120.0, max_dx, f32::NAN), None);
-
-    // The floor still applies.
-    assert!(c.tread_swing_ts(120.0, max_dx, 0.5).unwrap() >= MIN_SWING_TS);
+    // Standing still on a staircase: the clock falls back to the nominal one.
+    let still = c.stride_law(0.0, reach_dx, Some(40.0));
+    assert_eq!(still.v_plan, 0.0);
+    assert!((still.t - c.swing_ts).abs() < 1e-6, "T {}", still.t);
 }
 
 #[test]
-fn the_effective_swing_time_stays_in_bounds() {
-    let mut low = LowerBodyConfig::default();
-    low.swing_duration_ts = 0.5;
-    let c = WalkingCtrl::new(&low);
-    for v in [1.0, 60.0, 120.0, 240.0, 400.0] {
-        let t = c.swing_ts_for(v, 55.0);
-        assert!(
-            t <= 0.5 + 1e-6 && t >= MIN_SWING_TS - 1e-6,
-            "v={v} t={t} out of bounds"
+fn the_reach_corridor_keeps_the_hip_inside_both_discs() {
+    // Rule 2's reach law: the hip sits `depth` above the lower plant, but never
+    // so high that a stance pin leaves the leg's reach. At depth 100 the chord
+    // leaves only sqrt(105.6² − 100²) = 33.9 px of horizontal room.
+    let low = LowerBodyConfig::default();
+    let reach = low.thigh_len + low.calf_len;
+    let reach_safe = crate::pose_score::REACH_SAFE_FRACTION * reach;
+    let reach_dx = (reach_safe * reach_safe - 100.0 * 100.0).max(0.0).sqrt();
+    assert!((reach_dx - 33.9).abs() < 0.2, "reach_dx {reach_dx}");
+
+    let pin = Vec2::new(400.0, 308.0);
+    let anchors = [pin];
+
+    // A hip legally inside the stride (half a 40 px step off the pin, at depth
+    // 100) is left alone.
+    let ok = Vec2::new(420.0, 208.0);
+    let kept = law::clamp_hip_corridor(ok, &anchors, reach_safe);
+    assert!(
+        (kept - ok).length() < 1e-3,
+        "a legal hip must not move: {kept}"
+    );
+
+    // A hip that outran the step (60 px behind the pin at depth 100) is lowered
+    // until the chord fits: 308 − sqrt(105.6² − 60²) ≈ 221.1.
+    let over = Vec2::new(340.0, 208.0);
+    let fixed = law::clamp_hip_corridor(over, &anchors, reach_safe);
+    let want_y = pin.y - (reach_safe * reach_safe - 60.0 * 60.0).sqrt();
+    assert!(
+        (fixed.y - want_y).abs() < 0.5,
+        "y {} want {want_y}",
+        fixed.y
+    );
+    assert!(
+        (fixed - pin).length() <= reach_safe + 1e-2,
+        "chord {} exceeds the reach {reach_safe}",
+        (fixed - pin).length()
+    );
+
+    // A hip too far FORWARD of the pin is pulled back onto the disc at its own
+    // height (y = pin.y here, so the whole reach is horizontal).
+    let ahead = Vec2::new(520.0, 308.0);
+    let pulled = law::clamp_hip_corridor(ahead, &anchors, reach_safe);
+    assert!(
+        (pulled.x - (pin.x + reach_safe)).abs() < 0.5,
+        "x {} want {}",
+        pulled.x,
+        pin.x + reach_safe
+    );
+    assert!(
+        (pulled - pin).length() <= reach_safe + 1e-2,
+        "chord {} exceeds the reach {reach_safe}",
+        (pulled - pin).length()
+    );
+}
+
+#[test]
+fn a_depth_100_step_keeps_every_stance_chord_inside_the_reach() {
+    // The whole-step invariant: a step runs between two both-feet-down poses,
+    // and the stance pins are world anchors, so EVERY emitted pose must keep
+    // them inside the leg's reach. At depth 100 the chord leaves only
+    // sqrt((0.96·110)^2 − 100^2) = 33.9 px of horizontal room.
+    let low = LowerBodyConfig::default();
+    let mut cfg = ControlConfig::default();
+    cfg.walk_hip_height = 100.0;
+    let reach = low.thigh_len + low.calf_len;
+    let reach_safe = crate::pose_score::REACH_SAFE_FRACTION * reach;
+    let mut c = WalkingCtrl::new(&low);
+    let a = 0.5 * 120.0 * low.swing_duration_ts;
+    let mut hip_x = 0.0;
+    let mut worst = 0.0_f32;
+    let mut steps = 0;
+    for _ in 0..900 {
+        let out = c.step(
+            &Command::walk(120.0),
+            &moving_fic(hip_x, a, 120.0),
+            &cfg,
+            DT,
+            1.0,
         );
+        for leg in 0..2 {
+            if foot_is_stance(&out, leg) {
+                worst = worst.max((out.pose.hip - foot_pos(&out, leg)).length());
+            }
+        }
+        hip_x += 120.0 * DT;
+        steps = c.steps;
     }
+    assert!(steps >= 10, "the gait must keep stepping, got {steps}");
+    assert!(
+        worst <= reach_safe + 1e-2,
+        "a stance pin left the reach envelope: worst chord {worst} > {reach_safe}"
+    );
+}
+
+#[test]
+fn a_hip_that_outruns_the_step_is_clamped_inside_the_stance_reach() {
+    // The controller owns the external force, so a body that runs ahead of the
+    // plan (momentum, a shove, actuator lag) cannot stretch the stance pin: the
+    // emitted pose hip is clamped into the reach disc around it. Here the body
+    // surges at 200 px/s against the 120 px/s command at depth 100.
+    let low = LowerBodyConfig::default();
+    let mut cfg = ControlConfig::default();
+    cfg.walk_hip_height = 100.0;
+    let reach = low.thigh_len + low.calf_len;
+    let reach_safe = crate::pose_score::REACH_SAFE_FRACTION * reach;
+    let mut c = WalkingCtrl::new(&low);
+    let a = 0.5 * 120.0 * low.swing_duration_ts;
+    let mut hip_x = 0.0;
+    // Walk in until a plant has latched and the pose is at the commanded depth.
+    for _ in 0..200 {
+        c.step(
+            &Command::walk(120.0),
+            &moving_fic(hip_x, a, 120.0),
+            &cfg,
+            DT,
+            1.0,
+        );
+        hip_x += 120.0 * DT;
+    }
+    let mut worst = 0.0_f32;
+    for _ in 0..30 {
+        hip_x += 200.0 * DT;
+        let out = c.step(
+            &Command::walk(120.0),
+            &moving_fic(hip_x, a, 200.0),
+            &cfg,
+            DT,
+            1.0,
+        );
+        for leg in 0..2 {
+            if foot_is_stance(&out, leg) {
+                worst = worst.max((out.pose.hip - foot_pos(&out, leg)).length());
+            }
+        }
+    }
+    assert!(
+        worst <= reach_safe + 1e-2,
+        "the pose hip left the stance reach: worst chord {worst} > {reach_safe}"
+    );
 }

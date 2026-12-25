@@ -308,15 +308,14 @@ pub struct ControlConfig {
     /// tracks `lowest_planted_surface − depth`; this bounds how fast the body
     /// may rise (up a step, after the foot lands high) or descend (down a
     /// step, during the swing). The rise is real work, so keep it well under
-    /// `step_height / swing_ts`.
+    /// the arc's own lift over its clock (`step_height / T`).
     pub climb_v_max: f32,
     /// Squat ramp, seconds. The depth eases from the measured entry depth to
     /// [`Self::walk_hip_height`] over this window; a step is a chord-velocity
     /// kick through the struts (see `boost_crouch_ts`).
     pub walk_crouch_ts: f32,
     /// Double-support dwell, seconds, between one foot's touchdown and the
-    /// other's lift-off. Also sets the stance estimate used for the swing lead
-    /// (`T_stance ≈ swing_ts + 2·double_ts`).
+    /// other's lift-off.
     ///
     /// Default **0**: the swings run back-to-back (one foot is always the
     /// support) instead of pausing with both planted. A 0.10 s dwell was

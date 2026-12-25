@@ -24,14 +24,15 @@ mod law;
 /// pose height is `pose_y` (the swing-aligned ease below).
 const HEIGHT_TAU: f32 = 0.25;
 
-/// Fraction of the reach envelope (`reach_dx`) the commanded half-stride
-/// `v·T/2` is allowed to use. The remainder is margin for the swing-servo lag
-/// and the measured-hip prediction error. See `WalkingCtrl::swing_ts_for` in
-/// [`law`].
+/// Fraction of the reach envelope (`reach_dx`) the half-stride `stride/2` is
+/// allowed to use: `stride <= 2·SWING_STRIDE_SAFE·reach_dx`. The remainder is
+/// margin for the swing-servo lag and the measured-hip prediction error. See
+/// `WalkingCtrl::stride_law` in [`law`].
 const SWING_STRIDE_SAFE: f32 = 0.85;
 
-/// Never schedule a swing shorter than this (90 Hz: ~11 ticks). Protects the
-/// reach clamp at very high commands from collapsing the cadence.
+/// Never schedule a swing shorter than this (90 Hz: ~11 ticks). It is also the
+/// cadence floor that caps the plan speed: `|v_plan| <= stride / MIN_SWING_TS`,
+/// so the hip is never asked to advance faster than the legs can replant.
 const MIN_SWING_TS: f32 = 0.12;
 
 /// Fraction of a swing over which the vertical ease completes. The foot must
@@ -101,15 +102,25 @@ enum WalkPhase {
 /// endpoints) and reads the body through [`Fiction`] — Law 2.
 #[derive(Debug, Clone)]
 pub struct WalkingCtrl {
-    /// Configured maximum swing duration, seconds (from
-    /// [`LowerBodyConfig::swing_duration_ts`]).
+    /// Nominal swing duration, seconds (from
+    /// [`LowerBodyConfig::swing_duration_ts`]): the slow-walk default that turns
+    /// the command speed into a stride length (`|v_plan| · swing_ts`).
     swing_ts: f32,
-    /// Duration of the swing currently in progress. Chosen at lift-off by
-    /// [`Self::swing_ts_for`] so the half-stride the command implies
-    /// (`v_cmd·T/2`) stays inside the leg's horizontal reach. Equal to
-    /// [`Self::swing_ts`] whenever the command is slow enough that the
-    /// configured swing already fits.
+    /// Clock of the swing currently in progress, seconds. Derived at lift-off
+    /// from the stride the law chose: `T = stride / |v_plan|`, floored at
+    /// [`MIN_SWING_TS`]. It is the schedule the swing plays out on — the pin
+    /// latches at the scored plan when it expires.
     swing_ts_eff: f32,
+    /// Stride length latched for the swing in progress, px (signed): the path
+    /// advance the law chose at lift-off, clamped to
+    /// `2·SWING_STRIDE_SAFE·reach_dx` so the whole step stays inside the reach
+    /// envelope. `|v_plan| · swing_ts_eff == |swing_stride|` by construction.
+    swing_stride: f32,
+    /// The grader's rule-1 mode for the swing in progress: `Some(length)` when
+    /// the terrain measured a tread at lift-off (the stride-length law), `None`
+    /// on continuous ground (the velocity law). Latched at lift-off so the grade
+    /// cannot change mode mid-swing as a step scrolls out of the grid.
+    swing_stride_len: Option<f32>,
     /// Peak lift of the swing foot for the swing in progress, px. **Derived from
     /// the terrain at lift-off**, floored by `swing_clearance`: the arc must
     /// clear the highest surface between where the foot left and where it is
@@ -190,6 +201,8 @@ impl WalkingCtrl {
         Self {
             swing_ts: cfg.swing_duration_ts.max(0.05),
             swing_ts_eff: cfg.swing_duration_ts.max(0.05),
+            swing_stride: 0.0,
+            swing_stride_len: None,
             swing_lift: 0.0,
             reach: (cfg.thigh_len + cfg.calf_len).max(1.0),
             seeded: false,
@@ -402,16 +415,41 @@ impl Step for WalkingCtrl {
         // from a stale pin is exactly the failure that controller exists to
         // prevent.
 
-        // ---- Gait clock: double support → swing → double support (walk/law.rs) ----
-        self.advance_phase(v_cmd, reach_dx, depth, s, cliff_lip, fiction, cfg, dt);
+        // ---- Rule 1: the stride law for this tick (walk/law.rs) ----
+        // The stride is a LENGTH — one measured tread on a staircase, `|v_plan| ·
+        // swing_ts` on continuous ground — clamped to
+        // `2·SWING_STRIDE_SAFE·reach_dx` so the whole step stays inside the reach
+        // envelope. The clock is DERIVED from it (`T = stride / |v_plan|`), so a
+        // fast command shortens the swing instead of outrunning a fixed timer.
+        let tread = fiction
+            .terrain
+            .nose_spacing(crate::pose_score::CORNER_STEP_THRESHOLD);
+        let law = self.stride_law(v_cmd, reach_dx, tread);
 
-        // The swing duration budgeted at lift-off for THIS swing.
+        // ---- Gait clock: double support → swing → double support (walk/law.rs) ----
+        self.advance_phase(&law, tread, depth, s, cliff_lip, fiction, cfg, dt);
+
+        // The clock and stride latched at lift-off for THIS swing.
         let swing_ts = self.swing_ts_eff;
         let swing = self.phase == WalkPhase::Swing;
         let u = if swing {
             (self.timer / swing_ts.max(1e-3)).clamp(0.0, 1.0)
         } else {
             0.0
+        };
+        // Rule 1's plan speed: while swinging, the speed latched at lift-off —
+        // the command may slow the hip, never outrun the step; in double support
+        // (or a swing latched at a standstill), the command capped at the cadence
+        // the stride can be played at.
+        let v_plan = if swing {
+            let v_latch = self.swing_stride / swing_ts.max(1e-3);
+            if v_latch.abs() > 1e-3 {
+                v_cmd.clamp(-v_latch.abs(), v_latch.abs())
+            } else {
+                law.v_plan
+            }
+        } else {
+            law.v_plan
         };
 
         // ---- Landing height: the scored plant's traced tread, flat included ----
@@ -424,7 +462,6 @@ impl Step for WalkingCtrl {
         // ---- Rule 2: the hip sits `depth` above the LOWER of the stance pin
         // and the landing tread (walk/law.rs) ----
         let height = self.height_law(swing, plant_y, depth);
-        let stance_line = height.stance_line;
         let hip_target_y = height.hip_target_y;
 
         // ---- Rule 1, PROJECTED ONTO THE GROUND ----
@@ -445,14 +482,14 @@ impl Step for WalkingCtrl {
         // riser the lower plant is still the current stance foot. So the climb
         // begins on the SECOND step, once the stance pin is the upper tread —
         // by the law, not by a special case here.
-        let path_len = (v_cmd * swing_ts).abs();
+        let path_len = (v_plan * swing_ts).abs();
         let dy_climb = if swing {
             hip_target_y - self.pose_y_from
         } else {
             0.0
         };
         let dx_ground = (path_len * path_len - dy_climb * dy_climb).max(0.0).sqrt()
-            * if v_cmd < 0.0 { -1.0 } else { 1.0 };
+            * if v_plan < 0.0 { -1.0 } else { 1.0 };
         let hip_advance = Vec2::new(dx_ground, dy_climb);
 
         // ---- Re-grade the landing pose every swing tick (walk/law.rs) ----
@@ -468,19 +505,41 @@ impl Step for WalkingCtrl {
         );
 
         // ---- Foot targets: the stance pins and the swing arc (walk/arc.rs) ----
-        let (feet, stance) = self.emit_feet(swing, u, plant_y, stance_line, depth, fiction, cfg);
+        let (feet, stance) = self.emit_feet(swing, u, plant_y, depth, fiction, cfg);
         let plan = feet;
+
+        // ---- Rule 2's reach corridor: the world pins stay inside reach ----
+        // The anchors the hip must stay within reach of: the stance pin while
+        // swinging (the plant only has to be in reach at touchdown, where the
+        // hip is its midpoint — the `FeetReach` gate keeps that legal), and both
+        // pins in double support. At `depth = 100` the chord leaves only
+        // `sqrt(105.6² − 100²) = 33.9 px` of horizontal room, so a hip that
+        // outruns the step or leans too high would stretch a stance pin. A legal
+        // plan (`stride <= 2·SWING_STRIDE_SAFE·reach_dx`) never trips the floor.
+        let stance_anchor = Vec2::new(
+            self.pin_x[1 - self.swing_leg],
+            self.pin_y[1 - self.swing_leg],
+        );
+        let double_anchor = [
+            Vec2::new(self.pin_x[0], self.pin_y[0]),
+            Vec2::new(self.pin_x[1], self.pin_y[1]),
+        ];
+        let anchors: &[Vec2] = if swing {
+            std::slice::from_ref(&stance_anchor)
+        } else {
+            &double_anchor
+        };
 
         // ---- Torso drive: the gait's only horizontal authority ----
         // The command is the HIP speed along its path, not the horizontal
         // component. Project it onto the ground with the swing's planned rise
-        // (`dx_ground` already carries the sign); flat keeps `v_cmd` exactly.
+        // (`dx_ground` already carries the sign); flat keeps `v_plan` exactly.
         // Ramp the horizontal plan with the squat clock so a step command
         // accelerates the body over the crouch window instead of asking for
         // an instantaneous velocity write at the command edge.
         let v_ref_x = (dx_ground / swing_ts.max(1e-3)) * ramp;
 
-        // ---- Vertical: the height law is the POSE, not an impulse ----
+        // ---- Vertical: the height law is the POSE, with the reach floor ----
         // Rule 2's target goes into the POSE and the strut performs it. It is
         // eased across the whole swing — the same `u`/`smootherstep` clock the
         // swing foot uses — so that at touchdown the emitted pose is exactly the
@@ -488,6 +547,15 @@ impl Step for WalkingCtrl {
         // lagging height), and a stair boundary (the lower surface changing
         // ~40 px at touchdown, when `pin_y` is latched) is interpolated over a
         // full step instead of stepped in one frame.
+        //
+        // The target is floored by the reach discs of both plants: the hip sits
+        // `depth` above the lower plant, but never so high that either plant
+        // leaves the leg's reach (y-down: a larger y is lower).
+        let hip_target_y = hip_target_y.max(law::reach_floor_y(
+            anchors,
+            reach_safe,
+            fiction.hip.x + v_ref_x * dt,
+        ));
         self.pose_y_step(swing, u, hip_target_y, dt, cfg);
 
         // Vertical velocity REQUEST toward the same target the pose eases to.
@@ -500,7 +568,6 @@ impl Step for WalkingCtrl {
         } else {
             0.0
         };
-        let plan_v = Vec2::new(v_ref_x, v_ref_y);
 
         // The hip JOINT REFERENCE fed to the actuator. x is a bounded lead
         // (one tick of planned travel) so a stride that runs short never hands
@@ -511,7 +578,22 @@ impl Step for WalkingCtrl {
         // Command the hip joints UPRIGHT (world), NOT the measured lean: the
         // hip servos are ~10,000x stiffer than the attitude couple, so
         // following a pitch drove the hip BACKWARD.
-        let hip_ref = Vec2::new(fiction.hip.x + plan_v.x * dt, self.pose_y);
+        let mut hip_ref = Vec2::new(fiction.hip.x + v_ref_x * dt, self.pose_y);
+        // Clamp it into the reach corridor of the two plants: the pose hip may
+        // not leave the discs, so the strut can never be told to stretch past
+        // the leg. The carried pose height is the clamped one.
+        hip_ref = law::clamp_hip_corridor(hip_ref, anchors, reach_safe);
+        self.pose_y = hip_ref.y;
+        // The horizontal request that carries the hip to that point: the plan's
+        // speed while the corridor is not binding, and the pull back inside
+        // reach when it is — the controller owns the external force, so it can
+        // clamp the hip's advance.
+        let v_ref_x = if dt > 1e-6 {
+            (hip_ref.x - fiction.hip.x) / dt
+        } else {
+            v_ref_x
+        };
+        let plan_v = Vec2::new(v_ref_x, v_ref_y);
         ControlOut {
             pose: Pose {
                 hip: hip_ref,

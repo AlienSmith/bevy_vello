@@ -41,7 +41,6 @@ impl WalkingCtrl {
         swing: bool,
         u: f32,
         plant_y: f32,
-        stance_line: f32,
         depth: f32,
         fiction: &Fiction,
         cfg: &ControlConfig,
