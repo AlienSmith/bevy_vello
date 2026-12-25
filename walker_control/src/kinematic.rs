@@ -151,7 +151,7 @@ impl Step for KinematicWalkCtrl {
         dt: f32,
         facing: f32,
     ) -> ControlOut {
-        let v_cmd = cmd.dir.x * cmd.speed * facing;
+        let v_cmd = cmd.vx() * facing;
         let v_meas = fiction.v_hip.x;
         // Fixed cadence, speed-scaled stride: a step every kin_swing_time, and the
         // step length L = |v|*kin_swing_time (capped by the stride knob / reach).

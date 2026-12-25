@@ -11,7 +11,7 @@ the dozen stand-alone analysis scripts) has been removed.
 | `run_jump_during_walk.sh` | one-command scripted run of the integrated hop inside `WalkingCtrl`, then a jump-flight analysis |
 | `run_snowfall_during_walk.sh` | one-command **continuous snowfall under the walker** (`SNOW_TRIGGER_MODE=fall`): the ground rises while walking, plus a feet-rise analysis (`--stand` for the standing variant) |
 | `run_throw_scene.sh` | one-command **snowball against the wall**: pitch + burst + snow layer, with `--visible` frame capture, `--rings` outline strip, and a deposit/roundness summary |
-| `run_game_scene.sh` | one-command **playable** snow scene: keyboard pick-up and throw, mouse aim, snowball inventory (`GAME_AUTO=1` replays it headless) |
+| `run_game_scene.sh` | one-command **playable** snow scene: keyboard pick-up and throw, mouse aim, snowball inventory (`GAME_AUTO=1` replays it headless; `RECORD=path.json` records the keys as a `SCRIPT`) |
 | `run_turn_penetration.sh` | one-command repro of the **feet-penetrate-the-floor** bug on hard direction changes — snow-free, single collider, with a penetration budget it exits non-zero against |
 | `run_kneel_lottery.sh` | runs the snowball scene N times and counts tickets where a foot ends up **stuck deep** below the surface (the knee-stuck failure), reporting the guard-miss tally per ticket |
 | `run_walker_qa.sh` | build + run the headless `walker_qa` scene, move the tagged CSV, call `plot_p3.py`, print a standing summary |
@@ -389,14 +389,30 @@ measured run: dig `removed 300 px²` → `burst: snow budget 300 px²`.
 | `GAME_AIM=fix` | mouse | ignore the cursor and throw at the fixed point ahead of the hand |
 | `GAME_CLIP_PICK` | `tmp/mocap/pickup_02_06.anim2d.json` | the pick clip |
 | `GAME_CLIP_THROW` | `tmp/mocap/pitch_124_01.anim2d.json` | the throw clip |
+| `RECORD` | off | write the keyboard session as a script file (ignored when `SCRIPT` is set) |
+
+**Record a session, replay it as a script.** `RECORD=path.json` samples the resolved
+`Command` each fixed tick and writes it in the `SCRIPT` format — `stand`, `move`,
+`boost`, `move { "jump": true }`, `jump`, `pick`, `throw` (the throw cell carries the
+aim offset, so a replay throws where the cursor did). The recording is flushed every
+~1 s and on exit. Replay it with the same scene env and `SCRIPT=path.json` instead of
+the keys (the run exits when the script ends; `GAME_AUTO` must not be combined):
+
+```bash
+tools/physics-qa/run_game_scene.sh rec RECORD=tmp/walker_qa/game_play.json
+tools/physics-qa/run_game_scene.sh replay SCRIPT=tmp/walker_qa/game_play.json WIN_HIDDEN=1
+```
 
 Two things worth knowing before you debug it:
 
-- **A clip starts only from a quiet stance, on a one-tick pulse.** The state machine's
-  transition is `(Standing, mocap_rising_edge) => Mocap`, and a *held* mocap command parks
-  the body in `Standing` forever without re-arming. So `game_step` raises the flag for one
-  tick, only while `mode == Standing`, and drops it — pressing `E` mid-walk queues the action
-  (up to `LAUNCH_WAIT` = 2 s) rather than eating it, and cancels if you never stop.
+- **A clip starts only from a quiet stance, on a one-tick command.** The state machine's
+  transition is `(Standing, Command::Mocap rising edge) => Mocap`, and a *held* `Mocap`
+  command parks the body in `Standing` forever without re-arming. So `game_step` writes
+  `Command::Mocap` for one tick, only while `mode == Standing`, and the input path writes
+  its own command again the next tick. The E/F keys become `Command::Pick` /
+  `Command::Throw` — the same commands a script's `pick` / `throw` cells produce — so
+  pressing `E` mid-walk stops the walk (an action is not composed with locomotion) and
+  queues the action (up to `LAUNCH_WAIT` = 2 s), cancelling if the body never stands.
 - **`SNOW_LAYER` needs headroom.** A 60 px blanket is already at the soft cap at the surface,
   so a fresh landing has nowhere to go and most of the ball silently vanishes; 40 px leaves
   room and lands ~95% of it. This is the "a deposit can exhaust the reachable cells" limit in

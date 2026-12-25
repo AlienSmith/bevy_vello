@@ -120,3 +120,28 @@ repo, branch `transmission`) and is wired up under
   — runs the real character + controller + XPBD physics; env knobs
   `OUT_CSV`, `SYNTH_HIT`, `ROT_GAIN`, `V_SCALE`, `BRAKE`.
   Capture/QA tooling: `tools/physics-qa/`.
+
+### Recording and replaying a keyboard session
+
+The playable snow scene (`GAME=1`) is driven by the keyboard (A/D walk, W jump,
+Shift boost, E pick, F throw, mouse aim). `RECORD=path.json` records that
+session as a script in the `SCRIPT` format — `stand`, `move`, `boost`, `move`
+with `jump`, `jump`, `pick`, `throw` (the throw cell carries the aim offset, so
+a replay throws where the cursor did) — and `SCRIPT=path.json` replays it with
+the same scene env. `RECORD` is ignored while `SCRIPT` is set; a replay exits
+when the track ends.
+
+```bash
+# play with a window; the session is flushed every ~1 s and on exit
+tools/physics-qa/run_game_scene.sh rec RECORD=tmp/walker_qa/game_play.json
+
+# replay it (headless): the run exits when the script ends
+tools/physics-qa/run_game_scene.sh replay SCRIPT=tmp/walker_qa/game_play.json WIN_HIDDEN=1
+```
+
+Keyboard input and the script both produce the same `Command` enum
+(`walker_control::control::Command`: `Walk`, `Boost`, `Hop`, `Jump`, `Mocap`,
+`Pick`, `Throw { aim }`); the recorder samples the resolved command each fixed
+tick, so the replay drives the game through the same path as the keys. Design
+notes: [`plans/keyboard-record-replay.md`](plans/keyboard-record-replay.md);
+QA details: [`tools/physics-qa/README.md`](tools/physics-qa/README.md).

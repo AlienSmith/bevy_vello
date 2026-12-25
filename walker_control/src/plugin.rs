@@ -47,6 +47,7 @@ use bevy_vello::collision::CollisionEventBatch;
 use bevy_vello::integrations::physics::{VelloConstraintWorld, VelloParticle};
 use bevy_vello::VelloCollider;
 
+use crate::control::Command;
 use crate::emit::{ArmHandles, LegHandles};
 use crate::observe::ObserveHandles;
 use crate::script::ScriptTrack;
@@ -217,6 +218,42 @@ pub fn script_system(
     }
 }
 
+/// Map the keyboard/AI intent onto the [`Command`] enum. `WalkerIntent` is
+/// unchanged; the action presses (`Pick` / `Throw`) are not part of it — the
+/// game input system writes those commands directly.
+///
+/// `intent.jump` alone is a real command (an in-place hop with no horizontal
+/// move), so it must pass the "is there anything to do?" gate — otherwise a
+/// jump key with no direction would erase the command instead of holding it.
+/// Same for `intent.mocap`: an action press is usually made standing still.
+fn command_from_intent(intent: &WalkerIntent) -> Option<Command> {
+    if !(intent.dir.length() > 0.0 || intent.speed > 0.0 || intent.jump || intent.mocap) {
+        return None;
+    }
+    Some(if intent.mocap {
+        Command::Mocap
+    } else if intent.dir.y < -0.5 {
+        Command::Jump {
+            speed: intent.speed,
+        }
+    } else if intent.jump {
+        Command::Hop {
+            dir: intent.dir.x,
+            speed: intent.speed,
+        }
+    } else if intent.boost {
+        Command::Boost {
+            dir: intent.dir.x,
+            speed: intent.speed,
+        }
+    } else {
+        Command::Walk {
+            dir: intent.dir.x,
+            speed: intent.speed,
+        }
+    })
+}
+
 /// Turn the optional [`WalkerIntent`] into a held [`Command`]. While a
 /// [`ScriptResource`] is loaded the script owns the command slot, so this
 /// system no-ops (exactly one command source per tick). No intent component ⇒
@@ -225,28 +262,12 @@ pub fn intent_system(
     script: Option<Res<ScriptResource>>,
     mut walkers: Query<(&mut Walker, Option<&mut WalkerIntent>)>,
 ) {
-    use crate::control::Command;
     if script.is_some() {
         return;
     }
     for (mut walker, intent) in walkers.iter_mut() {
         if let Some(intent) = intent {
-            // `intent.jump` alone is a real command (an in-place hop with no
-            // horizontal move), so it must pass the "is there anything to do?"
-            // gate — otherwise a jump key with no direction would erase the
-            // command instead of holding it. Same for `intent.mocap`: an action
-            // press is usually made standing still.
-            if intent.dir.length() > 0.0 || intent.speed > 0.0 || intent.jump || intent.mocap {
-                walker.command = Some(Command {
-                    dir: intent.dir,
-                    speed: intent.speed,
-                    boost: intent.boost,
-                    jump: intent.jump,
-                    mocap: intent.mocap,
-                });
-            } else {
-                walker.command = None;
-            }
+            walker.command = command_from_intent(&intent);
         }
     }
 }
@@ -488,6 +509,63 @@ mod tests {
     fn walker_intent_launch_flag_reaches_the_command() {
         let mut w = Walker::new(WalkerConfig::default(), 1.0);
         w.command = Some(Command::boost(120.0));
-        assert!(w.command.unwrap().boost);
+        assert!(w.command.unwrap().is_boost());
+    }
+
+    #[test]
+    fn the_keyboard_intent_maps_onto_the_command_enum() {
+        // No key ⇒ no command.
+        assert_eq!(command_from_intent(&WalkerIntent::default()), None);
+        // Plain walk: dir × speed.
+        let walk = WalkerIntent {
+            dir: Vec2::new(1.0, 0.0),
+            speed: 120.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            command_from_intent(&walk),
+            Some(Command::Walk {
+                dir: 1.0,
+                speed: 120.0
+            })
+        );
+        // Shift: the boost launch.
+        let boost = WalkerIntent {
+            boost: true,
+            ..walk
+        };
+        assert_eq!(
+            command_from_intent(&boost),
+            Some(Command::Boost {
+                dir: 1.0,
+                speed: 120.0
+            })
+        );
+        // Direction + W: the authored hop.
+        let hop = WalkerIntent { jump: true, ..walk };
+        assert_eq!(
+            command_from_intent(&hop),
+            Some(Command::Hop {
+                dir: 1.0,
+                speed: 120.0
+            })
+        );
+        // W alone: the trained vertical jump intent.
+        let jump = WalkerIntent {
+            dir: Vec2::new(1.0, -1.0),
+            speed: 100.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            command_from_intent(&jump),
+            Some(Command::Jump { speed: 100.0 })
+        );
+        // A mocap pulse wins over any held movement (the machine ignores the
+        // move fields while a clip command is held).
+        let mocap = WalkerIntent {
+            mocap: true,
+            ..walk
+        };
+        assert_eq!(command_from_intent(&mocap), Some(Command::Mocap));
     }
 }

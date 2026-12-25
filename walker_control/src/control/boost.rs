@@ -363,12 +363,9 @@ mod tests {
             Vec2::ZERO,
         );
         let mut c = BoostStartCtrl::new(&boost_lower());
-        let west = Command {
-            dir: Vec2::new(-1.0, 0.0),
+        let west = Command::Boost {
+            dir: -1.0,
             speed: 120.0,
-            boost: true,
-            jump: false,
-            mocap: false,
         };
         let mut out = c.step(&west, &f, &cfg, dt, 1.0);
         assert_eq!(

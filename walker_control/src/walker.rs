@@ -181,12 +181,10 @@ impl Walker {
 /// returns to standing. `boost` marks the launch move that runs through
 /// [`LocoMode::BoostStart`] before the gait takes over.
 pub fn set_command(w: &mut Walker, dir: Vec2, speed: f32, boost: bool) {
-    w.command = Some(Command {
-        dir,
-        speed,
-        boost,
-        jump: false,
-        mocap: false,
+    w.command = Some(if boost {
+        Command::Boost { dir: dir.x, speed }
+    } else {
+        Command::Walk { dir: dir.x, speed }
     });
 }
 
@@ -329,7 +327,7 @@ pub fn control_stage(w: &mut Walker) {
     let mode = if jump_done && w.state.mode == LocoMode::SimpleJump {
         let move_threshold = w.config.control.move_threshold;
         let held = w.command.map_or(false, |c| {
-            c.is_move(move_threshold) || c.jump || c.is_jump()
+            c.is_move(move_threshold) || c.is_hop() || c.is_jump()
         });
         let next = if held {
             LocoMode::Walking
@@ -353,7 +351,7 @@ pub fn control_stage(w: &mut Walker) {
         let move_threshold = w.config.control.move_threshold;
         let held = w
             .command
-            .map_or(false, |c| c.is_move(move_threshold) && !c.mocap);
+            .map_or(false, |c| c.is_move(move_threshold) && !c.is_mocap());
         let next = if held {
             LocoMode::Walking
         } else {
@@ -373,7 +371,7 @@ pub fn control_stage(w: &mut Walker) {
         let move_threshold = w.config.control.move_threshold;
         let held = w
             .command
-            .map_or(false, |c| c.is_move(move_threshold) && !c.mocap);
+            .map_or(false, |c| c.is_move(move_threshold) && !c.is_mocap());
         let next = if held {
             LocoMode::Walking
         } else {
@@ -901,10 +899,10 @@ mod tests {
         let mut w = Walker::new(WalkerConfig::default(), 1.0);
         set_command(&mut w, Vec2::new(1.0, 0.0), 120.0, true);
         assert_eq!(w.command.unwrap().vx(), 120.0);
-        assert!(w.command.unwrap().boost, "boost is held, not an edge");
+        assert!(w.command.unwrap().is_boost(), "boost is held, not an edge");
         set_command(&mut w, Vec2::new(-1.0, 0.0), 80.0, false);
         assert_eq!(w.command.unwrap().vx(), -80.0, "direction flips cleanly");
-        assert!(!w.command.unwrap().boost);
+        assert!(!w.command.unwrap().is_boost());
     }
 
     #[test]

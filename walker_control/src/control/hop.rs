@@ -869,12 +869,9 @@ mod tests {
         let f = centered();
         let cfg = ControlConfig::default();
         let mut st = LocoState::new();
-        let both = Command {
-            dir: Vec2::X,
+        let both = Command::Hop {
+            dir: 1.0,
             speed: 100.0,
-            boost: false,
-            jump: true,
-            mocap: false,
         };
         assert_eq!(
             st.decide(Some(both), &f, &cfg, 1.0 / 90.0),

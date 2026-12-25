@@ -17,16 +17,22 @@
 //!   same path the scripted throw uses ([`crate::ball::release_ball`]). It needs a
 //!   ball in hand, and spends one.
 //!
-//! # Why the launch is a one-tick pulse
+//! # Commands: keyboard and script share one enum
 //!
-//! The state machine starts a clip on the **rising edge** of `Command::mocap`, and
-//! only from a quiet stance (`control::machine`: `(Standing, Some(_)) if mocap_edge`,
-//! then `(_, Some(c)) if c.mocap => Standing`). A flag held across ticks therefore
-//! costs one press and never re-arms: the edge is consumed standing up, and after the
-//! clip the held flag keeps the body in `Standing` with `mocap_prev` still true. So
-//! [`game_step`] raises the flag on exactly one tick, from `Standing` only, and drops
-//! it the next — the same discipline the jump intent uses (`jump_armed` is consumed
-//! when the hop starts).
+//! [`walker_control::control::Command`] is an enum that carries its data
+//! (`Walk { dir, speed }`, `Jump { speed }`, `Pick`, `Throw { aim }`, ...). The
+//! keyboard's E/F keys become [`Command::Pick`] / [`Command::Throw`] in
+//! [`keyboard_action`], the same commands a script's `pick` / `throw` cells
+//! produce; `game_step` consumes one input type whichever path wrote it.
+//!
+//! # Why the launch is a one-tick command
+//!
+//! The state machine starts a clip on the **rising edge** of [`Command::Mocap`],
+//! and only from a quiet stance (`control::machine`). A `Mocap` command held
+//! across ticks costs one press and never re-arms: after the clip the held
+//! command keeps the body in `Standing` with `mocap_prev` still true. So
+//! [`game_step`] writes `Command::Mocap` on exactly one tick, from `Standing`
+//! only, and the input path writes its own command again the next tick.
 //!
 //! Which clip plays is chosen by swapping `walker.config.mocap` on the launch tick:
 //! the machine builds the mocap controller from that field exactly when it enters
@@ -63,7 +69,8 @@ use std::sync::Arc;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use game_lib::{CharacterPartEvent, Connectivity, MouseWorldPosition};
-use walker_control::plugin::{WalkerControlSet, WalkerIntent};
+use walker_control::control::Command;
+use walker_control::plugin::{ScriptResource, WalkerControlSet};
 use walker_control::walker::Walker;
 use walker_mocap::Anim2d;
 
@@ -129,8 +136,9 @@ pub struct Game {
     pub was_mocap: bool,
     /// Seconds spent waiting for a quiet stance.
     pub wait: f32,
-    /// The launch pulse is in flight: raised this tick, dropped the next.
-    pub arming: bool,
+    /// The recorded throw aim offset (from a script's `throw` cell); `None`
+    /// means the live cursor / `GAME_AIM=fix` owns the aim.
+    pub aim: Option<Vec2>,
 }
 
 /// What the hand's dig took during the current pick-up clip. Written by
@@ -158,12 +166,15 @@ impl Plugin for GamePlugin {
             .init_resource::<PickScoop>()
             .init_resource::<GameClips>()
             .add_systems(Startup, load_game_clips)
-            // After Input so `intent_system` has written this tick's command, and
-            // before Control so the clip swap and the pulse land on the same tick the
-            // machine reads them.
+            // After Input so the script / intent command writer has run, and
+            // before Control so the action command and the clip swap land on the
+            // same tick the machine reads them. `keyboard_action` turns E/F into
+            // the same `Command` enum a script cell produces; `game_step` then
+            // consumes the command and writes the one-tick `Command::Mocap`.
             .add_systems(
                 FixedUpdate,
-                game_step
+                (keyboard_action, game_step)
+                    .chain()
                     .after(WalkerControlSet::Input)
                     .before(WalkerControlSet::Control),
             )
@@ -306,19 +317,42 @@ fn auto_schedule() -> Vec<(f32, Action)> {
         .collect()
 }
 
+/// Turn the action keys into the shared [`Command`] enum — the same commands a
+/// script's `pick` / `throw` cells produce. Runs after the script / intent
+/// command writer and before [`game_step`]; on a press tick it overrides the
+/// movement command, because an action is not composed with locomotion.
+pub(crate) fn keyboard_action(
+    keys: Res<ButtonInput<KeyCode>>,
+    script: Option<Res<ScriptResource>>,
+    mut walkers: Query<&mut Walker>,
+) {
+    if script.is_some() {
+        return; // the script owns the command
+    }
+    let action = if keys.pressed(KeyCode::KeyE) {
+        Some(Command::Pick)
+    } else if keys.pressed(KeyCode::KeyF) {
+        Some(Command::Throw { aim: None })
+    } else {
+        None
+    };
+    let Some(action) = action else { return };
+    for mut walker in &mut walkers {
+        walker.command = Some(action);
+    }
+}
+
 /// The action state machine, one pass per fixed tick.
 ///
-/// It sits between `Input` and `Control` deliberately: `intent_system` has already
-/// turned this tick's [`WalkerIntent`] into a [`Command`], and the machine has not yet
-/// read it, so the clip swap and the one-tick `mocap` pulse both land on the tick the
-/// machine will act on. The pulse itself is what the edge semantics demand — see the
-/// module doc.
-fn game_step(
-    keys: Res<ButtonInput<KeyCode>>,
+/// It sits between `Input` and `Control` deliberately: the input path (the
+/// script cells, or `intent_system` + [`keyboard_action`]) has already written
+/// this tick's [`Command`], and the machine has not yet read it, so the clip
+/// swap and the one-tick [`Command::Mocap`] launch land on the tick the machine
+/// will act on.
+pub(crate) fn game_step(
     mut game: ResMut<Game>,
     clips: Res<GameClips>,
     mut ball: ResMut<Ball>,
-    mut intents: Query<&mut WalkerIntent>,
     mut walkers: Query<&mut Walker>,
     mut scoop: ResMut<PickScoop>,
     mut burst: ResMut<crate::burst::Burst>,
@@ -343,6 +377,9 @@ fn game_step(
         .unwrap_or(walker_control::control::LocoMode::Standing);
     let standing = mode == walker_control::control::LocoMode::Standing;
     let in_clip = mode == walker_control::control::LocoMode::Mocap;
+    // This tick's command from the input path: `Pick` / `Throw` are the action
+    // press; the movement variants are the script / intent command.
+    let command = walkers.iter().next().and_then(|w| w.command);
 
     // --- finish a detach. `handle_unregister_part` runs in `Update`, so the ball
     // entity goes only once its joints (and `Connectivity`) are gone; despawning in
@@ -410,15 +447,13 @@ fn game_step(
         info!("game: the next snowball is in hand");
     }
 
-    // --- the launch pulse: raised for exactly one tick, from a quiet stance only,
-    // and never while the hand is still giving up its ball.
-    let mut pulse = false;
+    // --- the launch: wait for the detach, then from a quiet stance swap the clip
+    // and write the one-tick `Command::Mocap`. The press itself was this tick's
+    // `Command::Pick` / `Command::Throw` from the input path.
+    let mut launch = false;
     if let Some(action) = game.pending {
         if game.detaching.is_some() {
             // Wait for the detach; the pick cannot start with a ball in the way.
-        } else if game.arming {
-            // The command went out last tick; drop it so the edge can re-arm.
-            game.arming = false;
         } else if in_clip {
             game.pending = None;
         } else if standing {
@@ -451,9 +486,9 @@ fn game_step(
                         walker.config.control.mocap_available = true;
                     }
                     game.acting = Some(action);
-                    game.arming = true;
+                    game.pending = None;
                     game.wait = 0.0;
-                    pulse = true;
+                    launch = true;
                     info!("game: {} clip launched", label(action));
                 }
                 None => {
@@ -470,19 +505,24 @@ fn game_step(
             }
         }
     }
-    for mut intent in &mut intents {
-        intent.mocap = pulse;
+    if launch {
+        // One-tick launch command; the input path writes its own command again
+        // on the next tick.
+        for mut walker in &mut walkers {
+            walker.command = Some(Command::Mocap);
+        }
     }
 
-    // --- the presses: real keys, plus any scripted ones that are due.
+    // --- the presses: the tick's action command (a script cell or the keyboard
+    // action system), plus any scripted `GAME_AUTO` ones that are due.
     let mut pressed: Vec<Action> = Vec::new();
-    for (action, key) in [
-        (Action::Pick, KeyCode::KeyE),
-        (Action::Throw, KeyCode::KeyF),
-    ] {
-        if keys.pressed(key) {
-            pressed.push(action);
+    match command {
+        Some(Command::Pick) => pressed.push(Action::Pick),
+        Some(Command::Throw { aim }) => {
+            game.aim = aim;
+            pressed.push(Action::Throw);
         }
+        _ => {}
     }
     let t = time.elapsed_secs();
     if !schedule.is_empty() {
@@ -606,12 +646,14 @@ fn resolve(action: Action, game: &mut Game, ball: &mut Ball, scoop: &mut PickSco
         }
         Action::Throw => {
             // Nothing to grant: the reaping of the thrown entity owns the latch
-            // reset and the next ball.
+            // reset and the next ball. The recorded aim is spent.
+            game.aim = None;
         }
     }
 }
 
-/// Track the cursor while a ball is in hand and nothing is playing.
+/// Aim the held ball: the recorded throw aim (a script's `throw` cell) wins;
+/// otherwise the live cursor, and with no cursor the fixed fallback point.
 fn aim_from_mouse(
     mouse: Res<MouseWorldPosition>,
     window: Query<&Window, With<PrimaryWindow>>,
@@ -621,6 +663,23 @@ fn aim_from_mouse(
     world: Res<bevy_vello::integrations::physics::VelloConstraintWorld>,
 ) {
     let busy = game.acting.is_some() || game.pending.is_some() || game.detaching.is_some();
+    let g = world.gravity().length();
+    // A recorded aim (from a script's `throw` cell) is authoritative: apply it
+    // even while the throw is pending or playing, so the ball target and the
+    // release steer are set before the release event.
+    if let Some(off) = game.aim {
+        let target = ball.centre + off;
+        ball.target = Some(target);
+        if crate::ball::steer_switch_on() {
+            let aim = steer_target(Some(target), ball.centre);
+            if let Some(rot) = crate::ball::steer_for(g, aim) {
+                for mut walker in &mut walkers {
+                    walker.config.control.mocap_throw_rot = rot;
+                }
+            }
+        }
+        return;
+    }
     if busy || ball.phase != Phase::Held {
         return;
     }
@@ -632,7 +691,6 @@ fn aim_from_mouse(
         .next()
         .is_some_and(|w| w.cursor_position().is_some());
     let live = (!forced && seen && cursor_live(mouse.pos)).then(|| cursor_physics(mouse.pos));
-    let g = world.gravity().length();
     // The ball-side trim wants the real world point; the arm wants the calibrated one.
     ball.target = Some(live.unwrap_or(ball.centre + FALLBACK_AIM));
     if !crate::ball::steer_switch_on() {

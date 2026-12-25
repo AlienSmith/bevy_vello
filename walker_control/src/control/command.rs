@@ -1,111 +1,165 @@
 use glam::Vec2;
 
-/// Player/script intent, written by the input system. Units are px/s and
-/// Vello y-down. A `Command` is a **held move** (a script cell's duration);
-/// "no command" is `None` in [`crate::walker::Walker::command`], which is what
-/// ends a run and returns the machine to standing.
+/// One command: what the input asks the walker to do on this tick. Units are
+/// px/s and Vello y-down. A `Command` is a **held command** (a script cell's
+/// duration); "no command" is `None` in [`crate::walker::Walker::command`],
+/// which is what ends a run and returns the machine to standing.
+///
+/// An enum, not a flag bag: a command is exactly one action. There is no
+/// "throw while jumping" — the game does not compose actions, so the type does
+/// not either. `Pick` / `Throw` are press levels the game host consumes (it
+/// owns the inventory, the scoop and the ball); the state machine treats them
+/// as *no locomotion*, so the body brakes / stands while the host starts the
+/// clip.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct Command {
-    /// Commanded horizontal direction, unit-ish (`+x` = travel right).
-    pub dir: Vec2,
-    /// Commanded speed magnitude, px/s. `0` = stop / stay put.
-    pub speed: f32,
+pub enum Command {
+    /// No command: the machine returns to standing.
+    #[default]
+    Idle,
+    /// Hold a plain horizontal gait move. `dir` is the x sign (`+x` = travel
+    /// right), `speed` px/s.
+    Walk { dir: f32, speed: f32 },
     /// This move is a **launch**: start it through [`LocoMode::BoostStart`]
     /// instead of entering the gait directly. The launch is an **upright**
     /// held stance — squash, then push the back foot backwards — held while
-    /// this flag is set; the machine hands over to [`LocoMode::Walking`] when
-    /// the launch schedule has played out *and* the DCM has passed the front
-    /// foot (see [`boost_handover_due`]).
-    pub boost: bool,
-    /// This command is a **vertical hop**: crouch, extend, fly, absorb. Unlike
-    /// `boost` it asks for no horizontal travel — the stroke is in place (the
-    /// loop-2 vertical law, `plans/raibert-xpbd-2d-walker.md` §5).
+    /// this command is held; the machine hands over to [`LocoMode::Walking`]
+    /// when the launch schedule has played out *and* the DCM has passed the
+    /// front foot (see [`boost_handover_due`]).
+    Boost { dir: f32, speed: f32 },
+    /// This command is an **authored hop**: crouch, extend, fly, absorb.
     ///
-    /// With no horizontal move (`dir.x·speed` at or below the machine's move
-    /// threshold, e.g. [`Self::jump`]) it selects [`LocoMode::Jump`] and
-    /// `dir`/`speed` are ignored by the stroke. When the command ALSO carries a
+    /// With no horizontal move (`dir·speed` at or below the machine's move
+    /// threshold, e.g. [`Self::jump`]) it selects [`LocoMode::Jump`] and the
+    /// stroke is in place (the loop-2 vertical law,
+    /// `plans/raibert-xpbd-2d-walker.md` §5). When the command ALSO carries a
     /// real move, [`LocoState::decide`] keeps the walking gait and
     /// `WalkingCtrl` runs the hop **inside** it, preserving the horizontal
     /// speed — the jump is then a gait event, not a controller handover.
-    pub jump: bool,
-    /// Play the loaded mocap clip ([`LocoMode::Mocap`]): a scripted whole-body
-    /// action (scoop, throw) driven from [`walker_mocap::Anim2d`] keys. The
-    /// machine hands back when the clip has finished.
-    pub mocap: bool,
+    Hop { dir: f32, speed: f32 },
+    /// The trained **vertical jump intent** (the first PPO milestone, plan §0;
+    /// vello y-down ⇒ "up" is `dir.y < 0`). Its direction is `(1, −1)`
+    /// ([`Self::dir`]); the x sign `1` is what lets [`Self::is_move`] pass so
+    /// the FSM routes it, and only `LocoMode::Jumping` consults the loaded
+    /// jump residual, so this is the variant that reaches it. The learned
+    /// controller reads `dir.y` in its observation as the move intent.
+    Jump { speed: f32 },
+    /// Play the configured mocap clip ([`LocoMode::Mocap`]) once: a scripted
+    /// whole-body action driven from [`walker_mocap::Anim2d`] keys. The host
+    /// sets the clip and its [`MocapAction`](super::MocapAction) before the
+    /// launch tick; the machine hands back when the clip has finished.
+    Mocap,
+    /// Pick-up action key held this tick. A **press level**, not a launch: the
+    /// game host decides when the body is quiet enough and starts the clip.
+    Pick,
+    /// Throw action key held this tick. `aim` is the recorded offset from the
+    /// ball in hand (`None` = the live cursor).
+    Throw { aim: Option<Vec2> },
 }
 
 impl Command {
     /// Convenience: play the loaded mocap clip once.
     pub fn mocap_clip() -> Self {
-        Self {
-            dir: Vec2::ZERO,
-            speed: 0.0,
-            boost: false,
-            jump: false,
-            mocap: true,
-        }
+        Self::Mocap
     }
 
     /// Convenience: a pure horizontal move command (no launch boost).
     pub fn walk(speed: f32) -> Self {
-        let dir = Vec2::new(speed.signum(), 0.0);
-        Self {
-            dir,
+        Self::Walk {
+            dir: speed.signum(),
             speed,
-            boost: false,
-            jump: false,
-            mocap: false,
         }
     }
 
     /// Convenience: a boosted launch move — the kick start of the gait.
     pub fn boost(speed: f32) -> Self {
-        let dir = Vec2::new(speed.signum(), 0.0);
-        Self {
-            dir,
+        Self::Boost {
+            dir: speed.signum(),
             speed,
-            boost: true,
-            jump: false,
-            mocap: false,
         }
     }
 
-    /// Convenience: an in-place vertical hop.
+    /// Convenience: an in-place vertical hop (`Hop` with no travel).
     pub fn jump() -> Self {
-        Self {
-            dir: Vec2::ZERO,
+        Self::Hop {
+            dir: 0.0,
             speed: 0.0,
-            boost: false,
-            jump: true,
-            mocap: false,
         }
     }
 
-    /// Convenience: a **vertical jump intent** (the first PPO milestone, plan
-    /// §0). Vello y-down ⇒ "up" is `dir.y < 0`. The x-component is `1` purely
-    /// so [`Self::is_move`] passes (`vx = dir.x·speed` gates the FSM on
-    /// horizontal speed); the learned controller reads `dir.y` in its
-    /// observation as the move intent, so the sign carries the meaning.
+    /// Convenience: a **vertical jump intent** — `Jump` carrying the speed;
+    /// its direction is `(1, −1)` by definition (see [`Self::dir`]).
     pub fn jump_vertical(speed: f32) -> Self {
-        Self {
-            dir: Vec2::new(1.0, -1.0),
-            speed,
-            boost: false,
-            jump: false,
-            mocap: false,
+        Self::Jump { speed }
+    }
+
+    /// True when the command asks for the **trained vertical jump intent**
+    /// (the old `dir.y < −0.5` channel).
+    pub fn is_jump(&self) -> bool {
+        matches!(self, Self::Jump { .. })
+    }
+
+    /// True when the command asks for an **authored hop** (the old `jump`
+    /// flag: a direction-held or in-place `Hop`).
+    pub fn is_hop(&self) -> bool {
+        matches!(self, Self::Hop { .. })
+    }
+
+    /// True when this command launches through `BoostStart`.
+    pub fn is_boost(&self) -> bool {
+        matches!(self, Self::Boost { .. })
+    }
+
+    /// True when this command plays the configured mocap clip once.
+    pub fn is_mocap(&self) -> bool {
+        matches!(self, Self::Mocap)
+    }
+
+    /// True when this command is a locomotion request the machine may act on:
+    /// `Walk` / `Boost` above the move threshold, `Hop`, `Jump`, `Mocap`. The
+    /// action presses (`Pick` / `Throw`) and `Idle` are not locomotion.
+    pub fn is_loco(&self, threshold: f32) -> bool {
+        match self {
+            Self::Hop { .. } | Self::Mocap => true,
+            Self::Walk { .. } | Self::Boost { .. } | Self::Jump { .. } => self.is_move(threshold),
+            Self::Idle | Self::Pick | Self::Throw { .. } => false,
         }
     }
 
-    /// True when the command's vertical channel asks for a jump: `dir.y <
-    /// −0.5` (vello y-down ⇒ up). Only meaningful on commands that already
-    /// pass [`Self::is_move`] (the jump carries `dir.x = 1` for exactly that).
-    pub fn is_jump(&self) -> bool {
-        self.dir.y < -0.5
+    /// The command's direction channel, as the old `dir` field exposed it to
+    /// the learned and jump-residual observations. `Jump` reports the trained
+    /// encoding `(1, −1)`; `Walk` / `Boost` / `Hop` report `(dir, 0)`;
+    /// `Pick` / `Throw` / `Mocap` / `Idle` report zero.
+    pub fn dir(&self) -> Vec2 {
+        match *self {
+            Self::Walk { dir, .. } | Self::Boost { dir, .. } | Self::Hop { dir, .. } => {
+                Vec2::new(dir, 0.0)
+            }
+            Self::Jump { .. } => Vec2::new(1.0, -1.0),
+            _ => Vec2::ZERO,
+        }
     }
 
-    /// Signed horizontal command speed (`dir.x · speed`).
+    /// The commanded speed magnitude, as the old `speed` field exposed it.
+    pub fn speed(&self) -> f32 {
+        match *self {
+            Self::Walk { speed, .. }
+            | Self::Boost { speed, .. }
+            | Self::Hop { speed, .. }
+            | Self::Jump { speed } => speed,
+            _ => 0.0,
+        }
+    }
+
+    /// Signed horizontal command speed (`dir · speed`).
     pub fn vx(&self) -> f32 {
-        self.dir.x * self.speed
+        match *self {
+            Self::Walk { dir, speed } | Self::Boost { dir, speed } | Self::Hop { dir, speed } => {
+                dir * speed
+            }
+            // The trained vertical intent carries `dir.x = 1` (see `dir()`).
+            Self::Jump { speed } => speed,
+            _ => 0.0,
+        }
     }
 
     /// True when this command actually asks for locomotion: a nonzero signed

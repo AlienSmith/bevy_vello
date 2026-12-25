@@ -19,7 +19,8 @@
 //! Most scenes here are driven by `SCRIPT=path.json`, a fixed timeline. `GAME=1` is
 //! the exception: no script, so [`keyboard_intent`] owns the walker and the two mocap
 //! actions come from the keyboard — **E** picks up a snowball, **F** throws it at the
-//! mouse. See [`game`].
+//! mouse. See [`game`]. `RECORD=path.json` in that scene writes the keyboard session
+//! back out as a script (`RECORD` is ignored while `SCRIPT` is set); see [`record`].
 
 use bevy::{
     asset::AssetMetaCheck,
@@ -66,6 +67,7 @@ mod env;
 mod game;
 mod hud;
 mod maps;
+mod record;
 mod snow;
 mod splash;
 
@@ -298,6 +300,9 @@ fn main() {
         // `GAME=1`: E picks up, F throws, the mouse aims, and the ball in hand is
         // the snowball count. Needs `BALL=1 SNOW=1` and no `SCRIPT`.
         .add_plugins(game::GamePlugin)
+        // `RECORD=path.json`: record the game scene's keyboard session as a
+        // script (`SCRIPT=path.json` replays it).
+        .add_plugins(record::RecordPlugin)
         // The snowball counter. Standalone: it only renders the `SnowballCount`
         // events the game sends (see `hud`). Add it with the game scene.
         .add_plugins(hud::HudPlugin)

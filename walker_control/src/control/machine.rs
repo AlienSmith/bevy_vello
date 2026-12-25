@@ -561,14 +561,19 @@ impl LocoState {
                 }
             }
         }
-        // A held command; anything else counts as no command at all. A jump is
-        // held even though its speed is zero — `is_move` alone would filter it
-        // out and drop the machine straight back to Standing.
-        let active = cmd.filter(|c| c.jump || c.mocap || c.is_move(cfg.move_threshold));
+        // `Idle` is the zero command (`Command::default()`); the machine treats
+        // it exactly like no command. `Pick` / `Throw` are action presses the
+        // game host consumes, not locomotion: they filter out of `active` below
+        // so the body brakes / stands while the host starts the clip.
+        let cmd = cmd.filter(|c| !matches!(c, Command::Idle));
+        // A held command; anything else counts as no command at all. A hop or a
+        // clip is held even though its speed is zero — `is_move` alone would
+        // filter it out and drop the machine straight back to Standing.
+        let active = cmd.filter(|c| c.is_loco(cfg.move_threshold));
         // A mocap command plays ONE clip per press: the rising edge starts it.
         // While the command is still held after the clip ends, the body just
         // stands (no re-trigger, and no walking gait on a zero-speed command).
-        let mocap_intent = cmd.map_or(false, |c| c.mocap) && cfg.mocap_available;
+        let mocap_intent = cmd.map_or(false, |c| c.is_mocap()) && cfg.mocap_available;
         let mocap_edge = mocap_intent && !self.mocap_prev;
         self.mocap_prev = mocap_intent;
         // With the launch gate on, a press latches `mocap_armed` and only
@@ -600,7 +605,7 @@ impl LocoState {
         // hip is aligned over a stance foot (the gait keeps stepping meanwhile)
         // or the intent is released. It is consumed when the jump starts, so a
         // held key does not re-trigger after landing.
-        let jump_intent = active.map_or(false, |c| c.jump || c.is_jump());
+        let jump_intent = active.map_or(false, |c| c.is_hop() || c.is_jump());
         if jump_intent && !self.jump_prev {
             self.jump_armed = true;
             self.jump_wait = 0.0;
@@ -656,7 +661,7 @@ impl LocoState {
             // after the standing settle when the launch gate is on.
             (LocoMode::Standing, Some(_)) if mocap_launch => LocoMode::Mocap,
             // A held mocap command after the clip: stand, do not walk.
-            (_, Some(c)) if c.mocap => LocoMode::Standing,
+            (_, Some(c)) if c.is_mocap() => LocoMode::Standing,
             // The fall owns the body until it lands, for the same reason: a
             // released key mid-fall must not swap a rest pose under a ballistic
             // body. Only a grounded tick releases it.
@@ -670,37 +675,37 @@ impl LocoState {
             // Command ended (or never started): stand, from any mode.
             (_, None) => LocoMode::Standing,
             // Launch: a boosted move kicks the gait through BoostStart.
-            (LocoMode::Standing, Some(c)) if c.boost => LocoMode::BoostStart,
+            (LocoMode::Standing, Some(c)) if c.is_boost() => LocoMode::BoostStart,
             // A plain move enters the gait directly (already up to speed).
             // With the kinematic gait, a jump is PART of the walk (both feet go
             // to swing), so jump intent stays in the gait instead of the stroke.
             //
-            // A jump that ALSO carries a horizontal move (`dir.x·speed` over
-            // the move threshold — the keyboard's direction+jump chord) does the
+            // A hop that ALSO carries a horizontal move (`dir·speed` over the
+            // move threshold — the keyboard's direction+jump chord) does the
             // same: it enters the gait, where `WalkingCtrl` inserts the hop and
             // keeps the torso servo driving the horizontal speed through it.
-            // Only a PUMP in-place hop (`Command::jump()`, speed 0) takes the
+            // Only an in-place hop (`Command::jump()`, speed 0) takes the
             // dedicated `LocoMode::Jump` stroke.
             (LocoMode::Standing, Some(c))
-                if c.jump && !cfg.kinematic && !c.is_move(cfg.move_threshold) =>
+                if c.is_hop() && !cfg.kinematic && !c.is_move(cfg.move_threshold) =>
             {
                 LocoMode::Jump
             }
-            // A PPO vertical jump intent (`dir.y < −0.5`) selects the hand-rolled
-            // expert stroke directly from standing.
+            // The trained vertical jump intent selects the hand-rolled expert
+            // stroke directly from standing.
             (LocoMode::Standing, Some(c)) if !cfg.use_learned && c.is_jump() && !cfg.kinematic => {
                 LocoMode::Jumping
             }
             (LocoMode::Standing, Some(_)) => move_mode,
             // The impulse hop owns the body until its command is released;
             // landing is inside the stroke, never a hand-back to Standing.
-            (LocoMode::Jump, Some(c)) if c.jump => LocoMode::Jump,
+            (LocoMode::Jump, Some(c)) if c.is_hop() => LocoMode::Jump,
             (LocoMode::Jump, Some(_)) => LocoMode::Standing,
             (LocoMode::BoostStart, Some(c)) => {
                 // Event handover: hold the launch while the boost flag is
                 // set, until the DCM crosses the gathered front foot; the
                 // first plain move releases it even if the event never fires.
-                if c.boost && !boost_handover_due(&c, fiction, cfg, self.since) {
+                if c.is_boost() && !boost_handover_due(&c, fiction, cfg, self.since) {
                     LocoMode::BoostStart
                 } else {
                     move_mode
@@ -1239,19 +1244,16 @@ mod tests {
 
     #[test]
     fn a_jump_with_a_held_direction_enters_the_gait() {
-        // The keyboard's direction+jump chord: the `jump` flag is set AND the
-        // command carries a real horizontal move. From standing this must open
-        // the walking gait (where `WalkingCtrl` integrates the hop), never the
+        // The keyboard's direction+jump chord: the command is a `Hop` AND it
+        // carries a real horizontal move. From standing this must open the
+        // walking gait (where `WalkingCtrl` integrates the hop), never the
         // in-place `Jump` stroke — that would drop the horizontal command.
         let cfg = ControlConfig::default();
         let mut st = LocoState::new();
         let f = centered();
-        let cmd = Command {
-            dir: Vec2::new(1.0, 0.0),
+        let cmd = Command::Hop {
+            dir: 1.0,
             speed: 120.0,
-            boost: false,
-            jump: true,
-            mocap: false,
         };
         assert_eq!(
             st.decide(Some(cmd), &f, &cfg, 1.0 / 90.0),
@@ -1447,12 +1449,9 @@ mod tests {
         // A sub-threshold command counts as ended, not held.
         let mut st = LocoState::new();
         st.decide(Some(Command::walk(120.0)), &f, &cfg, 1.0 / 90.0);
-        let stop = Command {
-            dir: Vec2::X,
+        let stop = Command::Walk {
+            dir: 1.0,
             speed: cfg.move_threshold * 0.5,
-            boost: false,
-            jump: false,
-            mocap: false,
         };
         assert_eq!(
             st.decide(Some(stop), &f, &cfg, 1.0 / 90.0),

@@ -35,12 +35,18 @@
 #   tools/physics-qa/run_game_scene.sh head WIN_HIDDEN=1 GAME_AIM=fix   # smoke test
 #   tools/physics-qa/run_game_scene.sh dry SNOW_LAYER=0 # nothing to pick up
 #   tools/physics-qa/run_game_scene.sh solo GAME_MAX_BALLS=1
+#   tools/physics-qa/run_game_scene.sh rec RECORD=tmp/walker_qa/game_play.json
+#   tools/physics-qa/run_game_scene.sh replay SCRIPT=tmp/walker_qa/game_play.json WIN_HIDDEN=1
 #
+# RECORD=path.json writes the keyboard session as a script in the SCRIPT format (the
+# throw cell carries the aim offset); SCRIPT=path.json replays it instead of the keys
+# and the app exits when the track ends. RECORD is ignored while SCRIPT is set.
 # GAME_AIM=fix ignores the cursor and always throws at the fixed point ahead of the
 # hand — that is what a headless run does anyway, since there is no pointer to read.
 #
-# The run does not self-exit: it is an interactive scene, so it ends when you close the
-# window or RUN_SECS (default 120) elapses. A headless run needs a shorter RUN_SECS.
+# A keyboard run does not self-exit: it ends when you close the window or RUN_SECS
+# (default 120) elapses (a headless run needs a shorter RUN_SECS). A SCRIPT= replay
+# exits on its own when the track ends.
 #
 # Artifacts: tmp/walker_qa/<TAG>.{csv,log} and the ball/burst CSVs of the last throw.
 set -euo pipefail

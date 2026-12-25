@@ -231,13 +231,14 @@ impl LearnedCtrl {
         };
         let l = to_obs(&fiction.feet[0]);
         let r = to_obs(&fiction.feet[1]);
-        // The move-intent channels report the TRUE intent. `Command::jump`
+        // The move-intent channels report the TRUE intent. `Command::Jump`
         // carries `dir.x = 1` only so the FSM's `is_move` gate (which checks
         // `vx = dir.x·speed`) opens for a vertical command — it is not part of
         // the jump. Handing the policy `dir.x = +1` as an observation trained
         // a RUN-jump (measured: forward drift 175→360 px, landings topple), so
         // a nonzero `dir.y` marks the intent as vertical and `dir.x` reads 0.
-        let vertical = cmd.dir.y < 0.0;
+        let dir = cmd.dir();
+        let vertical = dir.y < 0.0;
         let obs = [
             fiction.v_com.y / c.v_scale,
             fiction.v_com.x / c.v_scale,
@@ -250,9 +251,9 @@ impl LearnedCtrl {
             r[1],
             fiction.feet[0].touching as i32 as f32,
             fiction.feet[1].touching as i32 as f32,
-            cmd.dir.y,
-            if vertical { 0.0 } else { cmd.dir.x },
-            cmd.speed / c.v_scale,
+            dir.y,
+            if vertical { 0.0 } else { dir.x },
+            cmd.speed() / c.v_scale,
             fiction.omega_com / c.omega_scale,
             fiction.ang_momentum / (c.hip_height * c.v_scale),
         ];
