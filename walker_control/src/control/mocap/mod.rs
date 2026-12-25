@@ -99,6 +99,14 @@ trait ActionHooks {
         )
     }
 
+    /// Whether the action keeps commanding the hands through the out-blend
+    /// (from the clip start until the out-blend ends), so it can ease them into
+    /// the idle pose itself instead of dropping them when the end hold ends.
+    /// The default keeps the plain clip's window (the clip plus its end hold).
+    fn hands_through_out_blend(&self) -> bool {
+        false
+    }
+
     /// Events the action synthesizes this tick (e.g. the pick's `Dig`). They are
     /// merged into the clip's own event list and drained by `take_events`.
     fn action_events(&mut self, _c: &Ctx) -> Vec<walker_mocap::Event> {

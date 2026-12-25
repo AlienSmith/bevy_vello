@@ -84,7 +84,8 @@ impl UpperPart {
         let upper_angle = self.entry_lean * (1.0 - c.ph.w_in)
             + (c.f.lean - c.f0.lean) * c.cfg.mocap_lean_gain * c.fwd * (1.0 - c.ph.w_out);
 
-        let hands_on = c.cfg.mocap_hands && c.ph.playing();
+        let hands_on = c.cfg.mocap_hands
+            && (c.ph.playing() || (hooks.hands_through_out_blend() && c.ph.through_out()));
         let (left_hand, right_hand) = if hands_on {
             let mut hand = |i: usize| {
                 // The clip key in px, the character's own frame (+x = facing).

@@ -41,6 +41,12 @@ impl Playhead {
     pub fn playing(&self) -> bool {
         self.since >= self.t_in && self.since < self.t_end
     }
+
+    /// The clip is playing or its out-blend is still running: from the clip
+    /// start until the out-blend has finished (the final tick excluded).
+    pub fn through_out(&self) -> bool {
+        self.since >= self.t_in && self.w_out < 1.0
+    }
 }
 
 #[derive(Debug, Clone)]

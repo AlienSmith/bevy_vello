@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 
+use glam::Vec2;
 use walker_math::LowerBodyConfig;
 use walker_mocap::{Anim2d, Event};
 
@@ -45,16 +46,25 @@ pub enum MocapAction {
 pub struct PickSpec {
     /// Dig hand: `0` left, `1` right.
     pub hand: usize,
-    /// Clip time of the dig, seconds (the hand's deepest reach). `None` derives
-    /// it from the clip's deepest body lean (the bottom of the bend).
+    /// Clip time at which the pull toward the snow is fully on, seconds (the
+    /// ramp starts `dig_in` before it). `None` derives it from the clip's
+    /// deepest body lean. The dig itself fires at the hand's **first contact**
+    /// with the snow, not at this time.
     pub dig_t: Option<f32>,
     /// How far the hand is driven below the surface at the dig, px (y-down;
     /// small and positive so the hand enters the snow just enough to scoop).
     pub dig_depth: f32,
-    /// The dig phase ramp, seconds: in before `dig_t`, out after it. The
-    /// wind-up and retract keys stay untouched.
+    /// Seconds the pull from the authored hand key down to the snow ramps in
+    /// before `dig_t` (thin snow / bare floor). The wind-up keys stay untouched.
     pub dig_in: f32,
-    pub dig_out: f32,
+    /// Seconds the hand stays pinned at the scoop point after first contact
+    /// before it starts to retrieve.
+    pub dwell_s: f32,
+    /// Seconds the hand takes to retrieve from the scoop point to `carry`.
+    pub retrieve_s: f32,
+    /// Carry hand offset after the scoop, in arm lengths from the shoulder,
+    /// character frame (`+x` toward the facing, y-down).
+    pub carry: Vec2,
 }
 
 impl Default for PickSpec {
@@ -64,7 +74,9 @@ impl Default for PickSpec {
             dig_t: None,
             dig_depth: 6.0,
             dig_in: 0.35,
-            dig_out: 0.30,
+            dwell_s: 0.06,
+            retrieve_s: 0.35,
+            carry: Vec2::new(0.15, 0.45),
         }
     }
 }

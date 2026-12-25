@@ -4,22 +4,23 @@
 //! The clip plays through [`MocapCtrl`] (`ClipPlay` + `ClipLower` + `ClipUpper`).
 //! On top of that this controller owns the pickup's own logic:
 //!
-//! - **Never below the surface**: the acting hand's authored key is clamped to
-//!   the support under it — the host's visible surface (`Fiction::surface`,
-//!   e.g. the drawn snow top) when published, else the support grid the feet
-//!   stand on (`Fiction::terrain`) — plus a small `dig_depth`. On deep snow the
-//!   hand stops at the snow top instead of burying; on thin snow the clip's own
-//!   key is untouched by the clamp.
-//! - **The dig phase**: a window in clip time around the dig (`PickSpec::dig_t`,
-//!   by default the clip's deepest body bend — the bottom of the reach), faded
-//!   in over `dig_in` and out over `dig_out`. During the phase the hand is also
-//!   *pulled down* to the surface from above when the authored key is still
-//!   above it (thin snow / bare floor), so the scoop always reaches the ground.
-//!   The surface is latched once the dig is armed (the dig empties the snow
-//!   under the hand, so a live re-query would chase the hole).
-//! - **The `Dig` event**: fired once when the **measured** hand reaches the
-//!   latched surface during the phase (contact is truth), so the host digs
-//!   where the hand actually is.
+//! - **Follow the mocap arm, never bury**: the acting hand keeps the authored
+//!   clip key, held at the snow under it — the host's visible surface
+//!   (`Fiction::surface`, e.g. the drawn snow top) when published, else the
+//!   support grid the feet stand on (`Fiction::terrain`) — plus a small
+//!   `dig_depth`. The surface is sampled at the hand's own world x (its
+//!   column), not the forward authored column, so a step under the hand cannot
+//!   yank it onto another tread. On thin snow / bare floor the hand is pulled
+//!   down to the surface over `dig_in` before `dig_t`; the wind-up keys stay
+//!   untouched.
+//! - **First contact is the scoop**: when the measured hand reaches the snow
+//!   top under its column, the scoop point is latched (`dig_depth` into the
+//!   snow) and the `Dig` event fires once (contact is truth). The hand is
+//!   pinned to that point — it does not sweep on across the snow.
+//! - **Retrieve early**: after `PickSpec::dwell_s` the hand lifts to
+//!   `PickSpec::carry` over `PickSpec::retrieve_s` while the body keeps the
+//!   mocap squash and bend. The action keeps the hands commanded through the
+//!   out-blend and relaxes them to the idle pose in its second half.
 //!
 //! Grid as hint, contact as truth: the grid only aims the hand; the event is
 //! gated on the measured hand, and the host's dig removes what is actually
@@ -31,6 +32,7 @@ use glam::Vec2;
 use walker_math::LowerBodyConfig;
 use walker_mocap::{Anim2d, Event, EventKind};
 
+use crate::actuate::IDLE_HAND_REL;
 use crate::control::command::{Command, LocoMode};
 use crate::control::config::ControlConfig;
 use crate::control::math::smoothstep01;
@@ -41,23 +43,35 @@ use crate::observe::Fiction;
 
 use super::{ActionHooks, Ctx, MocapCtrl, PickSpec};
 
-/// Keep the commanded hand chord inside the arm reach.
-const HAND_REACH_FRACTION: f32 = 0.98;
-/// Ceiling on how fast the hand offset may change, px/s.
+/// Keep the commanded hand chord inside the arm reach (the actuator clamps again
+/// at the live reach; this only keeps the IK elbow off the straight-arm singular
+/// point). `0.995` keeps the scoop point on its column instead of shortening a
+/// deep pin.
+const HAND_REACH_FRACTION: f32 = 0.995;
+/// Ceiling on how fast the commanded hand offset may change, px/s.
 const HAND_SLEW_V_MAX: f32 = 900.0;
-/// The phase weight from which the dig is armed (and the surface latched).
-const DIG_ARM_W: f32 = 0.5;
+
+/// The scoop point latched at first contact, world (y-down).
+#[derive(Debug, Clone, Copy)]
+struct Scoop {
+    /// World x of the scoop column (the measured hand's x at contact).
+    x: f32,
+    /// World y of the pin point: the snow top under `x` plus `dig_depth`.
+    y: f32,
+}
 
 #[derive(Debug, Clone)]
 pub struct PickCtrl {
     clip: MocapCtrl,
     spec: PickSpec,
-    /// Clip time of the dig anchor, resolved on the first playing tick.
+    /// Clip time of the pull ramp's anchor, resolved on the first playing tick.
     anchor: Option<f32>,
-    /// The support surface latched at the dig entry (not re-queried after).
-    latched: Option<f32>,
-    /// The y offset applied on the previous tick (rate-limit reference).
-    dy: f32,
+    /// The scoop latched on first contact (not re-queried after).
+    scoop: Option<Scoop>,
+    /// Timeline seconds at the first-contact tick (the dwell/retrieve clock).
+    contact_since: Option<f32>,
+    /// The last commanded offset of the acting hand, character frame (slew ref).
+    prev_off: Option<Vec2>,
     /// The `Dig` event fired this clip.
     dug: bool,
     /// Events the action synthesized this tick (drained by `take_events`).
@@ -70,8 +84,9 @@ impl PickCtrl {
             clip: MocapCtrl::new(clip, lower),
             spec,
             anchor: None,
-            latched: None,
-            dy: 0.0,
+            scoop: None,
+            contact_since: None,
+            prev_off: None,
             dug: false,
             pending: Vec::new(),
         }
@@ -89,8 +104,9 @@ impl PickCtrl {
     }
 }
 
-/// The clip moment of the dig: the deepest body bend (max lean) — the bottom of
-/// the reach. A clip with no lean sits at 0; `PickSpec::dig_t` overrides it.
+/// The clip moment where the pull toward the snow is fully on: the deepest body
+/// bend (max lean). A clip with no lean sits at 0; `PickSpec::dig_t` overrides
+/// it. The dig itself fires at the hand's first contact with the snow.
 fn dig_time(clip: &Anim2d, spec: &PickSpec) -> f32 {
     if let Some(t) = spec.dig_t {
         return t;
@@ -104,16 +120,20 @@ fn dig_time(clip: &Anim2d, spec: &PickSpec) -> f32 {
     best.1
 }
 
-/// The dig phase weight at clip time `t`: smoothstep in over `dig_in` before
-/// the anchor, out over `dig_out` after it (1 at the anchor, 0 outside).
-fn dig_weight(t: f32, anchor: f32, spec: &PickSpec) -> f32 {
-    let tin = spec.dig_in.max(1e-3);
-    let tout = spec.dig_out.max(1e-3);
-    if t <= anchor {
-        smoothstep01(((t - (anchor - tin)) / tin).clamp(0.0, 1.0))
-    } else {
-        1.0 - smoothstep01(((t - anchor) / tout).clamp(0.0, 1.0))
-    }
+/// The pull-down weight at clip time `t`: smoothstep 0 -> 1 over `dig_in`
+/// before the anchor, held at 1 after it (the hand is pulled to the surface and
+/// kept there until contact).
+fn pull_weight(t: f32, anchor: f32, dig_in: f32) -> f32 {
+    let tin = dig_in.max(1e-3);
+    smoothstep01(((t - (anchor - tin)) / tin).clamp(0.0, 1.0))
+}
+
+/// The idle-pose blend weight over the out-blend: hold the pose through the
+/// first half of the stand-up, then relax to the idle pose in the second half.
+/// Early in the out-blend the torso is still bent, where the hanging idle hand
+/// would reach back into the snow.
+fn idle_weight(w_out: f32) -> f32 {
+    smoothstep01(((w_out - 0.5) / 0.5).clamp(0.0, 1.0))
 }
 
 /// The surface the dig hand should reach at `x`: the host's visible surface
@@ -126,70 +146,145 @@ fn surface_at(c: &Ctx, x: f32, fallback: f32) -> f32 {
         .unwrap_or(fallback)
 }
 
-/// The pick's hooks: steer the dig hand to the surface and fire `Dig` on contact.
+/// Clamp an offset inside the arm's reach, px.
+fn clamp_reach(mut off: Vec2, max: f32) -> Vec2 {
+    let len = off.length();
+    if len > max && len > 1e-6 {
+        off *= max / len;
+    }
+    off
+}
+
+/// The pick's hooks: aim the dig hand at the snow under it, latch the scoop on
+/// first contact, pin it, then retrieve to the carry pose.
 struct PickHooks<'a> {
     spec: &'a PickSpec,
     anchor: &'a mut Option<f32>,
-    latched: &'a mut Option<f32>,
-    dy: &'a mut f32,
+    scoop: &'a mut Option<Scoop>,
+    contact_since: &'a mut Option<f32>,
+    prev_off: &'a mut Option<Vec2>,
     dug: &'a mut bool,
     pending: &'a mut Vec<Event>,
 }
 
+impl PickHooks<'_> {
+    /// Rate-limit and reach-clamp the commanded offset for the acting hand.
+    fn command(&mut self, c: &Ctx, target: Vec2) -> Vec2 {
+        let cur = self.prev_off.unwrap_or(target);
+        let d = target - cur;
+        let n = d.length();
+        let max_step = HAND_SLEW_V_MAX * c.dt.max(0.0);
+        let slewed = if n > max_step && n > 1e-6 {
+            cur + d * (max_step / n)
+        } else {
+            target
+        };
+        let off = clamp_reach(slewed, c.cfg.mocap_arm_len * HAND_REACH_FRACTION);
+        *self.prev_off = Some(off);
+        off
+    }
+}
+
 impl ActionHooks for PickHooks<'_> {
+    fn hands_through_out_blend(&self) -> bool {
+        true
+    }
+
     fn hand_offset(&mut self, clip: &Anim2d, c: &Ctx, limb: usize, authored: Vec2) -> Vec2 {
+        let idle = IDLE_HAND_REL * c.cfg.mocap_arm_len;
+        let out = idle_weight(c.ph.w_out);
+
+        // The other hand follows the clip and relaxes to the idle pose in the
+        // second half of the out-blend.
         if limb != self.spec.hand {
-            return authored;
+            return authored.lerp(idle, out);
         }
-        let anchor = *self.anchor.get_or_insert_with(|| dig_time(clip, self.spec));
-        let w = dig_weight(c.ph.t, anchor, self.spec);
-        if w <= 0.0 {
-            *self.dy = 0.0;
-            return authored;
+
+        // The scoop is latched: pin the hand at the point, then retrieve to the
+        // carry pose. The timeline clock drives the retrieve so it can run
+        // through the end hold and out-blend if the spec asks for it.
+        if let Some(scoop) = *self.scoop {
+            let Some(arm) = c.fiction.arms[limb] else {
+                return authored.lerp(idle, out);
+            };
+            // The scoop is world; the pose offset is shoulder-relative in the
+            // character frame (+x toward the facing), which upper mirrors.
+            let pin = Vec2::new((scoop.x - arm.shoulder.x) * c.fwd, scoop.y - arm.shoulder.y);
+            let carry = Vec2::new(self.spec.carry.x, self.spec.carry.y) * c.cfg.mocap_arm_len;
+            let age = (c.ph.since - self.contact_since.unwrap_or(c.ph.since)).max(0.0);
+            let base = if age < self.spec.dwell_s {
+                pin
+            } else {
+                let r = smoothstep01(
+                    ((age - self.spec.dwell_s) / self.spec.retrieve_s.max(1e-3)).clamp(0.0, 1.0),
+                );
+                pin.lerp(carry, r)
+            };
+            let target = base.lerp(idle, out);
+            return self.command(c, target);
         }
+
+        // No contact yet. Past the clip (out-blend) release to the idle pose:
+        // the hand never reached the snow, so keep it out of it on the way down
+        // and relax in the second half.
+        if !c.ph.playing() {
+            let Some(arm) = c.fiction.arms[limb] else {
+                return authored.lerp(idle, out);
+            };
+            let fallback = c.fiction.hip.y + support::depth(c.cfg);
+            let surface = surface_at(c, arm.hand.x, fallback);
+            let authored_y = arm.shoulder.y + authored.y;
+            let target_y = authored_y.min(surface + self.spec.dig_depth);
+            let target = Vec2::new(authored.x, target_y - arm.shoulder.y).lerp(idle, out);
+            return self.command(c, target);
+        }
+
         // No measured arm: nothing to aim against (and no contact to fire on).
         let Some(arm) = c.fiction.arms[limb] else {
             return authored;
         };
-        // The authored key in the world (the shoulder is measured).
-        let world_x = arm.shoulder.x + authored.x * c.fwd;
-        let authored_y = arm.shoulder.y + authored.y;
+
+        let anchor = *self.anchor.get_or_insert_with(|| dig_time(clip, self.spec));
+        let w_pull = pull_weight(c.ph.t, anchor, self.spec.dig_in);
         let fallback = c.fiction.hip.y + support::depth(c.cfg);
-        let live = surface_at(c, world_x, fallback);
-        // Latch the surface once the dig is armed: the dig empties the snow
-        // under the hand, so a live re-query would chase the hole.
-        let surface = if w >= DIG_ARM_W {
-            *self.latched.get_or_insert(live)
-        } else {
-            live
-        };
+        // The snow under the hand's own column: aiming at the authored column
+        // would cross a riser on stairs and pull the hand up a tread.
+        let surface = surface_at(c, arm.hand.x, fallback);
         let want_y = surface + self.spec.dig_depth;
-        // Deep snow: never drive the hand below the surface — clamp the
-        // authored key to it. Thin snow / bare floor: during the dig phase pull
-        // the hand down to the surface from above.
+        let authored_y = arm.shoulder.y + authored.y;
+        // Never below the surface; above it, pull down as the ramp comes in.
+        // With `w_pull = 0` and the key above the snow this is exactly the
+        // mocap key (nothing touched).
         let capped = authored_y.min(want_y);
-        let target = capped + (want_y - capped) * w - authored_y;
-        // Rate-limit the offset so a surface step cannot jump the hand.
-        let max_step = HAND_SLEW_V_MAX * c.dt.max(0.0);
-        let dy = *self.dy + (target - *self.dy).clamp(-max_step, max_step);
-        *self.dy = dy;
-        // Keep the chord inside the arm reach.
-        let max = c.cfg.mocap_arm_len * HAND_REACH_FRACTION;
-        let mut off = Vec2::new(authored.x, authored.y + dy);
-        let len = off.length();
-        if len > max && len > 1e-6 {
-            off *= max / len;
-        }
-        // Contact is truth: `Dig` fires when the *measured* hand reaches the
-        // latched surface during the dig phase.
-        if !*self.dug && w >= DIG_ARM_W && arm.hand.y >= surface {
+        let target_y = capped + (want_y - capped) * w_pull;
+        let target = Vec2::new(authored.x, target_y - arm.shoulder.y);
+        let off = self.command(c, target);
+
+        // Contact is truth: the measured hand reaches the snow top under its
+        // own column. Latch the scoop once, fire `Dig`, and pin the hand there
+        // so it stops sweeping across the snow.
+        if !*self.dug && arm.hand.y >= surface {
             *self.dug = true;
+            let scoop = Scoop {
+                x: arm.hand.x,
+                y: want_y,
+            };
+            *self.scoop = Some(scoop);
+            *self.contact_since = Some(c.ph.since);
             self.pending.push(Event {
                 t: c.ph.t,
                 kind: EventKind::Dig,
                 limb: Some(limb as u8),
                 speed: 0.0,
             });
+            let pin = Vec2::new((scoop.x - arm.shoulder.x) * c.fwd, scoop.y - arm.shoulder.y);
+            // Stop the sweep on this tick: command the latched point now.
+            let off = clamp_reach(
+                pin.lerp(idle, out),
+                c.cfg.mocap_arm_len * HAND_REACH_FRACTION,
+            );
+            *self.prev_off = Some(off);
+            return off;
         }
         off
     }
@@ -213,16 +308,18 @@ impl Step for PickCtrl {
             clip,
             spec,
             anchor,
-            latched,
-            dy,
+            scoop,
+            contact_since,
+            prev_off,
             dug,
             pending,
         } = self;
         let mut hooks = PickHooks {
             spec: &*spec,
             anchor,
-            latched,
-            dy,
+            scoop,
+            contact_since,
+            prev_off,
             dug,
             pending,
         };

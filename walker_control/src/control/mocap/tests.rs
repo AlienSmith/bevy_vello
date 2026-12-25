@@ -667,29 +667,47 @@ fn pick_clip() -> Arc<Anim2d> {
 
 type HandTrace = Vec<(Vec2, Vec2)>;
 
-/// Run the pick action with a **perfect-tracking** arm: the measured shoulder
-/// is fixed and the measured hand is the commanded offset from it. Returns the
-/// hand trace `(left, right)` per tick, the hands at the dig tick(s), the
-/// events and the dig count.
-fn run_pick(
-    surface_y: f32,
+/// Run the pick action for `clip` on `surface` with a **perfect-tracking** arm:
+/// the measured shoulder is fixed and the measured hand is the commanded offset
+/// from the previous tick. Returns the hand trace `(left, right)` per tick, the
+/// hands at the dig tick(s), the events with their tick index, and the dig count.
+fn run_pick_with(
+    clip: Arc<Anim2d>,
+    surface: crate::terrain_grid::TerrainGrid,
     spec: PickSpec,
-) -> (HandTrace, HandTrace, Vec<walker_mocap::Event>, usize) {
+) -> (
+    HandTrace,
+    HandTrace,
+    Vec<(usize, walker_mocap::Event)>,
+    usize,
+) {
+    run_pick_with_lag(clip, surface, spec, Vec2::ZERO)
+}
+
+/// The same fixture with a constant lag added to the measured acting hand
+/// (emulates the arm trailing its commanded target).
+fn run_pick_with_lag(
+    clip: Arc<Anim2d>,
+    surface: crate::terrain_grid::TerrainGrid,
+    spec: PickSpec,
+    lag: Vec2,
+) -> (
+    HandTrace,
+    HandTrace,
+    Vec<(usize, walker_mocap::Event)>,
+    usize,
+) {
     let cfg = cfg0();
     let shoulder = Vec2::new(0.0, -120.0);
     let mut f = mutual_fiction(&cfg);
-    f.surface = flat_terrain(f.hip.x, surface_y);
+    f.surface = surface;
     f.terrain = flat_terrain(f.hip.x, -50.0);
-    let mut c = MocapActionCtrl::new(
-        pick_clip(),
-        &LowerBodyConfig::default(),
-        &MocapAction::Pick(spec),
-    );
+    let mut c = MocapActionCtrl::new(clip, &LowerBodyConfig::default(), &MocapAction::Pick(spec));
     let mut hands = Vec::new();
     let mut at_dig = Vec::new();
     let mut events = Vec::new();
     let mut digs = 0usize;
-    for _ in 0..140 {
+    for tick in 0..140 {
         let o = c.step(&Command::mocap_clip(), &f, &cfg, 1.0 / 90.0, 1.0);
         let (lh, rh) = (
             o.pose.left_hand.map(|h| h.offset).unwrap_or_default(),
@@ -702,10 +720,10 @@ fn run_pick(
         });
         f.arms[1] = Some(ArmSample {
             shoulder,
-            hand: shoulder + rh,
+            hand: shoulder + rh + lag,
         });
         for ev in c.take_events() {
-            events.push(ev);
+            events.push((tick, ev));
             if ev.kind == EventKind::Dig {
                 digs += 1;
                 at_dig.push((shoulder + lh, shoulder + rh));
@@ -713,6 +731,23 @@ fn run_pick(
         }
     }
     (hands, at_dig, events, digs)
+}
+
+/// Run the pick action on a flat snow surface at `surface_y`.
+fn run_pick(
+    surface_y: f32,
+    spec: PickSpec,
+) -> (HandTrace, HandTrace, Vec<walker_mocap::Event>, usize) {
+    let cfg = cfg0();
+    let hip_x = mutual_fiction(&cfg).hip.x;
+    let (hands, at_dig, events, digs) =
+        run_pick_with(pick_clip(), flat_terrain(hip_x, surface_y), spec);
+    (
+        hands,
+        at_dig,
+        events.into_iter().map(|(_, e)| e).collect(),
+        digs,
+    )
 }
 
 #[test]
@@ -725,7 +760,7 @@ fn the_pick_holds_a_deep_snow_hand_at_the_surface_and_fires_one_dig() {
         dig_t: Some(0.5),
         dig_depth: 6.0,
         dig_in: 0.2,
-        dig_out: 0.2,
+        ..Default::default()
     };
     let surface = -80.0;
     let (_hands, at_dig, events, digs) = run_pick(surface, spec);
@@ -757,7 +792,7 @@ fn the_pick_pulls_a_thin_snow_hand_down_to_the_surface() {
         dig_t: Some(0.5),
         dig_depth: 6.0,
         dig_in: 0.2,
-        dig_out: 0.2,
+        ..Default::default()
     };
     let surface = -30.0;
     let (hands, _at_dig, _events, digs) = run_pick(surface, spec);
@@ -775,6 +810,179 @@ fn the_pick_pulls_a_thin_snow_hand_down_to_the_surface() {
         surface + spec.dig_depth
     );
     assert_eq!(digs, 1, "the thin-snow dig fires once");
+}
+
+/// A clip whose acting hand keeps sweeping forward after it reaches the snow
+/// (x from 0.25 to 0.80 arm lengths over the clip).
+fn sweeping_pick_clip() -> Arc<Anim2d> {
+    let frames = (0..11)
+        .map(|i| {
+            let t = i as f32 / 10.0;
+            let mut a = Frame2d::default();
+            a.lean = (std::f32::consts::PI * t).sin() * 0.8;
+            a.feet = [[-0.3, 0.9], [0.35, 0.9]];
+            a.hands = [[0.3, 0.6], [0.25 + 0.55 * t, 0.75]];
+            a
+        })
+        .collect();
+    Arc::new(Anim2d {
+        name: "sweep-pick".into(),
+        source: "test".into(),
+        fps: 10.0,
+        frames,
+        events: Vec::new(),
+    })
+}
+
+/// A stepped snow surface: `low_y` before `step_x`, the higher `high_y` at and
+/// past it (y-down: `high_y < low_y`).
+fn step_terrain(
+    hip_x: f32,
+    low_y: f32,
+    step_x: f32,
+    high_y: f32,
+) -> crate::terrain_grid::TerrainGrid {
+    let mut g = crate::terrain_grid::TerrainGrid::new(hip_x);
+    for i in 0..crate::terrain_grid::GRID_TRACES {
+        let x = crate::terrain_grid::TerrainGrid::column_x(g.trace_index(i));
+        g.sample(x, Some(if x >= step_x { high_y } else { low_y }));
+    }
+    g
+}
+
+#[test]
+fn the_pick_pins_the_hand_at_first_contact_and_retrieves_to_the_carry() {
+    // The clip's acting hand sweeps forward after it touches: once the scoop is
+    // latched the hand must stay on the contact column and lift to the carry
+    // pose instead of following the sweep.
+    let cfg = cfg0();
+    let shoulder = Vec2::new(0.0, -120.0);
+    let surface_y = -30.0;
+    let spec = PickSpec {
+        hand: 1,
+        dig_t: Some(0.5),
+        dig_depth: 6.0,
+        dig_in: 0.2,
+        dwell_s: 0.06,
+        retrieve_s: 0.35,
+        carry: Vec2::new(0.15, 0.45),
+    };
+    let hip_x = mutual_fiction(&cfg).hip.x;
+    let (hands, at_dig, events, digs) =
+        run_pick_with(sweeping_pick_clip(), flat_terrain(hip_x, surface_y), spec);
+    assert_eq!(digs, 1, "exactly one Dig per pickup clip");
+    assert_eq!(events.len(), 1, "only the Dig event is synthesized");
+    let (_, dig_hand) = at_dig[0];
+    assert!(
+        (dig_hand.y - (surface_y + spec.dig_depth)).abs() < 1.0,
+        "the dig hand is pinned at the scoop: {} vs {}",
+        dig_hand.y,
+        surface_y + spec.dig_depth
+    );
+    let dig_tick = events[0].0;
+    let dig_x = dig_hand.x;
+    // No forward sweep after contact (the authored key runs on to x = 88).
+    let max_x_after = hands[dig_tick..]
+        .iter()
+        .map(|(_, r)| r.x)
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        max_x_after <= dig_x + 1.0,
+        "the hand must not sweep on after the dig: {max_x_after} vs {dig_x}"
+    );
+    // It retrieves to the carry pose and never goes below the scoop.
+    let carry_world = Vec2::new(spec.carry.x, spec.carry.y) * cfg.mocap_arm_len + shoulder;
+    assert!(
+        hands.iter().any(|(_, r)| (*r - carry_world).length() < 1.5),
+        "the hand retrieves to the carry pose {carry_world:?}"
+    );
+    assert!(
+        hands[dig_tick..]
+            .iter()
+            .all(|(_, r)| r.y <= surface_y + spec.dig_depth + 1.0),
+        "the pinned/retrieved hand never goes back below the scoop"
+    );
+}
+
+#[test]
+fn the_pick_probes_the_snow_under_the_measured_hand_not_the_authored_column() {
+    // A 20 px arm lag: the authored key is over the high step, the measured
+    // hand is over the low tread. The scoop must follow the hand's column.
+    let cfg = cfg0();
+    let hip_x = mutual_fiction(&cfg).hip.x;
+    let surface = step_terrain(hip_x, -30.0, 20.0, -80.0);
+    let spec = PickSpec {
+        hand: 1,
+        dig_t: Some(0.5),
+        dig_depth: 6.0,
+        dig_in: 0.2,
+        ..Default::default()
+    };
+    let (hands, at_dig, _events, digs) =
+        run_pick_with_lag(pick_clip(), surface, spec, Vec2::new(-20.0, 0.0));
+    assert_eq!(digs, 1, "the hand still digs on the low tread");
+    let (_, dig_hand) = at_dig[0];
+    assert!(
+        (dig_hand.y - (-30.0 + spec.dig_depth)).abs() < 1.5,
+        "the scoop is at the hand's own (low) tread, not the authored high step: {} vs {}",
+        dig_hand.y,
+        -30.0 + spec.dig_depth
+    );
+    assert!(
+        hands
+            .iter()
+            .all(|(_, r)| r.y <= -30.0 + spec.dig_depth + 1.0),
+        "the hand never drives down to the high step's surface"
+    );
+}
+
+#[test]
+fn the_pick_command_holds_the_hands_through_the_out_blend() {
+    // The pick keeps the hands commanded through the out-blend (unlike the
+    // plain clip), and they end at the idle pose.
+    let mut cfg = cfg0();
+    cfg.mocap_blend_out = 0.3;
+    let f = mutual_fiction(&cfg);
+    let spec = PickSpec {
+        hand: 1,
+        dig_t: Some(0.5),
+        ..Default::default()
+    };
+    let mut pick = MocapActionCtrl::new(
+        pick_clip(),
+        &LowerBodyConfig::default(),
+        &MocapAction::Pick(spec),
+    );
+    let mut plain =
+        MocapActionCtrl::new(pick_clip(), &LowerBodyConfig::default(), &MocapAction::Clip);
+    let idle = crate::actuate::IDLE_HAND_REL * cfg.mocap_arm_len;
+    let (mut pick_out, mut plain_out) = (None, None);
+    let mut last_some = None;
+    for k in 0..160 {
+        let o = pick.step(&Command::mocap_clip(), &f, &cfg, 1.0 / 90.0, 1.0);
+        let p = plain.step(&Command::mocap_clip(), &f, &cfg, 1.0 / 90.0, 1.0);
+        let t = (k + 1) as f32 / 90.0;
+        if (1.35..1.45).contains(&t) {
+            pick_out = o.pose.right_hand;
+            plain_out = p.pose.right_hand;
+        }
+        if let Some(h) = o.pose.right_hand {
+            last_some = Some(h.offset);
+        }
+    }
+    assert!(
+        pick_out.is_some(),
+        "the pick holds the hand through the out-blend"
+    );
+    assert!(
+        plain_out.is_none(),
+        "the plain clip releases the hand at the end hold"
+    );
+    let last = last_some.expect("the pick commanded the hand at some point");
+    assert!(
+        (last - idle).length() < 2.0,
+        "the last commanded hand is the idle pose: {last:?} vs {idle:?}"
+    );
 }
 
 #[test]
