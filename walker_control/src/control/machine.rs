@@ -12,6 +12,7 @@ use super::output::{ControlOut, Handoff};
 use super::recover::RecoverCtrl;
 use super::standing::StandingCtrl;
 use super::step::Step;
+use super::walk::exit::JumpExit;
 use super::walk::WalkingCtrl;
 
 /// The four controllers, one shared slot (the component field is this enum).
@@ -297,23 +298,6 @@ impl Default for Controller {
 /// or a few ticks into the push: the body is given to the gait before the push
 /// has delivered its speed, and the walk then starts from rest against the full
 /// planned speed.
-/// A stance foot within this x-distance (px) of the hip counts as "under the
-/// hip"; the machine only hands the body to the jump then.
-///
-/// This was **6 px**, and that number was calibrated to the old broken walk: the
-/// t≈2.2 s stall parked the hip *exactly* over the pinned foot every cycle, so
-/// the handoff could only ever fire in double support (`gait == (0,0)`). Once
-/// the height law was fixed (`plans/walk-2.5s-stall-findings.md`) the hip leads
-/// its stance foot by ~26 px in steady cruise (up to ~68 px at the end of a
-/// stance), so the 6 px window was never entered and the jump stopped firing
-/// entirely (measured min |dx| 34.4 px against the old 0.4 px).
-///
-/// 40 px is the gait's real half-stride: the foot is still inside the leg's
-/// horizontal working envelope at the walking depth (`sqrt(110² − 88²) ≈ 66`,
-/// 0.9 of it ≈ 59), so the stance leg is loaded and a leg extension launches
-/// the body plausibly instead of kicking sideways.
-const JUMP_ALIGN_TOL: f32 = 40.0;
-
 /// How long the body must be continuously ungrounded before the gait hands over
 /// to [`LocoMode::Airborne`], seconds.
 ///
@@ -327,23 +311,6 @@ const JUMP_ALIGN_TOL: f32 = 40.0;
 /// blip and far shorter than any fall.
 pub const AIRBORNE_ENTER_DELAY: f32 = 0.05;
 
-/// Longest a jump intent may sit ARMED without ever finding an aligned foot
-/// before the machine hands over anyway, seconds.
-///
-/// The alignment wait is a *quality* gate, not a functional one:
-/// [`SimpleJumpCtrl`](super::jump_gait::SimpleJumpCtrl) seeds each foot's offset
-/// from the measured hip and extends the stance leg along that offset, so it
-/// does not need the foot under the hip to work — only to launch nicely. Making
-/// the handoff depend on it indefinitely leaves a held jump intent silently
-/// doing nothing whenever the gait never offers an aligned foot, which is
-/// exactly what happened when the stall (the old alignment source) was fixed.
-/// Two step cycles is long enough to prefer a clean launch and short enough
-/// that a jump always happens.
-const JUMP_ALIGN_WAIT_MAX: f32 = 1.0;
-
-/// True when a TOUCHING foot sits under the hip inside the stance envelope —
-/// the clean launch base the jump wants. The gait keeps stepping until this
-/// holds (or `JUMP_ALIGN_WAIT_MAX` hands over anyway).
 /// Longest a step-off may hold [`LocoMode::Airborne`] waiting for the feet to
 /// actually leave the ground, seconds. The tuck pulls both feet under the hip,
 /// which is over the gap, so contact is normally lost within a few ticks; this
@@ -428,30 +395,17 @@ pub fn cliff_lip_x(fiction: &Fiction, drop_min: f32) -> Option<f32> {
     None
 }
 
-fn jump_aligned(fiction: &Fiction) -> bool {
-    fiction
-        .feet
-        .iter()
-        .any(|f| f.touching && (f.pos.x - fiction.hip.x).abs() <= JUMP_ALIGN_TOL)
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct LocoState {
     pub mode: LocoMode,
     /// Seconds in the current mode.
     pub since: f32,
-    /// A jump intent was seen on a rising edge and is waiting for the hip to be
-    /// aligned over a stance foot. While armed the gait keeps running; the
-    /// hand-over to [`LocoMode::SimpleJump`] consumes it.
-    jump_armed: bool,
-    /// Seconds the current armed intent has been waiting for alignment. Bounded
-    /// by [`JUMP_ALIGN_WAIT_MAX`] so the hand-over can never hang.
-    jump_wait: f32,
+    /// The jump-intent latch (see [`JumpExit`]): arms on the press, waits for
+    /// an aligned stance foot (bounded), consumed by the hand-over.
+    jump: JumpExit,
     /// Seconds continuously ungrounded — the debounce behind
     /// [`AIRBORNE_ENTER_DELAY`].
     ungrounded_for: f32,
-    /// Previous tick's jump intent (rising-edge detect).
-    jump_prev: bool,
     /// Previous tick's mocap command (rising-edge detect: one press plays one clip).
     mocap_prev: bool,
     /// A mocap press is waiting for the standing settle before it launches
@@ -474,10 +428,8 @@ impl Default for LocoState {
         Self {
             mode: LocoMode::Standing,
             since: 0.0,
-            jump_armed: false,
-            jump_wait: 0.0,
+            jump: JumpExit::default(),
             ungrounded_for: 0.0,
-            jump_prev: false,
             mocap_prev: false,
             mocap_armed: false,
             stepping_off: false,
@@ -583,25 +535,10 @@ impl LocoState {
         // Jump intent: a rising edge ARMS the jump, and it stays armed until the
         // hip is aligned over a stance foot (the gait keeps stepping meanwhile)
         // or the intent is released. It is consumed when the jump starts, so a
-        // held key does not re-trigger after landing.
+        // held key does not re-trigger after landing. The latch lives in
+        // `walk::exit::JumpExit` with the cliff exit.
         let jump_intent = active.map_or(false, |c| c.is_hop() || c.is_jump());
-        if jump_intent && !self.jump_prev {
-            self.jump_armed = true;
-            self.jump_wait = 0.0;
-        }
-        if !jump_intent {
-            self.jump_armed = false;
-            self.jump_wait = 0.0;
-        }
-        if self.jump_armed {
-            self.jump_wait += dt.max(0.0);
-        }
-        self.jump_prev = jump_intent;
-        // Prefer an aligned launch, but never wait forever: `SimpleJumpCtrl` can
-        // launch from any stance offset, so a groomed base is a bonus, not a
-        // requirement (see `JUMP_ALIGN_WAIT_MAX`).
-        let jump_ready =
-            self.jump_armed && (jump_aligned(fiction) || self.jump_wait >= JUMP_ALIGN_WAIT_MAX);
+        let jump_ready = self.jump.tick(jump_intent, fiction, dt);
 
         // The controller a *move* maps to: the authored gait, or the learned
         // policy when `use_learned` routes it (plan §4). Standing/BoostStart
@@ -729,7 +666,7 @@ impl LocoState {
 
         // Consume the armed request when the jump actually starts.
         if next == LocoMode::SimpleJump && self.mode != LocoMode::SimpleJump {
-            self.jump_armed = false;
+            self.jump.consume();
         }
         if next != self.mode {
             if self.mode == LocoMode::Airborne {

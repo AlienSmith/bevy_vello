@@ -6,8 +6,6 @@
 /// guessed here.
 #[derive(Debug, Clone, Copy)]
 pub struct ControlConfig {
-    /// Max horizontal hip drift toward the foot midpoint while standing, px/s.
-    pub stand_settle_rate: f32,
     /// Speed magnitude (px/s) below which a move command means "stop".
     pub move_threshold: f32,
     /// Boost: seconds to slide the FRONT foot (the one ahead of the hip in
@@ -173,32 +171,6 @@ pub struct ControlConfig {
     /// strongest mid-stance (`sin(π·age/T_stance)`), so it never yanks at the
     /// stance boundaries where the contact is being made/broken.
     pub stance_press_depth: f32,
-    /// Stance **pin**, px-free switch (`STANCE_PIN`). Default **false**.
-    ///
-    /// The walking pose is emitted as `measured_hip + (plant − solver_hip)`, so
-    /// every stance target rides the body: the commanded foot travels forward
-    /// with the hip for the whole stance, and the actuator drags the real foot
-    /// with it (measured: a stance foot moving at up to 1283 px/s while the
-    /// body moves ~100). Friction cannot hold a point that is being carried —
-    /// see `plans/actuator-frame-divergence.md`.
-    ///
-    /// When on, [`WalkingCtrl`] latches the stance foot's **world x** the first
-    /// tick the leg is flagged stance, and emits every later tick of that
-    /// stance at the latched x (released on lift-off). The strut rest length and
-    /// the knee angle are both derived from the emitted pose, so the whole
-    /// actuation chain then agrees with a foot that is actually planted: the
-    /// leg pivots over the pin instead of chasing it. Only x is held — y keeps
-    /// the hip-relative mapping, because every vertical re-anchor tried so far
-    /// lost the over-extension the body was standing on.
-    ///
-    /// A physical hold (an external position constraint on the foot particle)
-    /// was added on top of this and **reverted**: it does remove the residual
-    /// ±13 px of ankle travel around the pin, but the walk loses the speed-
-    /// control tendency and stops looking natural, because a foot that cannot
-    /// move at all turns every servo error into body load. The command-side pin
-    /// alone is the version that walks well. Default **true** (`STANCE_PIN=0`
-    /// disables it).
-    pub stance_pin: bool,
     /// Simple gait **commanded hip depth**, px below the measured hip to the
     /// foot target (Vello y-down). Smaller than the rig's standing hip→foot
     /// distance ⇒ the leg is asked to fold, the planted foot pushes back, and
@@ -234,12 +206,6 @@ pub struct ControlConfig {
     /// Also the window a mocap re-press must wait before its entry stance is
     /// repeatable.
     pub stand_settle_ts: f32,
-    /// Terrain-climb deadband, px. When the lowest planted foot's surface is
-    /// within this of the expected stance line (`hip.y + depth`), the gait is
-    /// treated as flat: the hip target equals the measured hip, the swing foot
-    /// uses the old hip-relative expression, and the vertical torso drive is
-    /// exactly zero. This is what keeps `MAP=flat` bit-identical.
-    pub climb_flat_eps: f32,
     /// Minimum terrain drop ahead, px, before a lost contact is believed to be a
     /// fall rather than a bump.
     ///
@@ -344,35 +310,6 @@ pub struct ControlConfig {
     /// step, during the swing). The rise is real work, so keep it well under
     /// `step_height / swing_ts`.
     pub climb_v_max: f32,
-    /// Vertical torso-servo gain, 1/s (`CLIMB_KP`): `α_y = kp·(v_y_target −
-    /// v_hip.y)`. Higher = the hip chases the target harder.
-    pub climb_kp: f32,
-    /// Vertical torso-servo saturation, px/s² (`CLIMB_ACCEL`). Must exceed
-    /// gravity so the servo can actually lift the torso up a step.
-    pub climb_accel_max: f32,
-    /// Pose-prediction velocity blend, weight on the **measured** hip speed at
-    /// the START of a swing (`SWING_VBLEND_START`, `0..1`). The landing-pose
-    /// prediction uses `v_blend = v_cmd·(1−w) + v_hip·w` with `w` interpolated
-    /// from this value at `u = 0` to [`Self::swing_v_blend_end`] at `u = 1`.
-    ///
-    /// Early in a swing there is ample time to change speed, so the *command*
-    /// (the target-moving status) should dominate the prediction — a measured
-    /// velocity that is momentarily wrong (a braking tick, a contact spike)
-    /// must not drag the plant. Late in the swing the feet must land on time,
-    /// so the *measured* speed is the only honest forecast. Default `1.0`
-    /// (weight measured) together with [`Self::swing_v_blend_end`] `1.0` is
-    /// exactly the old `v_hip`-only prediction — flat stays bit-identical.
-    pub swing_v_blend_start: f32,
-    /// Pose-prediction velocity blend, weight on the **measured** hip speed at
-    /// the END of a swing (`SWING_VBLEND_END`, `0..1`). See
-    /// [`Self::swing_v_blend_start`]. A start `< 1` shifts the early prediction
-    /// toward the command; keep the end at `1.0` (the landing prediction must
-    /// be the measured speed).
-    pub swing_v_blend_end: f32,
-    /// Target-pose torso drive speed ceiling, px/s (`SWING_TARGET_VMAX`).
-    /// Bounds the velocity the pose implies (`(mid − hip.x)/T_remaining`) so a
-    /// short remaining time cannot ask for a teleport.
-    pub swing_target_v_max: f32,
     /// Squat ramp, seconds. The depth eases from the measured entry depth to
     /// [`Self::walk_hip_height`] over this window; a step is a chord-velocity
     /// kick through the struts (see `boost_crouch_ts`).
@@ -389,15 +326,6 @@ pub struct ControlConfig {
     /// register the new stance pin, so ~1-2 ticks of overlap remain — that is
     /// the discrete handoff, not a dwell.
     pub walk_double_ts: f32,
-    /// Torso velocity servo gain, 1/s: `α = kp·(v_ref − v_hip.x)`. The drive
-    /// is applied to `P2`+`P3` as a per-tick impulse (see
-    /// [`ControlOut::torso_accel`]). This is **the** walking authority in the
-    /// simple gait — the legs only place feet and hold height.
-    pub walk_force_kp: f32,
-    /// Torso drive saturation, px/s². Ground friction is the only reaction, so
-    /// an unbounded command just slides the stance foot; keep the requested
-    /// acceleration inside what one loaded foot can hold (≈ μ·g).
-    pub walk_force_accel_max: f32,
     /// Speed below which a finished move command releases the gait back to
     /// [`LocoMode::Standing`], px/s. Above it the FSM keeps `Walking` alive so
     /// the torso servo can brake to a stop instead of the pose hold coasting
@@ -474,7 +402,6 @@ impl Default for ControlConfig {
             // was measured too short to settle.
             jump_land_hold: 1.5,
             jump_land_lean: 0.35,
-            stand_settle_rate: 40.0,
             move_threshold: 5.0,
             // Deliberately BELOW the gait's own cruise lean (~0.15 rad): the
             // gathered feet already put ξ ahead of both plants at handover, so
@@ -510,8 +437,6 @@ impl Default for ControlConfig {
             // Off by default: the walking pose stays bit-identical to the
             // solver output until a sweep says otherwise.
             stance_press_depth: 0.0,
-            // On by default: the stance foot holds its world x.
-            stance_pin: true,
             // ~12 px below the QA rig's standing hip→foot depth (~104), so the
             // stance leg has real horizontal reach instead of standing at full
             // extension. Sweepable with WALK_HIP_HEIGHT.
@@ -521,10 +446,6 @@ impl Default for ControlConfig {
             // covers the whole window a re-pressed clip waits for repeatability
             // and stays under the stop-spike line; 0.10 s brings the spike back.
             stand_settle_ts: 0.15,
-            // Half a grid cell: below this the surface is indistinguishable
-            // from the expected stance line, so the climb path stays inert and
-            // flat is bit-identical.
-            climb_flat_eps: 2.0,
             // One threshold for both the walk's cliff/step decision and the
             // fall's ledge check: above a walkable stair riser (40 px) so the
             // gait can still step down a stair by squashing, below the ramp-end
@@ -562,30 +483,11 @@ impl Default for ControlConfig {
             // the swing's peak foot speed so the rise reads as a stance push,
             // not a teleport.
             climb_v_max: 280.0,
-            // Chase the vertical target with a stiff-but-damped servo.
-            climb_kp: 8.0,
-            // 3·g: enough authority to lift the body up a step in one stance.
-            climb_accel_max: 3000.0,
-            // Blend the landing-pose velocity prediction from the COMMAND
-            // (early swing, plenty of time to change speed) to the MEASURED
-            // hip velocity (late swing, the landing must be honest). With the
-            // midpoint law and the stride anchor now evaluated on the actual
-            // swing clock, the old command-only setting is what let the plant
-            // drift when the torso speed was not exactly `v_cmd`.
-            swing_v_blend_start: 0.0,
-            swing_v_blend_end: 1.0,
-            // A modest cap: the pose-implied velocity rarely needs more than a
-            // stride per swing, and a larger ask would be a teleport.
-            swing_target_v_max: 400.0,
             walk_crouch_ts: 0.25,
             // No double-support dwell: the next swing starts as the previous
             // foot lands (see the field docs). A 0.10 s dwell was 13 frames of
             // both-feet-planted between every swing.
             walk_double_ts: 0.0,
-            // 120 px/s of error ⇒ 360 px/s², inside a ~0.35 g foot budget;
-            // clamp so a slipped foot is never asked for more than it can hold.
-            walk_force_kp: 3.0,
-            walk_force_accel_max: 450.0,
             walk_stop_speed: 12.0,
             // A short linear stance-leg extension for the jump probe.
             walk_jump_extend_ts: 0.10,

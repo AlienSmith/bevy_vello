@@ -513,11 +513,6 @@ fn apply_control_env(cfg: &mut walker_control::control::ControlConfig) {
     if let Some(v) = env_f32("BOOST_HIP_ACCEL") {
         cfg.boost_hip_accel = v;
     }
-    // Stance pin (1 = on): hold the stance foot's world x for the whole stance
-    // instead of letting the emitted target ride the measured hip.
-    if let Some(v) = env_f32("STANCE_PIN") {
-        cfg.stance_pin = v != 0.0;
-    }
     // ---- Simple force-driven gait (the current WalkingCtrl) ----
     // Commanded hip→foot depth, px: below the old v10 standing ~104 px this
     // squats the body and gives the stance leg horizontal reach (110 px leg).
@@ -544,27 +539,8 @@ fn apply_control_env(cfg: &mut walker_control::control::ControlConfig) {
     if let Some(v) = env_f32("WALK_DOUBLE_TS") {
         cfg.walk_double_ts = v;
     }
-    // Torso velocity servo: α = kp·(v_ref − v_hip), px/s², clamped.
-    if let Some(v) = env_f32("WALK_FORCE_KP") {
-        cfg.walk_force_kp = v;
-    }
-    if let Some(v) = env_f32("WALK_FORCE_MAX") {
-        cfg.walk_force_accel_max = v;
-    }
     if let Some(v) = env_f32("WALK_STOP_SPEED") {
         cfg.walk_stop_speed = v;
-    }
-    // Pose-prediction velocity blend (0 = trust the command, 1 = trust the
-    // measurement). The weight is scheduled linearly over the swing from
-    // SWING_VBLEND_START to SWING_VBLEND_END.
-    if let Some(v) = env_f32("SWING_VBLEND_START") {
-        cfg.swing_v_blend_start = v.clamp(0.0, 1.0);
-    }
-    if let Some(v) = env_f32("SWING_VBLEND_END") {
-        cfg.swing_v_blend_end = v.clamp(0.0, 1.0);
-    }
-    if let Some(v) = env_f32("SWING_TARGET_VMAX") {
-        cfg.swing_target_v_max = v.max(1.0);
     }
     // `SWING_CLEARANCE=<px>`: minimum swing-foot clearance above the support
     // surface. The controller's terrain grid sees the snow's *support* (the

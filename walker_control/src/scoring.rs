@@ -26,12 +26,10 @@ use glam::Vec2;
 
 use crate::terrain_grid::GRID_SPACING;
 
-/// Position and velocity of the five points the gait tracks, at one instant.
+/// Position and velocity of the points the gait tracks, at one instant.
 ///
 /// The same type is used for the measured state (`now`) and for the imagined
-/// end-of-swing pose (`end`). `v_feet` is carried so a future rule ("the foot
-/// must be descending at touchdown") needs no signature change; the scoring
-/// rules shipped today ignore it.
+/// end-of-swing pose (`end`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PoseState {
     /// Hip (`P3`) position.
@@ -40,8 +38,6 @@ pub struct PoseState {
     pub v_hip: Vec2,
     /// Foot positions `[left, right]`.
     pub feet: [Vec2; 2],
-    /// Foot velocities `[left, right]`.
-    pub v_feet: [Vec2; 2],
 }
 
 /// A scoring rule: judge one imagined pose against the current motion.
@@ -204,7 +200,6 @@ mod tests {
             hip: Vec2::new(hip_x, 0.0),
             v_hip: Vec2::new(v, 0.0),
             feet: [Vec2::ZERO; 2],
-            v_feet: [Vec2::ZERO; 2],
         }
     }
 
