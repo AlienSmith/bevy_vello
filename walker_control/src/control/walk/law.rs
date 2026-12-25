@@ -4,11 +4,11 @@
 //! - **Rule 1 — stride.** The stride is a LENGTH in both modes, chosen by whether
 //!   the terrain measures a repeatable *tread*
 //!   ([`TerrainGrid::nose_spacing`](crate::terrain_grid::TerrainGrid::nose_spacing)):
-//!   on continuous ground it is `|v_plan| · swing_ts` (the nominal slow-walk
-//!   clock times the plan speed); on a staircase it is one tread, so both feet
-//!   land on the noses. Both are clamped to the reach bound
-//!   `2 · SWING_STRIDE_SAFE · reach_dx`, and the CLOCK is derived from the
-//!   length: `T = stride / |v_plan|`.
+//!   on continuous ground it is the configured `walk_stride_length`
+//!   (`STRIDE_LENGTH`); on a staircase it is one tread, so both feet land on the
+//!   noses. Both are clamped to the reach bound `2 · SWING_STRIDE_SAFE ·
+//!   reach_dx`, and the CLOCK is derived from the length:
+//!   `T = stride / |v_plan|`.
 //! - **Rule 2 — hip height.** The hip sits `depth` above the LOWER of the
 //!   stance pin and the candidate's tread (`max` in this y-down frame), so both
 //!   feet stay inside the reach envelope. The grader's imagined end pose uses
@@ -71,10 +71,11 @@ impl WalkingCtrl {
     ///
     /// - a measured tread on a staircase — one tread, so both feet land on the
     ///   noses;
-    /// - continuous ground — `|v_cmd| * swing_ts`, the nominal slow-walk clock
-    ///   times the command speed.
+    /// - continuous ground — the configured `walk_stride_length`
+    ///   (`STRIDE_LENGTH`).
     ///
-    /// Both are clamped to the length bound above.
+    /// Both are clamped to the length bound above. A stopped command has no
+    /// stride to spend.
     ///
     /// # The clock is derived
     ///
@@ -84,11 +85,22 @@ impl WalkingCtrl {
     /// `stride / MIN_SWING_TS` (the cadence floor), which keeps
     /// `|v_plan| * T == stride` exactly and stops the hip being asked to
     /// advance faster than the legs can replant.
-    pub(super) fn stride_law(&self, v_cmd: f32, reach_dx: f32, tread: Option<f32>) -> StrideLaw {
+    pub(super) fn stride_law(
+        &self,
+        stride_len: f32,
+        v_cmd: f32,
+        reach_dx: f32,
+        tread: Option<f32>,
+    ) -> StrideLaw {
         let stride_max = 2.0 * SWING_STRIDE_SAFE * reach_dx;
-        let stride = match tread {
-            Some(tread) if tread.is_finite() && tread > 0.0 => tread.min(stride_max),
-            _ => (v_cmd.abs() * self.swing_ts).min(stride_max),
+        let stride = if v_cmd.abs() <= 1e-3 {
+            // A stopped command has no stride to spend (the division guard).
+            0.0
+        } else {
+            match tread {
+                Some(tread) if tread.is_finite() && tread > 0.0 => tread.min(stride_max),
+                _ => stride_len.max(0.0).min(stride_max),
+            }
         };
         // The cadence floor (`T >= MIN_SWING_TS`) is what caps the plan speed:
         // the command is a request, the plan is what the legs can play.
@@ -98,7 +110,7 @@ impl WalkingCtrl {
         let t = if v > 1e-3 {
             (stride / v).max(MIN_SWING_TS)
         } else {
-            self.swing_ts.max(MIN_SWING_TS)
+            MIN_SWING_TS
         };
         StrideLaw {
             v_plan,

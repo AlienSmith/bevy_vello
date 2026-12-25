@@ -291,8 +291,7 @@ fn the_second_step_back_takes_a_visible_column_not_an_out_of_window_hold() {
     c.swing_from_x = 448.0;
     c.swing_aim_x = 448.0;
     c.swing_aim_y = 308.0;
-    c.swing_ts = low.swing_duration_ts.max(0.05);
-    c.swing_ts_eff = c.swing_ts;
+    c.swing_ts_eff = low.swing_duration_ts.max(0.05);
     c.reach = low.thigh_len + low.calf_len;
 
     let hip = Vec2::new(398.0, 220.0);
@@ -371,8 +370,7 @@ fn cruise_ctrl(
     c.swing_from_x = pins[swing_leg].x;
     c.swing_aim_x = pins[swing_leg].x;
     c.swing_aim_y = pins[swing_leg].y;
-    c.swing_ts = low.swing_duration_ts.max(0.05);
-    c.swing_ts_eff = c.swing_ts;
+    c.swing_ts_eff = low.swing_duration_ts.max(0.05);
     c.reach = low.thigh_len + low.calf_len;
     c
 }
@@ -611,7 +609,7 @@ fn flat_ground_swing_rides_the_stance_line() {
             DT,
             1.0,
         );
-        if !foot_is_stance(&out, c.swing_leg) && c.timer > 0.5 * c.swing_ts {
+        if !foot_is_stance(&out, c.swing_leg) && c.timer > 0.5 * c.swing_ts_eff {
             break;
         }
     }
@@ -622,7 +620,7 @@ fn flat_ground_swing_rides_the_stance_line() {
     } else {
         &out.pose.right_foot.pos
     };
-    let u = c.timer / c.swing_ts;
+    let u = c.timer / c.swing_ts_eff;
     let stance_line = 311.0; // the fixture's traced surface / seeded plant
                              // The lift is terrain-DERIVED: flat has nothing to clear, so the
                              // arc is the swing clearance only (NOT the stair step_height, which
@@ -715,7 +713,7 @@ fn a_higher_tread_pulls_the_swing_foot_to_the_tread_y() {
             DT,
             1.0,
         );
-        if !foot_is_stance(&o, c.swing_leg) && c.timer > 0.6 * c.swing_ts {
+        if !foot_is_stance(&o, c.swing_leg) && c.timer > 0.6 * c.swing_ts_eff {
             out = Some(o);
             break;
         }
@@ -1012,32 +1010,24 @@ fn the_swing_plan_is_locked_at_lift_off_and_sweeps_forward() {
 
 #[test]
 fn the_stride_law_clamps_the_length_and_derives_the_clock() {
-    // Rule 1 is a LENGTH: `|v_plan| · swing_ts` on continuous ground, clamped to
+    // Rule 1 is a LENGTH: the configured stride on continuous ground, clamped to
     // `2·SWING_STRIDE_SAFE·reach_dx` so the whole step fits the reach envelope.
     // The clock is derived (`T = stride / |v_plan|`), so a fast command shortens
     // the swing instead of outrunning a fixed timer.
-    let mut low = LowerBodyConfig::default();
-    low.swing_duration_ts = 0.5;
-    let c = WalkingCtrl::new(&low);
+    let c = WalkingCtrl::new(&LowerBodyConfig::default());
     let reach_dx = 55.0;
     let stride_max = 2.0 * SWING_STRIDE_SAFE * reach_dx;
 
-    // Slow command: the stride is speed × the nominal clock, and so is the clock.
-    let slow = c.stride_law(30.0, reach_dx, None);
-    assert!((slow.stride - 15.0).abs() < 1e-4, "stride {}", slow.stride);
+    // The stride is the configured length; the clock follows the command speed.
+    let slow = c.stride_law(40.0, 30.0, reach_dx, None);
+    assert!((slow.stride - 40.0).abs() < 1e-4, "stride {}", slow.stride);
     assert!((slow.v_plan - 30.0).abs() < 1e-4, "v {}", slow.v_plan);
-    assert!((slow.t - 0.5).abs() < 1e-4, "t {}", slow.t);
+    assert!((slow.t - 40.0 / 30.0).abs() < 1e-4, "t {}", slow.t);
 
-    // Fast command: the stride saturates at the reach bound; the clock shortens
-    // so `|v_plan| · T` is still exactly the stride.
-    let fast = c.stride_law(400.0, reach_dx, None);
+    let fast = c.stride_law(40.0, 240.0, reach_dx, None);
+    assert!((fast.stride - 40.0).abs() < 1e-4, "stride {}", fast.stride);
     assert!(
-        (fast.stride - stride_max).abs() < 1e-3,
-        "stride {}",
-        fast.stride
-    );
-    assert!(
-        fast.t < 0.5,
+        (fast.t - 40.0 / 240.0).abs() < 1e-4,
         "a fast command must shorten the swing: t {}",
         fast.t
     );
@@ -1049,9 +1039,17 @@ fn the_stride_law_clamps_the_length_and_derives_the_clock() {
         fast.stride
     );
 
+    // A stride longer than the reach bound is clamped to what the leg can span.
+    let long = c.stride_law(200.0, 120.0, reach_dx, None);
+    assert!(
+        (long.stride - stride_max).abs() < 1e-3,
+        "stride {}",
+        long.stride
+    );
+
     // A command past the cadence floor is capped: the hip may not advance
     // faster than the legs can replant.
-    let capped = c.stride_law(5000.0, reach_dx, None);
+    let capped = c.stride_law(40.0, 5000.0, reach_dx, None);
     assert!(
         capped.v_plan < 5000.0,
         "the plan speed must be capped: {}",
@@ -1066,10 +1064,11 @@ fn the_stride_law_clamps_the_length_and_derives_the_clock() {
         capped.stride
     );
 
-    // A zero command is the division guard, not a stride.
-    let stop = c.stride_law(0.0, reach_dx, None);
+    // A zero command has no stride to spend (the division guard).
+    let stop = c.stride_law(40.0, 0.0, reach_dx, None);
     assert_eq!(stop.stride, 0.0);
-    assert!((stop.t - 0.5).abs() < 1e-6, "t {}", stop.t);
+    assert_eq!(stop.v_plan, 0.0);
+    assert!((stop.t - MIN_SWING_TS).abs() < 1e-6, "t {}", stop.t);
 }
 
 #[test]
@@ -1080,17 +1079,17 @@ fn a_measured_tread_is_the_stride_and_the_clock_follows() {
 
     // A 40 px tread at 120 px/s ⇒ T = 40/120 = 0.333 s per swing: the body
     // advances exactly one tread, which puts the next foot on the nose.
-    let law = c.stride_law(120.0, reach_dx, Some(40.0));
+    let law = c.stride_law(34.0, 120.0, reach_dx, Some(40.0));
     assert!((law.stride - 40.0).abs() < 1e-4, "stride {}", law.stride);
     assert!((law.t - 40.0 / 120.0).abs() < 1e-5, "T {}", law.t);
 
     // Direction does not matter — the stride carries the sign of the command.
-    let back = c.stride_law(-120.0, reach_dx, Some(40.0));
+    let back = c.stride_law(34.0, -120.0, reach_dx, Some(40.0));
     assert!((back.stride + 40.0).abs() < 1e-4, "stride {}", back.stride);
     assert!((back.t - law.t).abs() < 1e-5, "T {}", back.t);
 
     // A tread longer than the reach bound is clamped to what the leg can span.
-    let long = c.stride_law(120.0, reach_dx, Some(200.0));
+    let long = c.stride_law(34.0, 120.0, reach_dx, Some(200.0));
     assert!(
         (long.stride - stride_max).abs() < 1e-3,
         "stride {}",
@@ -1098,23 +1097,20 @@ fn a_measured_tread_is_the_stride_and_the_clock_follows() {
     );
 
     // Nothing measured / a zero tread ⇒ the continuous-floor law stands.
-    let none = c.stride_law(120.0, reach_dx, None);
-    assert!(
-        (none.stride - 120.0 * c.swing_ts).abs() < 1e-4,
-        "stride {}",
-        none.stride
-    );
-    let zero = c.stride_law(120.0, reach_dx, Some(0.0));
+    let none = c.stride_law(34.0, 120.0, reach_dx, None);
+    assert!((none.stride - 34.0).abs() < 1e-4, "stride {}", none.stride);
+    let zero = c.stride_law(34.0, 120.0, reach_dx, Some(0.0));
     assert!(
         (zero.stride - none.stride).abs() < 1e-4,
         "stride {}",
         zero.stride
     );
 
-    // Standing still on a staircase: the clock falls back to the nominal one.
-    let still = c.stride_law(0.0, reach_dx, Some(40.0));
+    // Standing still on a staircase: no stride to spend.
+    let still = c.stride_law(34.0, 0.0, reach_dx, Some(40.0));
     assert_eq!(still.v_plan, 0.0);
-    assert!((still.t - c.swing_ts).abs() < 1e-6, "T {}", still.t);
+    assert_eq!(still.stride, 0.0);
+    assert!((still.t - MIN_SWING_TS).abs() < 1e-6, "T {}", still.t);
 }
 
 #[test]

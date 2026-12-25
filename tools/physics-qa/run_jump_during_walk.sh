@@ -9,7 +9,7 @@
 # gait now, so the telemetry `mode` SHOULD read `walking` through the flight.
 #
 # Defaults mirror the tuned simple gait from the README (`WALK_FORCE_KP`,
-# `SWING_TS`) so the hop is measured against the walking setup you already have.
+# `STRIDE_LENGTH`) so the hop is measured against the walking setup you already have.
 # Any KEY=VALUE you pass is appended AFTER the defaults, so it wins:
 #
 #   tools/physics-qa/run_jump_during_walk.sh jumpwalk WALK_HIP_HEIGHT=84
@@ -18,10 +18,10 @@
 #   SCRIPT=path.json         command track (default plans/jump_during_walk_script.json)
 #   JOINT_GUARD=1            raytrace joint guard on
 #   WALK_HIP_HEIGHT=88       squat depth
-#   SWING_TS=0.28            walking swing duration (rig default). Keep it short:
-#                            at 240 px/s the half-stride is v·T/2, and 0.5 s asks
-#                            for 60 px — past the ~55 px the 110 px leg can span
-#                            at a 90 px hip, so 240 px/s is unreachable at 0.5 s.
+#   STRIDE_LENGTH=34         walking stride length, px (rule 1). One swing
+#                            advances the body this far and the clock is derived
+#                            (`T = stride / v`), so a fast command steps quicker.
+#                            Clamped to the reach at the depth (`2·0.85·reach_dx`).
 #   CAM_FOLLOW=x             keep the hop's vertical motion on screen
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -40,7 +40,7 @@ DEFAULTS=(
   "JOINT_GUARD=1"
   "KINEMATIC=0"
   "WALK_FORCE_KP=2000.0"
-  "SWING_TS=0.28"
+  "STRIDE_LENGTH=34"
   # H=88 gives the stance leg horizontal reach; H=80 (deeper squat) still
   # destabilizes.
   "WALK_HIP_HEIGHT=88"

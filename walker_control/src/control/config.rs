@@ -304,6 +304,18 @@ pub struct ControlConfig {
     /// map) — the "kicks the step then slides off" symptom. The margin fades to
     /// zero at touchdown (`∝ sin²(πu)`) so the foot can still land on the tread.
     pub swing_clearance: f32,
+    /// Rule 1's **stride length** on continuous ground, px
+    /// (`STRIDE_LENGTH`, default `34`).
+    ///
+    /// The stride is a LENGTH: one swing advances the body by this much, and the
+    /// swing clock is derived from it (`T = stride / |v_plan|`), so the feet step
+    /// faster as the command rises instead of the stride growing. It is clamped
+    /// to what the leg can span, `2·0.85·reach_dx` with
+    /// `reach_dx = √((0.96·reach)² − depth²)` (≈ 99 px at depth 88, ≈ 58 px at
+    /// depth 100), so the whole step stays inside the reach envelope. A
+    /// staircase with a measured tread (`nose_spacing`) overrides it with one
+    /// tread, so both feet land on the noses.
+    pub walk_stride_length: f32,
     /// Vertical torso-servo ceiling, px/s (`CLIMB_V_MAX`). On terrain the hip
     /// tracks `lowest_planted_surface − depth`; this bounds how fast the body
     /// may rise (up a step, after the foot lands high) or descend (down a
@@ -478,6 +490,9 @@ impl Default for ControlConfig {
             // 6 px: enough to keep the boot off a riser face without visibly
             // inflating the arc. Faded by sin²(πu) so it never blocks touchdown.
             swing_clearance: 6.0,
+            // One stride of 34 px: at the 120 px/s walk the derived clock is
+            // ~0.28 s, the cadence the gait was tuned at.
+            walk_stride_length: 34.0,
             // ~280 px/s: a 40 px step in one swing, with headroom. Well under
             // the swing's peak foot speed so the rise reads as a stance push,
             // not a teleport.

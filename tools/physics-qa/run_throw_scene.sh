@@ -98,7 +98,7 @@ mkdir -p "$MOCAP_DIR"
 
 DEFAULTS=(
   # The tuned simple gait, same as the other QA scenes.
-  "WALK_HIP_HEIGHT=88" "JOINT_GUARD=1" "KINEMATIC=0" "WALK_FORCE_KP=2000.0" "SWING_TS=0.28"
+  "WALK_HIP_HEIGHT=88" "JOINT_GUARD=1" "KINEMATIC=0" "WALK_FORCE_KP=2000.0" "STRIDE_LENGTH=34"
   "MOCAP_CLIP=tmp/mocap/pitch_124_01.anim2d.json"
   "MAP=flat"
   "BALL=1" "BALL_BURST=1" "SNOW=1"

@@ -521,6 +521,14 @@ fn apply_control_env(cfg: &mut walker_control::control::ControlConfig) {
     if let Some(v) = env_f32("WALK_HIP_HEIGHT") {
         cfg.walk_hip_height = v;
     }
+    // `STRIDE_LENGTH=<px>`: rule 1's stride length on continuous ground. One
+    // swing advances the body by this much and the swing clock is derived
+    // (`T = stride / |v|`), so a faster command steps quicker. Clamped to the
+    // reach the leg has at the depth (`2·0.85·reach_dx`); a staircase's measured
+    // tread overrides it.
+    if let Some(v) = env_f32("STRIDE_LENGTH") {
+        cfg.walk_stride_length = v.max(0.0);
+    }
     // Stand-up handoff window, seconds. The walk/clip hands off a narrow stance;
     // this is how long it eases into the quiet rest. It is also how long a mocap
     // re-press must wait for the entry stance to repeat. Sweep on the throw scene.
@@ -620,9 +628,6 @@ fn apply_lower_env(cfg: &mut walker_math::LowerBodyConfig) {
     // `KIN_STANCE_RATIO=<f>`: stance/swing time ratio (1.0 = point-to-point).
     if let Some(v) = env_f32("KIN_STANCE_RATIO") {
         cfg.kin_stance_ratio = v;
-    }
-    if let Some(v) = env_f32("STANCE_TS") {
-        cfg.stance_duration_ts = v;
     }
     // `K_P_APEX=<f>`: loop-2's per-hop displacement gain (default 0.5). The
     // `Δl` integrator's convergence rate.

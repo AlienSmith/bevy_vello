@@ -84,10 +84,11 @@ enum WalkPhase {
 ///
 /// The logic is three pieces around one tick:
 ///
-/// - [`law`] — **the walk law**: rule 1 (a stride: `v_cmd·T` on continuous
-///   ground, one measured tread on a staircase) and rule 2 (the hip sits
-///   `depth` above the LOWER of the stance pin and the landing tread), plus the
-///   swing clock and the per-frame pose grade.
+/// - [`law`] — **the walk law**: rule 1 (a stride length: the configured
+///   `walk_stride_length` on continuous ground, one measured tread on a
+///   staircase; the swing clock is derived from it) and rule 2 (the hip sits
+///   `depth` above the LOWER of the stance pin and the landing tread, inside
+///   the reach discs), plus the per-frame pose grade.
 /// - [`arc`] — the swing foot's path from its measured lift-off point to the
 ///   scored plant.
 /// - [`exit`] — the two exits: the walk-off-cliff hand-over to the fall
@@ -102,10 +103,6 @@ enum WalkPhase {
 /// endpoints) and reads the body through [`Fiction`] — Law 2.
 #[derive(Debug, Clone)]
 pub struct WalkingCtrl {
-    /// Nominal swing duration, seconds (from
-    /// [`LowerBodyConfig::swing_duration_ts`]): the slow-walk default that turns
-    /// the command speed into a stride length (`|v_plan| · swing_ts`).
-    swing_ts: f32,
     /// Clock of the swing currently in progress, seconds. Derived at lift-off
     /// from the stride the law chose: `T = stride / |v_plan|`, floored at
     /// [`MIN_SWING_TS`]. It is the schedule the swing plays out on — the pin
@@ -199,8 +196,7 @@ pub struct WalkingCtrl {
 impl WalkingCtrl {
     pub fn new(cfg: &LowerBodyConfig) -> Self {
         Self {
-            swing_ts: cfg.swing_duration_ts.max(0.05),
-            swing_ts_eff: cfg.swing_duration_ts.max(0.05),
+            swing_ts_eff: MIN_SWING_TS,
             swing_stride: 0.0,
             swing_stride_len: None,
             swing_lift: 0.0,
@@ -416,15 +412,15 @@ impl Step for WalkingCtrl {
         // prevent.
 
         // ---- Rule 1: the stride law for this tick (walk/law.rs) ----
-        // The stride is a LENGTH — one measured tread on a staircase, `|v_plan| ·
-        // swing_ts` on continuous ground — clamped to
+        // The stride is a LENGTH — one measured tread on a staircase, the
+        // configured `walk_stride_length` on continuous ground — clamped to
         // `2·SWING_STRIDE_SAFE·reach_dx` so the whole step stays inside the reach
         // envelope. The clock is DERIVED from it (`T = stride / |v_plan|`), so a
         // fast command shortens the swing instead of outrunning a fixed timer.
         let tread = fiction
             .terrain
             .nose_spacing(crate::pose_score::CORNER_STEP_THRESHOLD);
-        let law = self.stride_law(v_cmd, reach_dx, tread);
+        let law = self.stride_law(cfg.walk_stride_length, v_cmd, reach_dx, tread);
 
         // ---- Gait clock: double support → swing → double support (walk/law.rs) ----
         self.advance_phase(&law, tread, depth, s, cliff_lip, fiction, cfg, dt);

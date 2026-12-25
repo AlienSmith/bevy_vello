@@ -32,7 +32,7 @@
 #
 #   SCRIPT=plans/turn_penetration_script.json   the six-reversal track
 #   JOINT_GUARD=1  MAP=flat  SNOW=0  WIN_HIDDEN=1
-#   WALK_HIP_HEIGHT=88 KINEMATIC=0 WALK_FORCE_KP=2000.0 SWING_TS=0.28
+#   WALK_HIP_HEIGHT=88 KINEMATIC=0 WALK_FORCE_KP=2000.0 STRIDE_LENGTH=34
 #
 # Levers:
 #   SPEED=120      rewrites the track's move cells at this speed (80 / 120 / 160 measured)
@@ -66,7 +66,7 @@ mkdir -p "$OUTDIR"
 
 BASE_DEFAULTS=(
   "JOINT_GUARD=1" "MAP=flat" "SNOW=0" "WIN_HIDDEN=1"
-  "WALK_HIP_HEIGHT=88" "KINEMATIC=0" "WALK_FORCE_KP=2000.0" "SWING_TS=0.28"
+  "WALK_HIP_HEIGHT=88" "KINEMATIC=0" "WALK_FORCE_KP=2000.0" "STRIDE_LENGTH=34"
 )
 
 # Emit the track at a given speed (the committed one is 120).

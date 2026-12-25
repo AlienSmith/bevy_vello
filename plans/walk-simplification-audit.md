@@ -11,8 +11,8 @@ every tick:
   reach_dx   = sqrt((0.96 * reach)^2 - depth^2)   # the grader's own chord, horizontal leg
   stride_max = 2 * 0.85 * reach_dx                # the whole-step reach bound (2h)
   mode       = Stride | Tread                     # continuous floor | stairs
-  stride     = min(|v_plan| * T_nominal, stride_max)   (Stride)   # rule 1a: a length
-             = min(measured tread,      stride_max)   (Tread)    # rule 1b: a length
+  stride     = min(walk_stride_length, stride_max)   (Stride)   # rule 1a: a length (STRIDE_LENGTH)
+             = min(measured tread,   stride_max)   (Tread)    # rule 1b: a length
   v_plan     = clamp(v_cmd, +-stride_max / MIN_SWING_TS)   # the speed the cadence can play
   T          = max(stride / |v_plan|, MIN_SWING_TS)  # DERIVED clock, latched at lift-off
   for each traced column x ahead of the stance pin:
@@ -225,45 +225,41 @@ keeps every plan legal by construction and lets the cadence follow the command:
 
 ```
 mode       = Stride | Tread                          # continuous floor | stairs
-stride     = min(|v_plan| * T_nominal, stride_max)   # rule 1a: Stride
-           = min(measured tread,       stride_max)   # rule 1b: Tread (already a length)
+stride     = min(walk_stride_length, stride_max)     # rule 1a: Stride (STRIDE_LENGTH)
+           = min(measured tread,     stride_max)     # rule 1b: Tread (already a length)
 stride_max = 2 * SWING_STRIDE_SAFE * reach_dx
 v_plan     = clamp(v_cmd, +-stride_max / MIN_SWING_TS)   # the speed the cadence can play
 T          = max(stride / |v_plan|, MIN_SWING_TS)        # derived, latched at lift-off
 ```
 
-`T_nominal` is the existing `LowerBodyConfig::swing_duration_ts`; it is only the
-"slow walk" default that turns the command speed into a stride. At fast commands
-the stride saturates at `stride_max` and `T` shortens; once `T` reaches
-`MIN_SWING_TS` the stride can no longer grow, so the *plan speed* is capped at
-`stride_max / MIN_SWING_TS` (~565 px/s at depth 100, ~1480 at depth 88). That is
-the only velocity clamp the law needs, and it bites at the physical cadence limit
-rather than at a configured timer.
+`walk_stride_length` is the new `STRIDE_LENGTH` knob
+([`ControlConfig::walk_stride_length`](../walker_control/src/control/config.rs:306),
+default `34` px — the 120 px/s walk at the old 0.28 s clock was a 33.6 px stride).
+The stride is the length; the cadence follows the command (`T = stride / |v|`), so
+a faster command steps quicker instead of the stride growing. Once `T` reaches
+`MIN_SWING_TS` the *plan speed* is capped at `stride / MIN_SWING_TS` (~283 px/s at
+a 34 px stride, ~565 at the depth-100 bound, ~1480 at depth 88); that is the only
+velocity clamp the law needs, and it bites at the physical cadence limit rather
+than at a configured timer. A stopped command has no stride to spend.
 
-#### Where the stance time is read today
+#### Where the stance time was read, and what is left
 
-- [`WalkingCtrl::swing_ts`](../walker_control/src/control/walk.rs:106) /
-  `swing_ts_eff`:
-  - [`law.rs::swing_ts_for`](../walker_control/src/control/walk/law.rs:47) —
-    `clamp(t_reach, MIN_SWING_TS, self.swing_ts)`: the configured value is only
-    the upper bound (the slow-command clock); the rest of the function is
-    already the length clamp
-  - [`law.rs::tread_swing_ts`](../walker_control/src/control/walk/law.rs:91) —
-    pure length (`tread / v`), does not read `swing_ts`
-  - [`law.rs::advance_phase`](../walker_control/src/control/walk/law.rs:147) —
-    `path_len = |v_cmd·T|`, `v_cmd_x = dx / T`, `t_remaining: T`, and the swing
-    end test `timer >= T`
-  - [`walk.rs::step`](../walker_control/src/control/walk.rs:409) — `u = timer/T`,
-    `path_len`, `dx_ground`, `v_ref_x = dx_ground / T`
-- [`LowerBodyConfig::swing_duration_ts`](../walker_math/src/types.rs:34) itself
+- `WalkingCtrl::swing_ts` (the nominal `swing_duration_ts` clock) is **gone**:
+  the field was removed together with `swing_ts_for` / `tread_swing_ts`.
+  `swing_ts_eff` is now only the derived clock (`T = stride / |v_plan|`, latched
+  at lift-off).
+- [`LowerBodyConfig::swing_duration_ts`](../walker_math/src/types.rs:34)
   **stays**: [`LowerDriver`](../walker_control/src/control/lower.rs:153) reads it
-  for its own arc and `walker_math`'s resolver uses it. Only the walk controller
-  stops treating it as the clock.
-- Stale docs to reword:
-  [`ControlConfig::climb_v_max`](../walker_control/src/control/config.rs:312)
-  ("keep it well under `step_height / swing_ts`") and
-  [`walk_double_ts`](../walker_control/src/control/config.rs:319)
-  ("`T_stance ≈ swing_ts + 2·double_ts`").
+  for its own arc and `walker_math`'s resolver uses it; the `SWING_TS` env knob
+  now only reaches those.
+- `STANCE_TS` (walker_qa env) is **removed**: it set `stance_duration_ts`, which
+  no walk controller reads (`walker_math`'s resolver knob).
+- The `STRIDE_LENGTH` env knob sets `ControlConfig::walk_stride_length`; the QA
+  shell scripts that passed `SWING_TS=0.28` as the gait tuning now pass
+  `STRIDE_LENGTH=34`.
+- Stale docs reworded:
+  [`ControlConfig::climb_v_max`](../walker_control/src/control/config.rs:312) and
+  [`walk_double_ts`](../walker_control/src/control/config.rs:319).
 
 #### The guard: the reach-disc corridor
 
@@ -273,27 +269,29 @@ rule 2 when the hip is horizontally far from a pin. The controller owns the
 external force, so it clamps the **pose**, not the gait's definition:
 
 ```
-corridor = disc(stance pin, reach_safe)  ∩  disc(planned plant, reach_safe)
-  y-down, per pin:  pose_y >= pin.y - sqrt(reach_safe^2 - (pin.x - hip_x)^2)
-  x: hip_ref.x inside [max(pin.x, plant.x) - reach_dx, min(pin.x, plant.x) + reach_dx]
+corridor = disc(stance pin, reach_safe)        # both pins in double support
+  y-down, per anchor:  pose_y >= pin.y - sqrt(reach_safe^2 - (pin.x - hip_x)^2)
+  x: hip_ref.x clamped into the same disc at that height
 ```
 
-The `FeetReach` gate already guarantees the corridor is non-empty for the scored
-plan (it checks the *end* hip = midpoint against both plants). The clamp covers
-the mid-step: at depth 100 with the hip 40 px behind the stance pin the disc has
-no point at depth 100, so the pose hip drops to
+The anchors are the **world pins**: the stance pin while swinging — the planned
+plant only has to be in reach at touchdown, where the hip is its midpoint, and
+the `FeetReach` gate keeps that legal — and both pins in double support. The
+clamp covers the mid-step: at depth 100 with the hip 40 px behind the stance pin
+the disc has no point at depth 100, so the pose hip drops to
 `pin.y - sqrt(105.6^2 - 40^2) ≈ pin.y - 97.7` and the leg stays inside reach.
 It is the same `feasible_y` clamp
 [`LowerDriver::step`](../walker_control/src/control/lower.rs:282) already applies
-to its own sources, which the walk law has no equivalent of.
+to its own sources, which the walk law had no equivalent of.
 
 #### Change list
 
 1. [`law.rs`](../walker_control/src/control/walk/law.rs:1): replace
-   `swing_ts_for` / `tread_swing_ts` with one `stride_len(v_plan, reach_dx, tread)`;
-   latch `swing_ts_eff = stride / |v_plan|` (floored at `MIN_SWING_TS`) at
-   lift-off; use the clamped `v_plan` for `v_cmd_x`, `v_ref_x`, `path_len` and
-   the `t_remaining` handed to the grader.
+   `swing_ts_for` / `tread_swing_ts` with one
+   `stride_law(stride_len, v_cmd, reach_dx, tread)`; latch
+   `swing_ts_eff = stride / |v_plan|` (floored at `MIN_SWING_TS`) at lift-off;
+   use the clamped `v_plan` for `v_cmd_x`, `v_ref_x`, `path_len` and the
+   `t_remaining` handed to the grader.
 2. [`walk.rs::step`](../walker_control/src/control/walk.rs:334): compute `v_plan`
    once; after `pose_y_step`, clamp the emitted pose hip into the reach-disc
    corridor (y floor; x inside the corridor) and use it for `hip_ref`.
@@ -308,12 +306,14 @@ to its own sources, which the walk law has no equivalent of.
 
 | touch point | what changed |
 |---|---|
-| [`walk/law.rs`](../walker_control/src/control/walk/law.rs:84) | one `stride_law(v_cmd, reach_dx, tread) -> StrideLaw { v_plan, stride, t }` replaces `swing_ts_for` / `tread_swing_ts`: the stride is clamped to `2·SWING_STRIDE_SAFE·reach_dx`, the clock is `T = stride / abs(v_plan)` floored at `MIN_SWING_TS`, and `v_plan` is capped at `stride / MIN_SWING_TS` — so `abs(v_plan) · T == stride` always |
+| [`walk/law.rs`](../walker_control/src/control/walk/law.rs:84) | one `stride_law(stride_len, v_cmd, reach_dx, tread) -> StrideLaw { v_plan, stride, t }` replaces `swing_ts_for` / `tread_swing_ts`: the stride is the configured length (or one tread), clamped to `2·SWING_STRIDE_SAFE·reach_dx`; the clock is `T = stride / abs(v_plan)` floored at `MIN_SWING_TS`; `v_plan` is capped at `stride / MIN_SWING_TS` — so `abs(v_plan) · T == stride` always |
 | [`walk/law.rs`](../walker_control/src/control/walk/law.rs:173) | lift-off latches `swing_ts_eff` (clock), `swing_stride` (signed length) and `swing_stride_len` (the grader's mode + length); `rescore_aim` reuses the latched `swing_stride_len` instead of re-measuring `nose_spacing` mid-swing |
 | [`walk/law.rs`](../walker_control/src/control/walk/law.rs:357) | `reach_floor_y` + `clamp_hip_corridor`: the pose hip clamped into the reach discs of the stance pin (both pins in double support) |
 | [`control/walk.rs`](../walker_control/src/control/walk.rs:441) | `v_plan`: the latched plan speed while swinging (the command may slow the hip, never outrun the step), the capped command in double support; the height target floored by `reach_floor_y`, the emitted `hip_ref` clamped by `clamp_hip_corridor`, the horizontal request taken from the clamped point |
 | [`walk/arc.rs`](../walker_control/src/control/walk/arc.rs:39) | `stance_line` parameter dropped (dead since the height law moved into the pose) |
-| [`control/config.rs`](../walker_control/src/control/config.rs:310) | stale `swing_ts` wording in `climb_v_max` and `walk_double_ts` reworded |
+| [`control/config.rs`](../walker_control/src/control/config.rs:310) | new `walk_stride_length` knob (`STRIDE_LENGTH`, default 34 px); stale `swing_ts` wording in `climb_v_max` and `walk_double_ts` reworded |
+| [`walker_qa/src/main.rs`](../walker_qa/src/main.rs:516) | `STRIDE_LENGTH` env added; the dead `STANCE_TS` env removed |
+| `tools/physics-qa/*.sh` | the gait tuning default `SWING_TS=0.28` → `STRIDE_LENGTH=34` (game, throw, turn-penetration, jump-during-walk) |
 
 Tests: `the_stride_law_clamps_the_length_and_derives_the_clock`,
 `a_measured_tread_is_the_stride_and_the_clock_follows`,
